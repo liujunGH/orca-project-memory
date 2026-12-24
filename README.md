@@ -189,6 +189,16 @@ Project notes live in plain files, so they are easy to back up, review or read w
 - Model `add` actions supply semantic English kebab-case slugs. Local fallback: titles with no ASCII letters/digits get deterministic `topic-<8hex>`; mixed CJK titles whose ASCII stem is 8 characters or shorter get a `<stem>-<6hex>` hash; collisions auto-avoid with `-2`, `-3`, ...
 - `watermark.json` is ignored by the project's Git repository so history stays about memory changes.
 
+## Permissions & Privacy
+
+- **Permissions requested**: only `storage:own` (the plugin's own `~/.orca/project-memory/` directory) and `workspace:read` (list registered Orca projects and their names/paths so memories can be scoped per project). No MCP server or network server is started.
+- **Read-only local SQLite access**: to collect recent work, the worker reads two Orca databases — `orchestration.db` (completed tasks and `worker_done` reports) and `agent-session-domain.db` (paired owner decisions and project/Bot chat turns) — strictly read-only through Node's built-in `node:sqlite` (`DatabaseSync(..., { readOnly: true })`). This direct access is necessary because Orca does not currently expose a public Host API for this data; once an official Host API for tasks and chat history is available, the collector will migrate to that public API and remove the direct database reads.
+- **Local child processes**: the plugin starts only the following local processes, all with `windowsHide: true` and without a shell except for verified Windows `.cmd`/`.bat` shims that never receive untrusted arguments:
+  - `git` — maintains the per-project memory history and lossless rollback commits inside `~/.orca/project-memory/<projectId>/` (never `git reset --hard`).
+  - `orca agent models` — discovers locally installed Agent CLI models when you refresh model discovery.
+  - The local Agent CLI you explicitly select (`kimi`, `codex` or `opencode`) — runs only when the `Agent CLI` execution backend is chosen; prompts are passed on stdin where the CLI supports it, and model names are strictly validated before invocation.
+- **Credentials**: API keys are stored only in `secrets.json` (mode `0600`) under `~/.orca/project-memory/`, never in `config.json`, logs or the panel, which shows only a masked value. During model probing, a saved key is sent only to the exact origin of the configured Base URL and never to fallback local gateway ports; Base URLs must use `http://` or `https://`.
+
 ## Collector sources
 
 - **Orca orchestration database** — auto-detected at `~/Library/Application Support/orca/orchestration.db` (macOS), `~/.config/orca/orchestration.db` (Linux) or `%LOCALAPPDATA%\orca\orchestration.db` (Windows), opened strictly read-only with `node:sqlite` (`DatabaseSync(..., { readOnly: true })`). Only completed tasks with `worker_done` reports matching the project or its worktrees are read, trimmed to the task title, first 400 chars of spec and first 1200 chars of the conclusion. Failures degrade silently. Internal `~/.orca/bots/*` homes are filtered out of project discovery unless explicitly stored; `orca agent models` discovery drops Claude/Anthropic entries to match MITNC-1.0.

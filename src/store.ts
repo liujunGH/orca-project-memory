@@ -81,6 +81,32 @@ export class MemoryError extends Error {
   }
 }
 
+// Base URLs are only allowed to use http(s); non-web protocols (file:, ftp:, javascript:, ...)
+// are rejected before any probe, save or model request can use them.
+export function normalizeHttpBaseUrl(value: unknown): string {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  if (!trimmed) return ''
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new MemoryError('INVALID_INPUT', 'Base URL must be a valid http:// or https:// URL.')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new MemoryError('INVALID_INPUT', 'Base URL must use the http:// or https:// protocol.')
+  }
+  return trimmed.replace(/\/+$/, '')
+}
+
+export function httpBaseUrlOrigin(value: unknown): string {
+  try {
+    const normalized = normalizeHttpBaseUrl(value)
+    return normalized ? new URL(normalized).origin : ''
+  } catch {
+    return ''
+  }
+}
+
 export interface StoreWriteOptions {
   root?: string
   now?: Date
@@ -410,7 +436,10 @@ function normalizeScheduleConfig(input: unknown): ScheduleConfig {
   }
 }
 
-function normalizeExecutionConfig(input: unknown): ExecutionConfig {
+function normalizeExecutionConfig(
+  input: unknown,
+  options?: { strictBaseUrl?: boolean }
+): ExecutionConfig {
   const base: ExecutionConfig = {
     mode: 'openai-http',
     baseUrl: 'http://127.0.0.1:11434/v1',
@@ -420,7 +449,15 @@ function normalizeExecutionConfig(input: unknown): ExecutionConfig {
   }
   if (!isRecord(input)) return base
   const mode = input.mode === 'agent-cli' || input.mode === 'openai-http' ? input.mode : base.mode
-  const baseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : base.baseUrl
+  let baseUrl = base.baseUrl
+  if (typeof input.baseUrl === 'string') {
+    try {
+      baseUrl = normalizeHttpBaseUrl(input.baseUrl)
+    } catch (error) {
+      if (options?.strictBaseUrl) throw error
+      baseUrl = base.baseUrl
+    }
+  }
   const model = typeof input.model === 'string' ? input.model.trim() : base.model
   const agent = typeof input.agent === 'string' ? input.agent.trim() : base.agent
   const timeoutMs =
@@ -501,7 +538,7 @@ export function saveConfig(patch: Partial<GlobalConfig>, root?: string): GlobalC
     version: 1,
     extractionRules:
       typeof record.extractionRules === 'string' ? record.extractionRules : existing.extractionRules,
-    execution: normalizeExecutionConfig({ ...existing.execution, ...executionPatch }),
+    execution: normalizeExecutionConfig({ ...existing.execution, ...executionPatch }, { strictBaseUrl: true }),
     schedule: normalizeScheduleConfig({ ...existing.schedule, ...schedulePatch }),
     collector: normalizeCollectorConfig({ ...existing.collector, ...collectorPatch }),
     updatedAt: new Date().toISOString()
@@ -622,11 +659,20 @@ function normalizeProjectScheduleOverride(input: unknown): ProjectScheduleOverri
   return out
 }
 
-function normalizeProjectModelOverride(input: unknown): ProjectModelOverride | null {
+function normalizeProjectModelOverride(
+  input: unknown,
+  options?: { strictBaseUrl?: boolean }
+): ProjectModelOverride | null {
   if (!isRecord(input)) return null
   const out: ProjectModelOverride = {}
   if (input.mode === 'openai-http' || input.mode === 'agent-cli') out.mode = input.mode
-  if (typeof input.baseUrl === 'string') out.baseUrl = input.baseUrl.trim()
+  if (typeof input.baseUrl === 'string') {
+    try {
+      out.baseUrl = normalizeHttpBaseUrl(input.baseUrl)
+    } catch (error) {
+      if (options?.strictBaseUrl) throw error
+    }
+  }
   if (typeof input.model === 'string') out.model = input.model.trim()
   if (typeof input.agent === 'string') out.agent = input.agent.trim()
   if (typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
@@ -779,7 +825,7 @@ export function saveProjectMeta(
     next.scheduleOverride = normalizeProjectScheduleOverride(p.scheduleOverride)
   }
   if (p.modelOverride !== undefined) {
-    next.modelOverride = normalizeProjectModelOverride(p.modelOverride)
+    next.modelOverride = normalizeProjectModelOverride(p.modelOverride, { strictBaseUrl: true })
   }
   if (typeof p.createdAt === 'string' && p.createdAt) next.createdAt = p.createdAt
   if (p.lastConsolidatedAt === null || typeof p.lastConsolidatedAt === 'string') {

@@ -189,6 +189,16 @@ node ~/.orca/project-memory/bin/pmem.mjs sweep --project /path/to/repo
 - 模型 `add` 提供语义化英文 kebab-case slug；本地兜底：纯中文标题生成 `topic-<8位sha256>`，中英混合标题若 ASCII 主干 ≤ 8 字符自动拼接 `-<6位sha256>`，撞名自动追加 `-2`、`-3`……
 - `watermark.json` 被项目仓库忽略，Git 历史只记录记忆内容变更。
 
+## 权限与隐私说明
+
+- **申请的权限**：仅 `storage:own`（插件自身的 `~/.orca/project-memory/` 目录）与 `workspace:read`（列出已注册 Orca 项目及其名称/路径，用于按项目隔离记忆）；不启动任何 MCP 服务或网络服务。
+- **本地 SQLite 只读访问**：为采集最近工作，Worker 会通过 Node 内置 `node:sqlite` 的 `DatabaseSync(..., { readOnly: true })` 严格只读打开 Orca 的两个本地数据库——`orchestration.db`（已完成任务与 `worker_done` 结论）与 `agent-session-domain.db`（配对的所有者拍板与项目/Bot 对话）。之所以直接读取，是因为 Orca 目前暂无公开的 Host API 暴露这部分数据；待官方公开任务与对话历史的 Host API 后，采集器将迁移至公开 API 并移除直接数据库读取。
+- **本地子进程清单**：插件只会启动以下本地子进程，均带 `windowsHide: true`，除不携带不可信参数的已验证 Windows `.cmd`/`.bat` 包装脚本外不经过 shell：
+  - `git`：在 `~/.orca/project-memory/<projectId>/` 内维护单项目记忆版本历史与无损回滚提交（绝不使用 `git reset --hard`）。
+  - `orca agent models`：在刷新模型发现时列出本机已安装的 Agent CLI 模型。
+  - 用户显式选择的本地 Agent CLI（`kimi`、`codex` 或 `opencode`）：仅在选用 `Agent CLI` 执行模式时运行；支持 stdin 的 CLI 通过 stdin 传入提示词，模型名在调用前会严格校验。
+- **凭据保护**：API Key 仅保存在 `~/.orca/project-memory/secrets.json`（权限 `0600`），不写入 `config.json`、日志或面板明文，面板只显示脱敏值；模型探测时，已保存的密钥只会发送到与显式配置 Base URL 完全同源的地址，绝不发给兜底本地网关端口；Base URL 仅允许 `http://` 或 `https://`。
+
 ## 采集来源
 
 - **Orca 编排库**：自动探测 `~/Library/Application Support/orca/orchestration.db`（macOS）、`~/.config/orca/orchestration.db`（Linux）或 `%LOCALAPPDATA%\orca\orchestration.db`（Windows），使用 Node 内置 `node:sqlite` 的 `DatabaseSync(..., { readOnly: true })` 严格只读打开。仅匹配当前项目及其 worktree 的已完成任务，提取任务标题、spec 前 400 字与 `worker_done` 结论前 1200 字；任何失败都会静默降级跳过。项目发现会过滤 `~/.orca/bots/*` 内部 Bot 目录（仅显式已存储时展示）；解析 `orca agent models` 时会过滤 Claude / Anthropic 相关条目，以符合 MITNC-1.0。

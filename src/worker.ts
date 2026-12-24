@@ -38,12 +38,14 @@ import {
   getHistory,
   getProjectMeta,
   getRejected,
+  httpBaseUrlOrigin,
   listNoteViews,
   listStoredProjects,
   loadConfig,
   loadGlobalRuns,
   loadWatermark,
   maskApiKey,
+  normalizeHttpBaseUrl,
   normalizeRepoPath,
   projectExists,
   projectIdFor,
@@ -747,7 +749,7 @@ function sanitizeExecution(input: unknown, current: GlobalConfig['execution']): 
   const raw = input as Record<string, unknown>
   const next = { ...current }
   if (raw.mode === 'openai-http' || raw.mode === 'agent-cli') next.mode = raw.mode
-  if (typeof raw.baseUrl === 'string') next.baseUrl = raw.baseUrl.trim()
+  if (typeof raw.baseUrl === 'string') next.baseUrl = normalizeHttpBaseUrl(raw.baseUrl)
   if (typeof raw.model === 'string') next.model = raw.model.trim()
   if (typeof raw.agent === 'string' && raw.agent.trim()) next.agent = raw.agent.trim()
   if (typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs)) {
@@ -797,7 +799,9 @@ function sanitizeModelOverride(input: unknown): ProjectModelOverride | null {
   const raw = input as Record<string, unknown>
   const out: ProjectModelOverride = {}
   if (raw.mode === 'openai-http' || raw.mode === 'agent-cli') out.mode = raw.mode
-  if (typeof raw.baseUrl === 'string' && raw.baseUrl.trim()) out.baseUrl = raw.baseUrl.trim()
+  if (typeof raw.baseUrl === 'string' && raw.baseUrl.trim()) {
+    out.baseUrl = normalizeHttpBaseUrl(raw.baseUrl)
+  }
   if (typeof raw.model === 'string' && raw.model.trim()) out.model = raw.model.trim()
   if (typeof raw.agent === 'string' && raw.agent.trim()) out.agent = raw.agent.trim()
   if (typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs)) {
@@ -1329,19 +1333,25 @@ export default function activate(orca: OrcaWorkerApi): void {
     'pm.probeModels',
     wrap(async (input: { baseUrl?: string; apiKey?: string } | undefined) => {
       const config = loadConfig(root)
-      const baseUrl = input?.baseUrl !== undefined ? input.baseUrl.trim() : config.execution.baseUrl
+      const requestedBaseUrl =
+        input?.baseUrl !== undefined ? input.baseUrl.trim() : config.execution.baseUrl
+      const baseUrl = normalizeHttpBaseUrl(requestedBaseUrl)
+      const explicitKey =
+        input?.apiKey !== undefined && input.apiKey.trim() ? input.apiKey.trim() : ''
+      const savedKey = getApiKey(root)
+      const requestedOrigin = httpBaseUrlOrigin(baseUrl)
+      const savedOrigin = httpBaseUrlOrigin(config.execution.baseUrl)
       const apiKey =
-        input?.apiKey !== undefined && input.apiKey.trim()
-          ? input.apiKey.trim()
-          : (getApiKey(root) ?? undefined)
+        explicitKey ||
+        (savedKey && savedOrigin && requestedOrigin === savedOrigin ? savedKey : undefined)
       const gateways = await discoverLocalGateways({ baseUrl, apiKey })
       const preferred = baseUrl
-        ? gateways.find((gateway) => gateway.baseUrl === normalizeBaseUrl(baseUrl) && gateway.models.length > 0)
+        ? gateways.find((gateway) => gateway.baseUrl === baseUrl && gateway.models.length > 0)
         : undefined
       const chosen = preferred ?? gateways.find((gateway) => gateway.models.length > 0)
       const models = chosen?.models ?? []
       return {
-        baseUrl: chosen?.baseUrl ?? normalizeBaseUrl(baseUrl),
+        baseUrl: chosen?.baseUrl ?? baseUrl,
         models,
         gateways,
         ...(models.length === 0
@@ -1425,10 +1435,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   void schedulerHandle.tick().catch((error) => {
     orca.log(`[scheduler] tick failed: ${error instanceof Error ? error.message : String(error)}`)
   })
-}
-
-function normalizeBaseUrl(value: string): string {
-  return value.trim().replace(/\/+$/, '')
 }
 
 export function deactivate(): void {

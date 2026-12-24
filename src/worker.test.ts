@@ -1711,3 +1711,99 @@ test('pm.saveGlobalSettings and project schedule overrides normalize realtime se
     env.cleanup()
   }
 })
+
+test('pm.probeModels keeps the saved API key on the configured origin and rejects non-http base URLs', async () => {
+  const env = makeTempEnv()
+  const seenA: (string | undefined)[] = []
+  const seenB: (string | undefined)[] = []
+  const makeServer = (seen: (string | undefined)[]) =>
+    http.createServer((req, res) => {
+      seen.push(typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined)
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+        res.end(JSON.stringify({ data: [{ id: 'demo-model' }] }))
+        return
+      }
+      res.writeHead(404, { connection: 'close' })
+      res.end()
+    })
+  const serverA = makeServer(seenA)
+  const serverB = makeServer(seenB)
+  await new Promise<void>((resolve) => serverA.listen(0, '127.0.0.1', resolve))
+  await new Promise<void>((resolve) => serverB.listen(0, '127.0.0.1', resolve))
+  const portA = (serverA.address() as { port: number }).port
+  const portB = (serverB.address() as { port: number }).port
+  const baseUrlA = `http://127.0.0.1:${portA}/v1`
+  const baseUrlB = `http://127.0.0.1:${portB}/v1`
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const expectedId = projectIdFor(normalizeRepoPath(env.projectPath))
+    await worker.request('pm.saveGlobalSettings', {
+      execution: {
+        mode: 'openai-http',
+        baseUrl: baseUrlA,
+        model: 'demo-model',
+        agent: 'kimi',
+        timeoutMs: 30_000
+      }
+    })
+    await worker.request('pm.setApiKey', { apiKey: 'demo-probe-key-1234567890' })
+
+    const sameOrigin = await worker.request('pm.probeModels', {})
+    assert.ok(sameOrigin.gateways.some((gateway) => gateway.baseUrl === baseUrlA))
+    assert.equal(sameOrigin.baseUrl, baseUrlA)
+    assert.ok(seenA.includes('Bearer demo-probe-key-1234567890'))
+
+    const otherOrigin = await worker.request('pm.probeModels', { baseUrl: baseUrlB })
+    assert.ok(otherOrigin.gateways.some((gateway) => gateway.baseUrl === baseUrlB))
+    assert.equal(otherOrigin.baseUrl, baseUrlB)
+    assert.ok(seenB.length > 0)
+    assert.ok(seenB.every((value) => value === undefined))
+
+    for (const badBaseUrl of ['file:///etc/passwd', 'ftp://demo.test/v1', 'javascript:alert(1)']) {
+      await assert.rejects(
+        () => worker.request('pm.probeModels', { baseUrl: badBaseUrl }),
+        (error: any) =>
+          error?.code === 'invalid_params' &&
+          typeof error?.message === 'string' &&
+          /http:\/\/ or https:\/\//i.test(error.message)
+      )
+    }
+    await assert.rejects(
+      () =>
+        worker.request('pm.saveGlobalSettings', {
+          execution: { mode: 'openai-http', baseUrl: 'file:///etc/passwd' }
+        }),
+      (error: any) =>
+        error?.code === 'invalid_params' &&
+        typeof error?.message === 'string' &&
+        /http:\/\/ or https:\/\//i.test(error.message)
+    )
+    await assert.rejects(
+      () =>
+        worker.request('pm.saveProjectSettings', {
+          projectId: expectedId,
+          path: env.projectPath,
+          name: 'Demo Repo',
+          patch: { modelOverride: { baseUrl: 'javascript:alert(1)' } }
+        }),
+      (error: any) =>
+        error?.code === 'invalid_params' &&
+        typeof error?.message === 'string' &&
+        /http:\/\/ or https:\/\//i.test(error.message)
+    )
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((resolve) => {
+      serverA.close(() => resolve())
+      serverA.closeAllConnections?.()
+    })
+    await new Promise<void>((resolve) => {
+      serverB.close(() => resolve())
+      serverB.closeAllConnections?.()
+    })
+    env.cleanup()
+  }
+})

@@ -277,6 +277,18 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
   assert.equal(saved9.collector.botsRoot, '/tmp/orca-bots')
   assert.equal(saved9.collector.kimiHome, '/tmp/kimi')
   assert.equal(loadConfig(root).extractionRules, customRules)
+  for (const badBaseUrl of ['file:///etc/passwd', 'ftp://demo.test/v1', 'javascript:alert(1)']) {
+    const error = expectMemoryError(
+      () =>
+        saveConfig(
+          { execution: { baseUrl: badBaseUrl } } as unknown as Partial<GlobalConfig>,
+          root
+        ),
+      'INVALID_INPUT'
+    )
+    assert.match(error.message, /http:\/\/ or https:\/\//)
+  }
+  assert.equal(loadConfig(root).execution.baseUrl, 'http://127.0.0.1:11434/v1')
 
   const badRoot = path.join(base, 'bad-config')
   fs.mkdirSync(badRoot, { recursive: true })
@@ -285,7 +297,7 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
     JSON.stringify({
       version: 1,
       extractionRules: 'keep me',
-      execution: { mode: 'bogus', timeoutMs: -5 },
+      execution: { mode: 'bogus', baseUrl: 'file:///etc/passwd', timeoutMs: -5 },
       schedule: {
         enabled: 'yes',
         frequency: 'hourly',
@@ -300,6 +312,7 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
   const normalized = loadConfig(badRoot)
   assert.equal(normalized.extractionRules, 'keep me')
   assert.equal(normalized.execution.mode, 'openai-http')
+  assert.equal(normalized.execution.baseUrl, 'http://127.0.0.1:11434/v1')
   assert.equal(normalized.execution.timeoutMs, 60000)
   assert.deepEqual(normalized.schedule, {
     enabled: false,

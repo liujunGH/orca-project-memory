@@ -41,10 +41,12 @@ import {
   getNote,
   getProjectMeta,
   getRejected,
+  httpBaseUrlOrigin,
   isRejectedCandidate,
   listNotes,
   loadConfig,
   loadWatermark,
+  normalizeHttpBaseUrl,
   rebuildIndex,
   resolveRoot,
   saveNote,
@@ -84,6 +86,8 @@ export interface AgentCliRunner {
     command: string
     args: string[]
     stdin?: string
+    /** True when the prompt is passed as a command-line argument (e.g. opencode). */
+    promptInArgs?: boolean
     timeoutMs?: number
     cwd?: string
   }): Promise<{ stdout: string; stderr?: string; code?: number }>
@@ -122,6 +126,7 @@ const DEFAULT_GATEWAY_TIMEOUT_MS = 2500
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 20000
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/
+const AGENT_MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/
 const MAX_TEXT_ECHO = 60
 
 // In-process mutex: one consolidation per project at a time (dry runs included).
@@ -170,10 +175,6 @@ function emptyTokens(): TokenUsage {
 function resolveNow(value?: Date): Date {
   if (value instanceof Date && Number.isFinite(value.getTime())) return value
   return new Date()
-}
-
-function normalizeBaseUrlValue(value: unknown): string {
-  return typeof value === 'string' ? value.trim().replace(/\/+$/, '') : ''
 }
 
 function resolveRules(config: GlobalConfig, meta: ProjectMeta): string {
@@ -845,7 +846,7 @@ async function callOpenAiHttp(
   }
 ): Promise<{ content: string; tokens: TokenUsage }> {
   const model = eff.model.trim()
-  const baseUrl = eff.baseUrl.trim()
+  const baseUrl = normalizeHttpBaseUrl(eff.baseUrl)
   if (!model) throw new MemoryError('INVALID_INPUT', 'Model is required for openai-http mode.')
   if (!baseUrl) throw new MemoryError('INVALID_INPUT', 'Base URL is required for openai-http mode.')
   const endpoint = chatCompletionsEndpoint(baseUrl)
@@ -946,14 +947,28 @@ async function callOpenAiHttp(
 // ---------------------------------------------------------------------------
 // Model call: local agent CLI
 
+export function validateAgentModelName(model: unknown): string {
+  if (model === undefined || model === null || model === '') return ''
+  if (typeof model !== 'string' || !AGENT_MODEL_PATTERN.test(model)) {
+    throw new MemoryError(
+      'INVALID_INPUT',
+      'Invalid Agent CLI model name: it must start with an ASCII letter or digit, contain only letters, digits, ".", "_", ":", "/", "@" or "-", be at most 128 characters, and contain no leading "-", whitespace, control characters or shell metacharacters.'
+    )
+  }
+  return model
+}
+
 export function buildAgentCliArgs(
   agent: string,
   model: string,
   prompt: string
-): { command: string; args: string[]; stdin?: string } {
+): { command: string; args: string[]; stdin?: string; promptInArgs?: boolean } {
   const rawAgent = typeof agent === 'string' ? agent.trim() : ''
   const name = rawAgent.toLowerCase()
-  const modelName = typeof model === 'string' ? model.trim() : ''
+  if (name !== 'kimi' && name !== 'codex' && name !== 'opencode') {
+    throw new MemoryError('INVALID_INPUT', `Unsupported agent CLI: ${rawAgent || '(empty)'}`)
+  }
+  const modelName = validateAgentModelName(model)
   const text = typeof prompt === 'string' ? prompt : ''
   if (name === 'kimi') {
     return {
@@ -965,16 +980,15 @@ export function buildAgentCliArgs(
   if (name === 'codex') {
     return {
       command: 'codex',
-      args: ['exec', '--skip-git-repo-check', ...(modelName ? ['-m', modelName] : []), text]
+      args: ['exec', '--skip-git-repo-check', ...(modelName ? ['-m', modelName] : []), '-'],
+      stdin: text
     }
   }
-  if (name === 'opencode') {
-    return {
-      command: 'opencode',
-      args: ['run', ...(modelName ? ['--model', modelName] : []), text]
-    }
+  return {
+    command: 'opencode',
+    args: ['run', ...(modelName ? ['--model', modelName] : []), text],
+    promptInArgs: true
   }
-  throw new MemoryError('INVALID_INPUT', `Unsupported agent CLI: ${rawAgent || '(empty)'}`)
 }
 
 type ProcessPlatform = typeof process.platform
@@ -1082,10 +1096,33 @@ export function resolveAgentCommand(
   return { command: raw, shell: isBatchScriptPath(raw) }
 }
 
+/**
+ * Windows `.cmd`/`.bat` shims must run through cmd.exe (`shell: true`), which cannot safely carry
+ * untrusted prompt text in argv. Allow shell mode only when the prompt goes over stdin.
+ */
+export function assertSafeAgentSpawn(
+  resolution: AgentCommandResolution,
+  input: { args?: string[]; stdin?: string; promptInArgs?: boolean },
+  options?: { platform?: ProcessPlatform }
+): void {
+  const platform = options?.platform ?? process.platform
+  if (platform !== 'win32' || !resolution.shell) return
+  const args = Array.isArray(input.args) ? input.args : []
+  const promptInArgs =
+    input.promptInArgs === true || (input.stdin === undefined && args.length > 0)
+  if (promptInArgs) {
+    throw new MemoryError(
+      'AGENT_CLI_FAILED',
+      'Refusing to run a Windows batch/cmd Agent CLI shim through a shell while passing the prompt as command-line arguments. Install a native executable or choose an Agent CLI that accepts prompts on stdin.'
+    )
+  }
+}
+
 function runAgentProcess(input: {
   command: string
   args: string[]
   stdin?: string
+  promptInArgs?: boolean
   timeoutMs?: number
   cwd?: string
 }): Promise<{ stdout: string; stderr?: string; code?: number }> {
@@ -1096,6 +1133,15 @@ function runAgentProcess(input: {
         platform: process.platform,
         env: process.env
       })
+      assertSafeAgentSpawn(
+        resolved,
+        {
+          args: Array.isArray(input.args) ? input.args : [],
+          ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
+          ...(input.promptInArgs !== undefined ? { promptInArgs: input.promptInArgs } : {})
+        },
+        { platform: process.platform }
+      )
       child = spawn(resolved.command, Array.isArray(input.args) ? input.args : [], {
         cwd: input.cwd,
         env: process.env,
@@ -1216,6 +1262,7 @@ async function callAgentCli(
       command: cli.command,
       args: cli.args,
       ...(cli.stdin !== undefined ? { stdin: cli.stdin } : {}),
+      ...(cli.promptInArgs !== undefined ? { promptInArgs: cli.promptInArgs } : {}),
       cwd: options.cwd,
       timeoutMs: eff.timeoutMs
     })
@@ -1327,7 +1374,7 @@ export async function probeModels(
   apiKey?: string,
   fetchImpl?: typeof fetch
 ): Promise<string[]> {
-  const normalized = normalizeBaseUrlValue(baseUrl)
+  const normalized = normalizeHttpBaseUrl(baseUrl)
   if (!normalized) throw new MemoryError('INVALID_INPUT', 'Base URL is required.')
   const key = typeof apiKey === 'string' ? apiKey.trim() : ''
   const doFetch = fetchImpl ?? fetch
@@ -1395,13 +1442,22 @@ export async function discoverLocalGateways(options?: {
   fetchImpl?: typeof fetch
   timeoutMs?: number
 }): Promise<{ baseUrl: string; models: string[] }[]> {
+  const configuredBaseUrl =
+    options?.baseUrl !== undefined ? normalizeHttpBaseUrl(options.baseUrl) : ''
+  const configuredOrigin = httpBaseUrlOrigin(configuredBaseUrl)
   try {
     const candidates: string[] = []
     const addCandidate = (value: unknown): void => {
-      const normalized = normalizeBaseUrlValue(value)
+      if (value === undefined || value === null || value === '') return
+      let normalized = ''
+      try {
+        normalized = normalizeHttpBaseUrl(value)
+      } catch {
+        return
+      }
       if (normalized && !candidates.includes(normalized)) candidates.push(normalized)
     }
-    addCandidate(options?.baseUrl)
+    addCandidate(configuredBaseUrl)
     if (Array.isArray(options?.extra)) {
       for (const entry of options.extra) addCandidate(entry)
     }
@@ -1418,8 +1474,11 @@ export async function discoverLocalGateways(options?: {
     const probeFetch = withTimeoutFetch(baseFetch, timeoutMs)
     const results = await Promise.all(
       candidates.map(async (candidate) => {
+        const candidateOrigin = httpBaseUrlOrigin(candidate)
+        const candidateKey =
+          configuredOrigin && candidateOrigin === configuredOrigin ? options?.apiKey : undefined
         try {
-          const models = await probeModels(candidate, options?.apiKey, probeFetch)
+          const models = await probeModels(candidate, candidateKey, probeFetch)
           return models.length > 0 ? { baseUrl: candidate, models } : null
         } catch {
           return null

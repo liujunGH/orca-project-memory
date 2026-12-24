@@ -15,6 +15,7 @@ import type {
 } from './model'
 import {
   applyConsolidationPlan,
+  assertSafeAgentSpawn,
   buildAgentCliArgs,
   buildSystemPrompt,
   consolidate,
@@ -26,6 +27,7 @@ import {
   parseModelOutput,
   probeModels,
   resolveAgentCommand,
+  validateAgentModelName,
   type AgentCliRunner,
   type ConsolidateInput
 } from './consolidator'
@@ -1124,6 +1126,24 @@ test('openai-http validates model/baseUrl and accepts a full chat-completions UR
     assert.match(missingBaseUrl.message, /Base URL/i)
     assert.equal(calls.length, 0)
 
+    for (const badBaseUrl of ['file:///etc/passwd', 'ftp://model.test/v1', 'javascript:alert(1)']) {
+      const badProtocol = expectMemoryError(
+        await captureError(
+          consolidate({
+            projectId: env.projectId,
+            root: env.root,
+            dryRun: true,
+            config: makeConfig({ baseUrl: badBaseUrl }),
+            fetchImpl,
+            collectImpl: collectOnce(workItem('task_bad_protocol'))
+          })
+        ),
+        'INVALID_INPUT'
+      )
+      assert.match(badProtocol.message, /http:\/\/ or https:\/\//i)
+    }
+    assert.equal(calls.length, 0)
+
     const result = await consolidate({
       projectId: env.projectId,
       root: env.root,
@@ -1440,15 +1460,35 @@ test('probeModels reads OpenAI and Ollama model lists and reports clean failures
 
   const empty = expectMemoryError(await captureError(probeModels('   ')), 'INVALID_INPUT')
   assert.match(empty.message, /Base URL is required/)
+
+  for (const badBaseUrl of [
+    'file:///etc/passwd',
+    'ftp://gateway.test/v1',
+    'javascript:alert(1)',
+    'not a url'
+  ]) {
+    let fetched = false
+    const badProtocol = expectMemoryError(
+      await captureError(
+        probeModels(badBaseUrl, 'probe-key', (async () => {
+          fetched = true
+          return fakeResponse({})
+        }) as typeof fetch)
+      ),
+      'INVALID_INPUT'
+    )
+    assert.match(badProtocol.message, /http:\/\/ or https:\/\//i)
+    assert.equal(fetched, false)
+  }
 })
 
 test('discoverLocalGateways probes candidates concurrently, keeps order and ignores failures', async () => {
   const requested: string[] = []
-  const headersSeen: Record<string, string>[] = []
+  const calls: { url: string; headers: Record<string, string> }[] = []
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString()
     requested.push(url)
-    headersSeen.push((init?.headers ?? {}) as Record<string, string>)
+    calls.push({ url, headers: (init?.headers ?? {}) as Record<string, string> })
     if (url === 'http://a.test/v1/models') return fakeResponse({ data: [{ id: 'model-a' }] })
     if (url === 'http://c.test/v1/models') return fakeResponse({ data: [{ id: 'model-c' }] })
     if (url === 'http://b.test/v1/models') return fakeResponse({ error: 'boom' }, 500)
@@ -1475,7 +1515,47 @@ test('discoverLocalGateways probes candidates concurrently, keeps order and igno
   ]) {
     assert.ok(requested.includes(url), `expected probe of ${url}`)
   }
-  assert.ok(headersSeen.some((headers) => headers.authorization === 'Bearer gw-key'))
+  const authFor = (url: string): string | undefined =>
+    calls.find((entry) => entry.url === url)?.headers.authorization
+  // Only the exact origin of the configured baseUrl receives the saved key.
+  assert.equal(authFor('http://a.test/v1/models'), 'Bearer gw-key')
+  assert.equal(authFor('http://b.test/v1/models'), undefined)
+  assert.equal(authFor('http://c.test/v1/models'), undefined)
+  assert.equal(authFor('http://127.0.0.1:3425/v1/models'), undefined)
+  assert.equal(authFor('http://127.0.0.1:11434/v1/models'), undefined)
+
+  const fallbackCalls: { url: string; headers: Record<string, string> }[] = []
+  const fallbackFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString()
+    fallbackCalls.push({ url, headers: (init?.headers ?? {}) as Record<string, string> })
+    if (url === 'http://127.0.0.1:3425/v1/models') {
+      return fakeResponse({ data: [{ id: 'local-a' }] })
+    }
+    if (url === 'http://127.0.0.1:11434/v1/models') {
+      return fakeResponse({ data: [{ id: 'local-b' }] })
+    }
+    throw new Error('connect ECONNREFUSED')
+  }) as typeof fetch
+  const fallbackGateways = await discoverLocalGateways({
+    baseUrl: 'http://127.0.0.1:3425/v1',
+    apiKey: 'loop-key',
+    fetchImpl: fallbackFetch,
+    timeoutMs: 500
+  })
+  assert.deepEqual(fallbackGateways, [
+    { baseUrl: 'http://127.0.0.1:3425/v1', models: ['local-a'] },
+    { baseUrl: 'http://127.0.0.1:11434/v1', models: ['local-b'] }
+  ])
+  const fallbackAuthFor = (url: string): string | undefined =>
+    fallbackCalls.find((entry) => entry.url === url)?.headers.authorization
+  assert.equal(fallbackAuthFor('http://127.0.0.1:3425/v1/models'), 'Bearer loop-key')
+  assert.equal(fallbackAuthFor('http://127.0.0.1:11434/v1/models'), undefined)
+
+  const badProtocol = expectMemoryError(
+    await captureError(discoverLocalGateways({ baseUrl: 'file:///etc/passwd', fetchImpl, timeoutMs: 500 })),
+    'INVALID_INPUT'
+  )
+  assert.match(badProtocol.message, /http:\/\/ or https:\/\//i)
 
   const none = await discoverLocalGateways({ fetchImpl, timeoutMs: 500 })
   assert.deepEqual(none, [])
@@ -1593,21 +1673,27 @@ test('buildAgentCliArgs constructs kimi, codex and opencode invocations', () => 
   assert.deepEqual(kimiNoModel.args, ['-p', '--stdin', '--output-format', 'text'])
   assert.equal(kimiNoModel.stdin, 'PROMPT')
 
+  // codex receives the prompt on stdin via the trailing "-" prompt argument.
   assert.deepEqual(buildAgentCliArgs('codex', 'gpt-5-codex', 'PROMPT'), {
     command: 'codex',
-    args: ['exec', '--skip-git-repo-check', '-m', 'gpt-5-codex', 'PROMPT']
+    args: ['exec', '--skip-git-repo-check', '-m', 'gpt-5-codex', '-'],
+    stdin: 'PROMPT'
   })
-  assert.deepEqual(buildAgentCliArgs('codex', '', 'PROMPT').args, [
-    'exec',
-    '--skip-git-repo-check',
-    'PROMPT'
-  ])
+  const codexNoModel = buildAgentCliArgs('codex', '', 'PROMPT')
+  assert.deepEqual(codexNoModel.args, ['exec', '--skip-git-repo-check', '-'])
+  assert.equal(codexNoModel.stdin, 'PROMPT')
+  assert.equal(codexNoModel.args.includes('PROMPT'), false)
 
+  // opencode still takes the message as an argument, so the spawn layer must keep it out of cmd.exe.
   assert.deepEqual(buildAgentCliArgs('opencode', 'opencode-go/deepseek-v4.1-flash', 'PROMPT'), {
     command: 'opencode',
-    args: ['run', '--model', 'opencode-go/deepseek-v4.1-flash', 'PROMPT']
+    args: ['run', '--model', 'opencode-go/deepseek-v4.1-flash', 'PROMPT'],
+    promptInArgs: true
   })
-  assert.deepEqual(buildAgentCliArgs('opencode', '', 'PROMPT').args, ['run', 'PROMPT'])
+  const opencodeNoModel = buildAgentCliArgs('opencode', '', 'PROMPT')
+  assert.deepEqual(opencodeNoModel.args, ['run', 'PROMPT'])
+  assert.equal(opencodeNoModel.promptInArgs, true)
+  assert.equal(opencodeNoModel.stdin, undefined)
 
   for (const agent of ['aider', '', 'unknown']) {
     const error = expectMemoryError(
@@ -1616,6 +1702,56 @@ test('buildAgentCliArgs constructs kimi, codex and opencode invocations', () => 
     )
     assert.match(error.message, /Unsupported agent CLI/)
   }
+})
+
+test('buildAgentCliArgs rejects unsafe or flag-like model names before any CLI call', () => {
+  const badModels = [
+    '-m',
+    '--model',
+    'bad model',
+    'bad\nmodel',
+    'bad\tmodel',
+    'bad\u0000model',
+    'a&b',
+    'a|b',
+    'a;b',
+    'a<b',
+    'a>b',
+    'a^b',
+    'a%b',
+    'a!b',
+    'a$b',
+    'a`b`',
+    'a"b',
+    "a'b",
+    'a(b)',
+    'a{b}',
+    'a[b]',
+    'a\\b',
+    '  gpt',
+    'gpt  ',
+    'a'.repeat(129)
+  ]
+  for (const agent of ['kimi', 'codex', 'opencode']) {
+    for (const model of badModels) {
+      const error = expectMemoryError(
+        captureThrow(() => buildAgentCliArgs(agent, model, 'PROMPT')),
+        'INVALID_INPUT'
+      )
+      assert.match(error.message, /Invalid Agent CLI model name/)
+      assert.equal(error.message.includes('bad\nmodel'), false)
+    }
+  }
+  for (const good of [
+    'gpt-5-codex',
+    'opencode-go/deepseek-v4.1-flash',
+    'provider/model@v1:tag_x',
+    'a'.repeat(128)
+  ]) {
+    assert.ok(buildAgentCliArgs('kimi', good, 'p').args.includes(good))
+  }
+  assert.equal(validateAgentModelName(''), '')
+  assert.equal(validateAgentModelName(undefined), '')
 })
 
 test('resolveAgentCommand resolves Windows npm .cmd/.bat shims and only shells batch files', () => {
@@ -1684,6 +1820,63 @@ test('resolveAgentCommand resolves Windows npm .cmd/.bat shims and only shells b
       command: 'kimi',
       shell: false
     })
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('assertSafeAgentSpawn refuses Windows .cmd/.bat shims for prompt arguments but allows stdin prompts', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pmem-agent-spawn-'))
+  try {
+    const cmdPath = path.join(base, 'opencode.cmd')
+    const exePath = path.join(base, 'opencode.exe')
+    fs.writeFileSync(cmdPath, '@echo off\r\n')
+    fs.writeFileSync(exePath, 'MZ')
+    const cmdResolution = resolveAgentCommand(cmdPath, { platform: 'win32', env: {} })
+    assert.equal(cmdResolution.shell, true)
+    const error = expectMemoryError(
+      captureThrow(() =>
+        assertSafeAgentSpawn(
+          cmdResolution,
+          { args: ['run', 'PROMPT'], promptInArgs: true },
+          { platform: 'win32' }
+        )
+      ),
+      'AGENT_CLI_FAILED'
+    )
+    assert.match(error.message, /Refusing to run a Windows batch\/cmd/)
+    assert.match(error.message, /stdin/)
+
+    // Without an explicit flag, a missing stdin still means the prompt sits in argv.
+    expectMemoryError(
+      captureThrow(() =>
+        assertSafeAgentSpawn(cmdResolution, { args: ['run', 'PROMPT'] }, { platform: 'win32' })
+      ),
+      'AGENT_CLI_FAILED'
+    )
+
+    // Prompts delivered over stdin are safe for npm-style .cmd/.bat shims.
+    assertSafeAgentSpawn(
+      cmdResolution,
+      { args: ['exec', '--skip-git-repo-check', '-'], stdin: 'PROMPT' },
+      { platform: 'win32' }
+    )
+
+    // Native executables bypass cmd.exe and may receive the prompt as an argument.
+    const exeResolution = resolveAgentCommand(exePath, { platform: 'win32', env: {} })
+    assert.equal(exeResolution.shell, false)
+    assertSafeAgentSpawn(
+      exeResolution,
+      { args: ['run', 'PROMPT'], promptInArgs: true },
+      { platform: 'win32' }
+    )
+
+    // Non-Windows platforms never need a shell for these invocations.
+    assertSafeAgentSpawn(
+      { command: 'opencode', shell: false },
+      { args: ['run', 'PROMPT'], promptInArgs: true },
+      { platform: 'darwin' }
+    )
   } finally {
     fs.rmSync(base, { recursive: true, force: true })
   }
@@ -1775,8 +1968,9 @@ test('consolidate runs agent-cli mode through the injected runner and rejects no
     assert.equal(calls[1].args.length, 3)
     assert.equal(calls[1].args[0], 'exec')
     assert.equal(calls[1].args[1], '--skip-git-repo-check')
-    assert.match(calls[1].args[2], /task_agent_fail/)
-    assert.equal(calls[1].stdin, undefined)
+    assert.equal(calls[1].args[2], '-')
+    assert.match(calls[1].stdin ?? '', /task_agent_fail/)
+    assert.equal(calls[1].args.includes('task_agent_fail'), false)
     const failWatermark = loadWatermark(env.projectId, env.root)
     assert.equal(failWatermark.runs[0].summary, 'Consolidation failed')
     assert.match(failWatermark.runs[0].error ?? '', /code 2/)
