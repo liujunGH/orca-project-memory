@@ -1,0 +1,48 @@
+{
+  "manifestVersion": 2,
+  "id": "project-memory",
+  "name": "Project Memory",
+  "version": "1.0.0",
+  "description": "Zero-MCP per-project long-term memory for Orca: Claude-style Markdown index, Codex-style scheduled offline consolidation, customizable extraction rules, Git history & rollback.",
+  "author": {
+    "name": "liujunGH",
+    "url": "https://github.com/liujunGH"
+  },
+  "repository": "https://github.com/liujunGH/orca-project-memory",
+  "license": "LicenseRef-MITNC-1.0",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "project-memory",
+        "title": "Project Memory",
+        "icon": "blocks",
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "project-memory.open",
+        "title": "Project Memory: Open Panel"
+      },
+      {
+        "id": "project-memory.consolidateNow",
+        "title": "Project Memory: Consolidate Now"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ]
+}

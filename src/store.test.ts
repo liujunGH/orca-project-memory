@@ -1,0 +1,2076 @@
+import { assert, test } from 'orca/testing'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import * as crypto from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import {
+  MAX_GLOBAL_RUNS,
+  MemoryError,
+  addRejected,
+  appendGlobalRun,
+  buildNoteFile,
+  buildPromptBlock,
+  clearApiKey,
+  commitProject,
+  containsSecret,
+  defaultConfig,
+  deleteNote,
+  ensureProject,
+  filterNotRejected,
+  fingerprintText,
+  getApiKey,
+  getCommitDiff,
+  getHistory,
+  getNote,
+  getProjectDir,
+  getProjectMeta,
+  getRejected,
+  initGit,
+  isRejectedCandidate,
+  listNotes,
+  listNoteViews,
+  listStoredProjects,
+  loadConfig,
+  loadGlobalRuns,
+  loadWatermark,
+  maskApiKey,
+  normalizeGlobalRunRecord,
+  normalizeRepoPath,
+  parseNoteFile,
+  projectExists,
+  projectIdFor,
+  readIndex,
+  rebuildIndex,
+  removeRejected,
+  resolveRoot,
+  rollbackToCommit,
+  saveConfig,
+  saveGlobalRuns,
+  saveNote,
+  saveProjectMeta,
+  saveWatermark,
+  setApiKey,
+  slugifyTitle,
+  sweepExpired,
+  toNoteView,
+  updateWatermark
+} from './store'
+import {
+  DEFAULT_EXTRACTION_RULES,
+  LEGACY_DEFAULT_EXTRACTION_RULES,
+  isLegacyDefaultRules
+} from './rules'
+import type {
+  GlobalConfig,
+  GlobalRunRecord,
+  Note,
+  ProjectMeta,
+  RejectedEntry,
+  RunRecord,
+  SaveNoteInput
+} from './model'
+
+function testWithTemp(name: string, fn: (base: string) => void): void {
+  test(name, () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-store-'))
+    try {
+      fn(base)
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true })
+    }
+  })
+}
+
+function expectMemoryError(fn: () => unknown, code: string, pattern?: RegExp): MemoryError {
+  try {
+    fn()
+  } catch (error) {
+    assert.ok(error instanceof MemoryError, `expected MemoryError, got ${String(error)}`)
+    const memoryError = error as MemoryError
+    assert.equal(memoryError.code, code)
+    if (pattern) assert.match(memoryError.message, pattern)
+    return memoryError
+  }
+  assert.fail(`expected MemoryError(${code})`)
+}
+
+function baseNote(overrides: Partial<SaveNoteInput> = {}): SaveNoteInput {
+  return {
+    title: 'Example Note',
+    category: 'reference',
+    description: 'One line summary',
+    why: 'Why it matters',
+    how: 'How to apply it',
+    ...overrides
+  }
+}
+
+function makeProject(
+  base: string,
+  options?: { repoName?: string; name?: string; rootName?: string }
+): { root: string; repo: string; meta: ProjectMeta; id: string; projectDir: string } {
+  const root = path.join(base, options?.rootName ?? 'root')
+  const repo = path.join(base, options?.repoName ?? 'repo')
+  fs.mkdirSync(repo, { recursive: true })
+  const meta = ensureProject({ path: repo, name: options?.name ?? options?.repoName ?? 'Demo' }, root)
+  return { root, repo, meta, id: meta.id, projectDir: getProjectDir(meta.id, root) }
+}
+
+function runGit(dir: string, ...args: string[]): string {
+  return execFileSync('git', ['-C', dir, ...args], {
+    encoding: 'utf8',
+    timeout: 15000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+  }) as string
+}
+
+function collectFiles(dir: string): string[] {
+  const out: string[] = []
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === '.git') continue
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) out.push(...collectFiles(full))
+    else out.push(full)
+  }
+  return out
+}
+
+testWithTemp('config defaults, deep merge, normalization and read-only missing root', (base) => {
+  const missingRoot = path.join(base, 'not-created')
+  const cfg = loadConfig(missingRoot)
+  assert.equal(cfg.version, 1)
+  assert.equal(cfg.extractionRules, DEFAULT_EXTRACTION_RULES)
+  assert.deepEqual(cfg.execution, {
+    mode: 'openai-http',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: '',
+    agent: 'kimi',
+    timeoutMs: 60000
+  })
+  assert.deepEqual(cfg.schedule, {
+    enabled: false,
+    frequency: 'daily',
+    timeOfDay: '03:00',
+    weekday: 1,
+    missedRunPolicy: 'catch-up'
+  })
+  assert.deepEqual(cfg.collector, {})
+  assert.equal(Number.isNaN(Date.parse(cfg.updatedAt)), false)
+  const defaults = defaultConfig()
+  assert.equal(defaults.version, 1)
+  assert.equal(defaults.extractionRules, DEFAULT_EXTRACTION_RULES)
+  assert.equal(fs.existsSync(missingRoot), false)
+
+  assert.equal(getApiKey(missingRoot), null)
+  assert.deepEqual(listStoredProjects(missingRoot), [])
+  assert.deepEqual(loadWatermark('project-12345678', missingRoot), {
+    lastConsolidatedAt: null,
+    lastCheckedAt: null,
+    lastCommit: null,
+    processedIds: [],
+    runs: []
+  })
+  assert.deepEqual(getRejected('project-12345678', missingRoot), [])
+  assert.deepEqual(getHistory('project-12345678', 5, missingRoot), [])
+  assert.equal(projectExists('project-12345678', missingRoot), false)
+  assert.equal(getProjectMeta('project-12345678', missingRoot), null)
+  assert.equal(readIndex('project-12345678', missingRoot), '')
+  assert.deepEqual(listNotes('project-12345678', missingRoot), [])
+  assert.equal(fs.existsSync(missingRoot), false)
+
+  const root = path.join(base, 'root')
+  const saved1 = saveConfig(
+    { execution: { model: 'qwen-local', timeoutMs: 12345 } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal(saved1.execution.model, 'qwen-local')
+  assert.equal(saved1.execution.timeoutMs, 12345)
+  assert.equal(saved1.execution.baseUrl, 'http://127.0.0.1:11434/v1')
+  assert.equal(saved1.execution.agent, 'kimi')
+  assert.equal(saved1.execution.mode, 'openai-http')
+  assert.equal(saved1.extractionRules, DEFAULT_EXTRACTION_RULES)
+  const disk1 = JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8'))
+  assert.deepEqual(disk1.execution, saved1.execution)
+  assert.equal(disk1.version, 1)
+
+  const customRules = 'CUSTOM EXTRACTION RULES'
+  const saved2 = saveConfig(
+    {
+      extractionRules: customRules,
+      schedule: {
+        enabled: true,
+        frequency: 'weekly',
+        timeOfDay: '99:99',
+        weekday: 9,
+        missedRunPolicy: 'sometimes'
+      }
+    } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal(saved2.extractionRules, customRules)
+  assert.deepEqual(saved2.schedule, {
+    enabled: true,
+    frequency: 'weekly',
+    timeOfDay: '03:00',
+    weekday: 6,
+    missedRunPolicy: 'catch-up'
+  })
+  const saved3 = saveConfig({ schedule: { weekday: -4 } } as unknown as Partial<GlobalConfig>, root)
+  assert.equal(saved3.extractionRules, customRules)
+  assert.deepEqual(saved3.schedule, {
+    enabled: true,
+    frequency: 'weekly',
+    timeOfDay: '03:00',
+    weekday: 0,
+    missedRunPolicy: 'catch-up'
+  })
+  const saved4 = saveConfig(
+    { schedule: { frequency: 'hourly' } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal(saved4.schedule.frequency, 'daily')
+  assert.equal(saved4.schedule.enabled, true)
+  assert.equal(saved4.extractionRules, customRules)
+  const saved5 = saveConfig({ collector: { orcaDbPath: '/tmp/orca.db' } }, root)
+  assert.equal(saved5.collector.orcaDbPath, '/tmp/orca.db')
+  const saved6 = saveConfig({ collector: { kimiHome: '/tmp/kimi' } }, root)
+  assert.equal(saved6.collector.orcaDbPath, '/tmp/orca.db')
+  assert.equal(saved6.collector.kimiHome, '/tmp/kimi')
+  const saved7 = saveConfig({ collector: { orcaDbPath: '' } }, root)
+  assert.equal(saved7.collector.orcaDbPath, undefined)
+  assert.equal(saved7.collector.kimiHome, '/tmp/kimi')
+  const saved8 = saveConfig(
+    {
+      collector: {
+        sessionDbPath: '/tmp/agent-session-domain.db',
+        botsRoot: '/tmp/orca-bots'
+      }
+    },
+    root
+  )
+  assert.equal(saved8.collector.sessionDbPath, '/tmp/agent-session-domain.db')
+  assert.equal(saved8.collector.botsRoot, '/tmp/orca-bots')
+  const saved9 = saveConfig({ collector: { sessionDbPath: '   ' } }, root)
+  assert.equal(saved9.collector.sessionDbPath, undefined)
+  assert.equal(saved9.collector.botsRoot, '/tmp/orca-bots')
+  assert.equal(saved9.collector.kimiHome, '/tmp/kimi')
+  assert.equal(loadConfig(root).extractionRules, customRules)
+
+  const badRoot = path.join(base, 'bad-config')
+  fs.mkdirSync(badRoot, { recursive: true })
+  fs.writeFileSync(
+    path.join(badRoot, 'config.json'),
+    JSON.stringify({
+      version: 1,
+      extractionRules: 'keep me',
+      execution: { mode: 'bogus', timeoutMs: -5 },
+      schedule: {
+        enabled: 'yes',
+        frequency: 'hourly',
+        timeOfDay: '25:00',
+        weekday: 99,
+        missedRunPolicy: 'never'
+      },
+      collector: { orcaDbPath: '   ', kimiHome: '/kimi' },
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    })
+  )
+  const normalized = loadConfig(badRoot)
+  assert.equal(normalized.extractionRules, 'keep me')
+  assert.equal(normalized.execution.mode, 'openai-http')
+  assert.equal(normalized.execution.timeoutMs, 60000)
+  assert.deepEqual(normalized.schedule, {
+    enabled: false,
+    frequency: 'daily',
+    timeOfDay: '03:00',
+    weekday: 6,
+    missedRunPolicy: 'catch-up'
+  })
+  assert.deepEqual(normalized.collector, { kimiHome: '/kimi' })
+  assert.equal(normalized.updatedAt, '2026-01-01T00:00:00.000Z')
+
+  const corruptRoot = path.join(base, 'corrupt-config')
+  fs.mkdirSync(corruptRoot, { recursive: true })
+  fs.writeFileSync(path.join(corruptRoot, 'config.json'), '{not json')
+  const fromCorrupt = loadConfig(corruptRoot)
+  assert.equal(fromCorrupt.extractionRules, DEFAULT_EXTRACTION_RULES)
+  assert.equal(fs.readFileSync(path.join(corruptRoot, 'config.json'), 'utf8'), '{not json')
+})
+
+testWithTemp('upgrades legacy built-in rules on load while preserving custom rules', (base) => {
+  assert.equal(
+    DEFAULT_EXTRACTION_RULES.includes('唯一准入门槛是「防错价值」'),
+    true
+  )
+  assert.match(DEFAULT_EXTRACTION_RULES, /单次验收战报与统计数字/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /\/tmp\//)
+  assert.match(DEFAULT_EXTRACTION_RULES, /瞬时环境运行状态快照/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /一次性兼容性探针/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /DDL 补列/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /bot-chat/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /\[所有者拍板\]/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /≤500 字/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /验收批次或 Lane/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /OP\.\.\. \/ EXP\.\.\. \/ FC\.\.\. \/ TC-\.\.\./)
+  assert.match(DEFAULT_EXTRACTION_RULES, /还原时间戳或待修缺陷清单/)
+  assert.equal(LEGACY_DEFAULT_EXTRACTION_RULES.length, 2)
+  assert.equal(isLegacyDefaultRules(LEGACY_DEFAULT_EXTRACTION_RULES[0]), true)
+  assert.equal(isLegacyDefaultRules(LEGACY_DEFAULT_EXTRACTION_RULES[1]), true)
+  assert.equal(isLegacyDefaultRules(DEFAULT_EXTRACTION_RULES), false)
+  assert.equal(isLegacyDefaultRules('CUSTOM RULES'), false)
+
+  // The previous strict default must also upgrade smoothly to the latest default.
+  const previousStrict = LEGACY_DEFAULT_EXTRACTION_RULES.find((rules) =>
+    rules.includes('唯一准入门槛是「防错价值」')
+  )
+  assert.ok(previousStrict)
+  assert.equal(previousStrict.includes('bot-chat'), false)
+
+  const legacyRoot = path.join(base, 'legacy-config')
+  fs.mkdirSync(legacyRoot, { recursive: true })
+  fs.writeFileSync(
+    path.join(legacyRoot, 'config.json'),
+    JSON.stringify({
+      version: 1,
+      extractionRules: LEGACY_DEFAULT_EXTRACTION_RULES[0],
+      execution: { mode: 'openai-http', model: 'my-model' },
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    })
+  )
+  const upgraded = loadConfig(legacyRoot)
+  assert.equal(upgraded.extractionRules, DEFAULT_EXTRACTION_RULES)
+  assert.equal(upgraded.execution.model, 'my-model')
+  const disk = JSON.parse(fs.readFileSync(path.join(legacyRoot, 'config.json'), 'utf8'))
+  assert.equal(disk.extractionRules, DEFAULT_EXTRACTION_RULES)
+
+  const strictLegacyRoot = path.join(base, 'strict-legacy-config')
+  fs.mkdirSync(strictLegacyRoot, { recursive: true })
+  fs.writeFileSync(
+    path.join(strictLegacyRoot, 'config.json'),
+    JSON.stringify({ version: 1, extractionRules: previousStrict })
+  )
+  assert.equal(loadConfig(strictLegacyRoot).extractionRules, DEFAULT_EXTRACTION_RULES)
+
+  const crlfRoot = path.join(base, 'crlf-config')
+  fs.mkdirSync(crlfRoot, { recursive: true })
+  fs.writeFileSync(
+    path.join(crlfRoot, 'config.json'),
+    JSON.stringify({
+      version: 1,
+      extractionRules: `${LEGACY_DEFAULT_EXTRACTION_RULES[0].replace(/\n/g, '\r\n')}\n`
+    })
+  )
+  assert.equal(loadConfig(crlfRoot).extractionRules, DEFAULT_EXTRACTION_RULES)
+
+  const customRoot = path.join(base, 'custom-config')
+  fs.mkdirSync(customRoot, { recursive: true })
+  fs.writeFileSync(
+    path.join(customRoot, 'config.json'),
+    JSON.stringify({ version: 1, extractionRules: 'MY CUSTOM RULES' })
+  )
+  assert.equal(loadConfig(customRoot).extractionRules, 'MY CUSTOM RULES')
+})
+
+testWithTemp('resolveRoot honors explicit root, environment override and default home shape', (base) => {
+  const oldEnv = process.env.ORCA_PROJECT_MEMORY_HOME
+  try {
+    const envRoot = path.join(base, 'env-root')
+    const explicitRoot = path.join(base, 'explicit-root')
+    process.env.ORCA_PROJECT_MEMORY_HOME = `  ${envRoot}  `
+    assert.equal(resolveRoot(), path.resolve(envRoot))
+    assert.equal(resolveRoot(explicitRoot), path.resolve(explicitRoot))
+    assert.equal(fs.existsSync(envRoot), false)
+    delete process.env.ORCA_PROJECT_MEMORY_HOME
+    assert.equal(resolveRoot(), path.join(os.homedir(), '.orca', 'project-memory'))
+  } finally {
+    if (oldEnv === undefined) delete process.env.ORCA_PROJECT_MEMORY_HOME
+    else process.env.ORCA_PROJECT_MEMORY_HOME = oldEnv
+  }
+})
+
+testWithTemp('API keys stay in secrets.json, are masked, and clear safely', (base) => {
+  const root = path.join(base, 'secrets-root')
+  const secretKey = '  sk-test-1234567890abcdef  '
+  const trimmedKey = secretKey.trim()
+  setApiKey(secretKey, root)
+  assert.equal(getApiKey(root), trimmedKey)
+  const secretsRaw = JSON.parse(fs.readFileSync(path.join(root, 'secrets.json'), 'utf8'))
+  assert.equal(secretsRaw.apiKey, trimmedKey)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(path.join(root, 'secrets.json')).mode & 0o777, 0o600)
+    assert.equal(fs.statSync(root).mode & 0o777, 0o700)
+  }
+
+  saveConfig(
+    { execution: { model: 'secret-check' } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  const configRaw = fs.readFileSync(path.join(root, 'config.json'), 'utf8')
+  assert.equal(configRaw.includes(trimmedKey), false)
+  assert.equal(configRaw.includes('apiKey'), false)
+  const configParsed = JSON.parse(configRaw)
+  assert.equal('apiKey' in configParsed, false)
+
+  const sneaky = saveConfig(
+    { apiKey: trimmedKey, execution: { model: 'sneaky' } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal('apiKey' in (sneaky as unknown as Record<string, unknown>), false)
+  assert.equal(fs.readFileSync(path.join(root, 'config.json'), 'utf8').includes(trimmedKey), false)
+
+  assert.equal(maskApiKey(''), '')
+  assert.equal(maskApiKey(null), '')
+  assert.equal(maskApiKey(undefined), '')
+  assert.equal(maskApiKey('short'), '••••')
+  assert.equal(maskApiKey('12345678'), '••••')
+  const masked = maskApiKey(trimmedKey)
+  assert.equal(masked, `${trimmedKey.slice(0, 3)}…${trimmedKey.slice(-4)}`)
+  assert.equal(masked.includes(trimmedKey), false)
+  assert.equal(masked, 'sk-…cdef')
+
+  expectMemoryError(() => setApiKey('   ', root), 'INVALID_INPUT')
+  clearApiKey(root)
+  assert.equal(getApiKey(root), null)
+  assert.equal(fs.existsSync(path.join(root, 'secrets.json')), false)
+  clearApiKey(root)
+
+  fs.writeFileSync(path.join(root, 'secrets.json'), 'not json')
+  assert.equal(getApiKey(root), null)
+  clearApiKey(root)
+  assert.equal(fs.existsSync(path.join(root, 'secrets.json')), false)
+
+  fs.writeFileSync(
+    path.join(root, 'secrets.json'),
+    JSON.stringify({ other: 'keep', apiKey: 'abc' })
+  )
+  clearApiKey(root)
+  const rest = JSON.parse(fs.readFileSync(path.join(root, 'secrets.json'), 'utf8'))
+  assert.equal(rest.other, 'keep')
+  assert.equal('apiKey' in rest, false)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(path.join(root, 'secrets.json')).mode & 0o777, 0o600)
+  }
+})
+
+testWithTemp('projectIdFor normalizes paths and is safe for CJK directories', (base) => {
+  const repo = path.join(base, 'My Repo 2026')
+  fs.mkdirSync(repo)
+  const normalized = normalizeRepoPath(repo)
+  const expectedHash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 8)
+  const id = projectIdFor(repo)
+  assert.equal(id, `my-repo-2026-${expectedHash}`)
+  assert.equal(projectIdFor(repo), id)
+  assert.equal(projectIdFor(`${repo}${path.sep}`), id)
+  assert.equal(projectIdFor(`${repo}${path.sep}${path.sep}`), id)
+  assert.equal(projectIdFor(path.relative(process.cwd(), repo)), id)
+  assert.equal(normalizeRepoPath(repo), normalized)
+  assert.equal(normalizeRepoPath(`${repo}${path.sep}`), normalized)
+  assert.equal(normalizeRepoPath('/'), '/')
+
+  const link = path.join(base, 'repo-link')
+  fs.symlinkSync(repo, link, 'dir')
+  assert.equal(normalizeRepoPath(link), normalized)
+  assert.equal(projectIdFor(link), id)
+
+  const ghost = path.join(base, 'Ghost Dir')
+  const ghostNormalized = path.resolve(ghost)
+  const ghostHash = crypto.createHash('sha256').update(ghostNormalized).digest('hex').slice(0, 8)
+  assert.equal(projectIdFor(ghost), `ghost-dir-${ghostHash}`)
+
+  const cjk = path.join(base, '项目记忆')
+  fs.mkdirSync(cjk)
+  const cjkId = projectIdFor(cjk)
+  assert.match(cjkId, /^project-[0-9a-f]{8}$/)
+  assert.equal(cjkId, projectIdFor(`${cjk}${path.sep}`))
+  assert.equal(cjkId.includes('项目'), false)
+  const root = path.join(base, 'root')
+  const meta = ensureProject({ path: cjk }, root)
+  assert.equal(meta.id, cjkId)
+  assert.equal(meta.name, '项目记忆')
+  assert.equal(getProjectDir(cjkId, root), path.join(root, cjkId))
+  assert.equal(fs.existsSync(getProjectDir(cjkId, root)), true)
+
+  const mixed = path.join(base, '项目Repo')
+  fs.mkdirSync(mixed)
+  assert.match(projectIdFor(mixed), /^repo-[0-9a-f]{8}$/)
+
+  expectMemoryError(() => normalizeRepoPath(''), 'INVALID_INPUT')
+  expectMemoryError(() => normalizeRepoPath('   '), 'INVALID_INPUT')
+  expectMemoryError(() => projectIdFor(''), 'INVALID_INPUT')
+  expectMemoryError(() => getProjectDir('..', root), 'INVALID_INPUT')
+})
+
+testWithTemp('slugifyTitle builds safe slugs, hashes CJK titles and rejects unsafe explicit slugs', (base) => {
+  assert.equal(slugifyTitle('Hello, World!'), 'hello-world')
+  assert.equal(slugifyTitle('  API -- v2__Design  '), 'api-v2-design')
+  assert.equal(slugifyTitle('Release  2026: Plan'), 'release-2026-plan')
+  assert.equal(slugifyTitle('a'.repeat(80)), 'a'.repeat(48))
+  const longSlug = slugifyTitle('word '.repeat(30))
+  assert.ok(longSlug.length <= 48)
+  assert.equal(longSlug.endsWith('-'), false)
+  assert.match(longSlug, /^[a-z0-9][a-z0-9-]*$/)
+  const ctrlHash = crypto
+    .createHash('sha256')
+    .update('窗口 Ctrl+C 规范'.normalize('NFKC').trim())
+    .digest('hex')
+    .slice(0, 6)
+  assert.equal(slugifyTitle('窗口 Ctrl+C 规范'), `ctrl-c-${ctrlHash}`)
+  assert.match(slugifyTitle('窗口 Ctrl+C 规范'), /^ctrl-c-[0-9a-f]{6}$/)
+  assert.match(slugifyTitle('SQL 执行边界'), /^sql-[0-9a-f]{6}$/)
+  assert.match(slugifyTitle('UAT 同步规则'), /^uat-[0-9a-f]{6}$/)
+  assert.notEqual(slugifyTitle('SQL 执行边界'), slugifyTitle('SQL 执行边界（二）'))
+  assert.equal(slugifyTitle('hello', 'explicit-safe-1'), 'explicit-safe-1')
+
+  const cjkTitle = '项目记忆整理规则'
+  const expectedCjk = `topic-${crypto.createHash('sha256').update(cjkTitle.normalize('NFKC').trim()).digest('hex').slice(0, 8)}`
+  assert.equal(slugifyTitle(cjkTitle), expectedCjk)
+  assert.match(slugifyTitle(cjkTitle), /^topic-[0-9a-f]{8}$/)
+  assert.equal(slugifyTitle(cjkTitle).startsWith('note'), false)
+  const fullWidthPadded = `topic-${crypto.createHash('sha256').update('项目记忆'.normalize('NFKC').trim()).digest('hex').slice(0, 8)}`
+  assert.equal(slugifyTitle('　项目记忆　'), fullWidthPadded)
+  assert.match(slugifyTitle('！！！'), /^topic-[0-9a-f]{8}$/)
+  assert.notEqual(slugifyTitle('甲'), slugifyTitle('乙'))
+
+  const unsafe = ['Bad Slug', '../up', 'a/b', '-leading', '', '中文', 'a'.repeat(65), 'UPPER', 'has_underscore']
+  for (const bad of unsafe) {
+    expectMemoryError(() => slugifyTitle('ignored', bad), 'INVALID_SLUG')
+  }
+
+  const { root, id, projectDir } = makeProject(base)
+  const now = new Date('2026-01-01T00:00:00.000Z')
+  const first = saveNote(id, baseNote({ title: 'Deploy Steps' }), { root, now, commit: false }).note
+  const second = saveNote(id, baseNote({ title: 'Deploy Steps' }), { root, now, commit: false }).note
+  const third = saveNote(id, baseNote({ title: 'Deploy Steps' }), { root, now, commit: false }).note
+  assert.equal(first.slug, 'deploy-steps')
+  assert.equal(second.slug, 'deploy-steps-2')
+  assert.equal(third.slug, 'deploy-steps-3')
+  assert.notEqual(second.id, first.id)
+
+  fs.writeFileSync(path.join(projectDir, 'topics', 'custom.md'), 'not a note')
+  const custom = saveNote(id, baseNote({ title: 'Custom Slug Note', slug: 'custom' }), {
+    root,
+    now,
+    commit: false
+  }).note
+  assert.equal(custom.slug, 'custom-2')
+
+  const updatedFirst = saveNote(
+    id,
+    baseNote({ slug: 'deploy-steps', title: 'Deploy Steps', description: 'changed' }),
+    { root, now, commit: false }
+  )
+  assert.equal(updatedFirst.created, false)
+  assert.equal(updatedFirst.note.id, first.id)
+  assert.equal(updatedFirst.note.slug, 'deploy-steps')
+
+  const cjkSaved = saveNote(id, baseNote({ title: '发布流程' }), { root, now, commit: false }).note
+  assert.match(cjkSaved.slug, /^topic-[0-9a-f]{8}$/)
+  expectMemoryError(
+    () => saveNote(id, baseNote({ slug: 'Bad Slug' }), { root, now, commit: false }),
+    'INVALID_SLUG'
+  )
+})
+
+testWithTemp('ensureProject and saveProjectMeta maintain project metadata', (base) => {
+  const root = path.join(base, 'root')
+  const repo = path.join(base, 'My Project')
+  fs.mkdirSync(repo)
+  const worktree = path.join(base, 'My Project Worktree')
+  fs.mkdirSync(worktree)
+  const meta = ensureProject({ path: repo, worktreePaths: [worktree, worktree] }, root)
+  const normalizedRepo = normalizeRepoPath(repo)
+  const normalizedWorktree = normalizeRepoPath(worktree)
+  assert.equal(meta.id, projectIdFor(repo))
+  assert.equal(meta.name, 'My Project')
+  assert.equal(meta.path, normalizedRepo)
+  assert.deepEqual(meta.worktreePaths, [normalizedRepo, normalizedWorktree])
+  assert.equal(meta.enabled, true)
+  assert.equal(meta.rulesOverride, null)
+  assert.equal(meta.scheduleOverride, null)
+  assert.equal(meta.modelOverride, null)
+  assert.equal(meta.createdAt, meta.updatedAt)
+  assert.match(meta.createdAt, /^\d{4}-\d{2}-\d{2}T/)
+  const dir = getProjectDir(meta.id, root)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'project.json'), 'utf8')), meta)
+  assert.equal(fs.existsSync(path.join(dir, 'MEMORY.md')), true)
+  assert.equal(readIndex(meta.id, root).includes('_No memories yet._'), true)
+
+  const secondWorktree = path.join(base, 'Second WT')
+  fs.mkdirSync(secondWorktree)
+  const updated = ensureProject(
+    { path: repo, name: 'Renamed', enabled: false, worktreePaths: [normalizedWorktree, secondWorktree] },
+    root
+  )
+  assert.equal(updated.name, 'Renamed')
+  assert.equal(updated.enabled, false)
+  assert.deepEqual(updated.worktreePaths, [
+    normalizedRepo,
+    normalizedWorktree,
+    normalizeRepoPath(secondWorktree)
+  ])
+  assert.equal(updated.createdAt, meta.createdAt)
+  const again = ensureProject({ path: repo, name: 'Renamed', worktreePaths: [secondWorktree] }, root)
+  assert.deepEqual(again.worktreePaths, updated.worktreePaths)
+  assert.equal(again.enabled, false)
+
+  assert.equal(projectExists(meta.id, root), true)
+  assert.equal(projectExists('missing-12345678', root), false)
+  assert.equal(getProjectMeta('missing-12345678', root), null)
+  const stored = listStoredProjects(root)
+  assert.equal(stored.length, 1)
+  assert.equal(stored[0].id, meta.id)
+  fs.mkdirSync(path.join(root, 'Bad_Name'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'corrupt-12345678'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'corrupt-12345678', 'project.json'), '{bad')
+  assert.equal(listStoredProjects(root).length, 1)
+
+  const saved = saveProjectMeta(
+    meta.id,
+    {
+      id: 'other-12345678',
+      name: 'Meta Name',
+      rulesOverride: 'rules text',
+      scheduleOverride: {
+        enabled: true,
+        frequency: 'weekly',
+        timeOfDay: '9:99',
+        weekday: -2
+      },
+      modelOverride: { mode: 'agent-cli', model: 'k', timeoutMs: 1000 },
+      worktreePaths: [worktree],
+      enabled: true
+    } as Partial<ProjectMeta>,
+    { root, now: new Date('2026-02-01T00:00:00.000Z') }
+  )
+  assert.equal(saved.id, meta.id)
+  assert.equal(saved.name, 'Meta Name')
+  assert.equal(saved.rulesOverride, 'rules text')
+  assert.deepEqual(saved.scheduleOverride, {
+    enabled: true,
+    frequency: 'weekly',
+    timeOfDay: '03:00',
+    weekday: 0
+  })
+  assert.deepEqual(saved.modelOverride, { mode: 'agent-cli', model: 'k', timeoutMs: 1000 })
+  assert.deepEqual(saved.worktreePaths, [normalizedWorktree])
+  assert.equal(saved.enabled, true)
+  assert.equal(saved.updatedAt, '2026-02-01T00:00:00.000Z')
+  assert.deepEqual(getProjectMeta(meta.id, root), saved)
+  expectMemoryError(() => saveProjectMeta('missing-12345678', {}, { root }), 'INVALID_INPUT')
+})
+
+testWithTemp('saveNote add/update/list/get formats markdown and folds history', (base) => {
+  const { root, id } = makeProject(base, { repoName: 'demo-repo', name: 'Demo' })
+  const t0 = new Date('2026-01-01T10:00:00.000Z')
+  const t1 = new Date('2026-01-01T11:00:00.000Z')
+  const t2 = new Date('2026-01-01T12:00:00.000Z')
+  const t3 = new Date('2026-01-01T13:00:00.000Z')
+  const t4 = new Date('2026-01-01T14:00:00.000Z')
+  const t5 = new Date('2026-01-01T15:00:00.000Z')
+
+  const added = saveNote(
+    id,
+    baseNote({ title: 'Build Steps', description: 'Run tests before commit' }),
+    { root, now: t0, commit: false }
+  )
+  assert.equal(added.created, true)
+  assert.equal(added.commit, null)
+  const note = added.note
+  assert.match(note.id, /^note_[0-9a-f]{12}$/)
+  assert.equal(note.slug, 'build-steps')
+  assert.equal(note.updated, t0.toISOString())
+  assert.equal(note.expiresAt, null)
+  assert.equal(note.source, 'manual')
+  assert.equal(note.historyCount, 0)
+  assert.equal(note.content, buildNoteFile(note))
+  const lines = note.content.split('\n')
+  assert.equal(lines[0], '---')
+  assert.equal(lines[1], `id: ${JSON.stringify(note.id)}`)
+  assert.equal(lines[2], 'title: "Build Steps"')
+  assert.equal(lines[3], 'category: "reference"')
+  assert.equal(lines[4], 'description: "Run tests before commit"')
+  assert.equal(lines[5], `updated: "${t0.toISOString()}"`)
+  assert.equal(lines[6], 'source: "manual"')
+  assert.equal(lines[7], '---')
+  assert.equal(lines[8], '')
+  assert.equal(lines[9], '# Build Steps')
+  assert.equal(lines[10], '')
+  assert.equal(lines[11], '[Current Memory]')
+  assert.equal(lines[12], 'Why:')
+  assert.equal(lines[13], 'Why it matters')
+  assert.equal(lines[14], '')
+  assert.equal(lines[15], 'How to apply:')
+  assert.equal(lines[16], 'How to apply it')
+  assert.equal(note.content.endsWith('\n'), true)
+  assert.equal(note.content.includes('[Memory History]'), false)
+  assert.deepEqual(parseNoteFile(note.content, note.slug), note)
+
+  assert.deepEqual(getNote(id, 'build-steps', root), note)
+  assert.deepEqual(getNote(id, note.id, root), note)
+  assert.equal(getNote(id, 'missing', root), null)
+  assert.deepEqual(listNotes(id, root), [note])
+  const views = listNoteViews(id, new Date('2026-01-02T00:00:00.000Z'), root)
+  assert.equal(views.length, 1)
+  assert.equal(views[0].bytes, Buffer.byteLength(note.content, 'utf8'))
+  assert.equal(views[0].expired, false)
+  assert.equal(views[0].expiresInMs, null)
+
+  const index = readIndex(id, root)
+  assert.equal(
+    index.split('\n')[0],
+    '<!-- project-memory:index:start (auto-generated; do not edit; edit topics/<slug>.md instead) -->'
+  )
+  assert.match(index, /# Project Memory Index/)
+  assert.match(index, /## \[reference\]/)
+  assert.match(index, /- \*\*Build Steps\*\* — `build-steps` — Run tests before commit/)
+  assert.match(index, /<!-- project-memory:index:end -->/)
+  assert.equal(index.includes('## [convention]'), false)
+
+  const upd1 = saveNote(
+    id,
+    baseNote({ id: note.id, title: 'Build Steps', description: 'Updated summary' }),
+    { root, now: t1, commit: false }
+  )
+  assert.equal(upd1.created, false)
+  assert.equal(upd1.note.id, note.id)
+  assert.equal(upd1.note.slug, 'build-steps')
+  assert.equal(upd1.note.updated, t1.toISOString())
+  assert.equal(upd1.note.historyCount, 0)
+  assert.equal(upd1.note.description, 'Updated summary')
+  assert.equal(upd1.note.source, 'manual')
+  assert.equal(upd1.note.content.includes('[Memory History]'), false)
+
+  const upd2 = saveNote(
+    id,
+    baseNote({ id: note.id, title: 'Build Steps', description: 'Updated summary', why: 'Why two', how: 'How two' }),
+    { root, now: t2, commit: false }
+  )
+  assert.equal(upd2.note.historyCount, 1)
+  assert.equal(upd2.note.content.includes(`### ${t1.toISOString()}`), true)
+  assert.equal(upd2.note.content.includes('Why it matters'), true)
+  assert.ok(upd2.note.content.indexOf('[Current Memory]') < upd2.note.content.indexOf('[Memory History]'))
+  assert.equal(parseNoteFile(upd2.note.content, 'build-steps')?.historyCount, 1)
+
+  const upd3 = saveNote(
+    id,
+    baseNote({ slug: 'build-steps', title: 'Build Steps', description: 'Updated summary', why: 'Why three', how: 'How three' }),
+    { root, now: t3, commit: false }
+  )
+  assert.equal(upd3.note.historyCount, 2)
+  const upd4 = saveNote(
+    id,
+    baseNote({ id: note.id, title: 'Build Steps', description: 'Updated summary', why: 'Why four', how: 'How four' }),
+    { root, now: t4, commit: false }
+  )
+  assert.equal(upd4.note.historyCount, 3)
+  const upd5 = saveNote(
+    id,
+    baseNote({ id: note.id, title: 'Build Steps', description: 'Updated summary', why: 'Why five', how: 'How five' }),
+    { root, now: t5, commit: false }
+  )
+  assert.equal(upd5.note.historyCount, 3)
+  const historyContent = upd5.note.content
+  assert.ok(historyContent.indexOf(`### ${t4.toISOString()}`) < historyContent.indexOf(`### ${t3.toISOString()}`))
+  assert.ok(historyContent.indexOf(`### ${t3.toISOString()}`) < historyContent.indexOf(`### ${t2.toISOString()}`))
+  assert.equal(historyContent.includes(`### ${t1.toISOString()}`), false)
+  assert.equal(historyContent.includes('Why it matters'), false)
+
+  const t6 = new Date('2026-01-01T16:00:00.000Z')
+  const auto = saveNote(
+    id,
+    baseNote({
+      id: note.id,
+      title: 'Build Steps',
+      description: 'Updated summary',
+      why: 'Why five',
+      how: 'How five',
+      source: 'auto'
+    }),
+    { root, now: t6, commit: false }
+  )
+  assert.equal(auto.note.source, 'auto')
+  assert.equal(auto.note.historyCount, 3)
+
+  const t7 = new Date('2026-01-01T17:00:00.000Z')
+  const expiresUpd = saveNote(
+    id,
+    baseNote({
+      id: note.id,
+      title: 'Build Steps',
+      description: 'Updated summary',
+      why: 'Why five',
+      how: 'How five',
+      expiresAt: '2026-02-01T08:00:00+08:00'
+    }),
+    { root, now: t7, commit: false }
+  )
+  assert.equal(expiresUpd.note.expiresAt, '2026-02-01T00:00:00.000Z')
+  assert.equal(expiresUpd.note.source, 'auto')
+  const expiresLine = expiresUpd.note.content.split('\n').find((line) => line.startsWith('expiresAt:'))
+  assert.equal(expiresLine, 'expiresAt: "2026-02-01T00:00:00.000Z"')
+
+  const t8 = new Date('2026-01-01T18:00:00.000Z')
+  const cleared = saveNote(
+    id,
+    baseNote({
+      id: note.id,
+      title: 'Build Steps',
+      description: 'Updated summary',
+      why: 'Why five',
+      how: 'How five',
+      expiresAt: ''
+    }),
+    { root, now: t8, commit: false }
+  )
+  assert.equal(cleared.note.expiresAt, null)
+  assert.equal(cleared.note.content.includes('expiresAt:'), false)
+  expectMemoryError(
+    () =>
+      saveNote(
+        id,
+        baseNote({
+          id: note.id,
+          title: 'Build Steps',
+          description: 'Updated summary',
+          why: 'Why five',
+          how: 'How five',
+          expiresAt: 'not-a-date'
+        }),
+        { root, now: new Date('2026-01-01T19:00:00.000Z'), commit: false }
+      ),
+    'INVALID_INPUT'
+  )
+  assert.deepEqual(getNote(id, 'build-steps', root), cleared.note)
+
+  const t9 = new Date('2026-01-01T20:00:00.000Z')
+  const tempSaved = saveNote(
+    id,
+    baseNote({
+      title: 'Temp Window',
+      category: 'temp',
+      expiresAt: '2026-02-01T00:00:00.000Z'
+    }),
+    { root, now: t9, commit: false }
+  )
+  const before = toNoteView(tempSaved.note, new Date('2026-01-31T23:00:00.000Z'))
+  assert.equal(before.expired, false)
+  assert.equal(before.expiresInMs, 60 * 60 * 1000)
+  const atExpiry = toNoteView(tempSaved.note, new Date('2026-02-01T00:00:00.000Z'))
+  assert.equal(atExpiry.expired, true)
+  assert.equal(atExpiry.expiresInMs, 0)
+  const index2 = readIndex(id, root)
+  assert.match(index2, /## \[temp\]/)
+  assert.match(
+    index2,
+    /- \*\*Temp Window\*\* — `temp-window` — One line summary — expiresAt: 2026-02-01T00:00:00\.000Z/
+  )
+})
+
+testWithTemp('rebuildIndex orders sections and entries deterministically', (base) => {
+  const { root, id } = makeProject(base)
+  const t = (hour: number): Date => new Date(Date.UTC(2026, 0, 1, hour, 0, 0))
+  saveNote(id, baseNote({ title: 'Alpha Ref', category: 'reference' }), { root, now: t(1), commit: false })
+  saveNote(id, baseNote({ title: 'Beta Conv', category: 'convention' }), { root, now: t(2), commit: false })
+  saveNote(id, baseNote({ title: 'Gamma Ref', category: 'reference' }), { root, now: t(3), commit: false })
+  saveNote(
+    id,
+    baseNote({ title: 'Delta Temp', category: 'temp', expiresAt: '2099-01-01T00:00:00.000Z' }),
+    { root, now: t(4), commit: false }
+  )
+  const out = rebuildIndex(id, { root, now: t(5) })
+  const index = readIndex(id, root)
+  assert.equal(out, index)
+  assert.ok(index.indexOf('## [reference]') < index.indexOf('## [convention]'))
+  assert.ok(index.indexOf('## [convention]') < index.indexOf('## [temp]'))
+  assert.ok(index.indexOf('`gamma-ref`') < index.indexOf('`alpha-ref`'))
+  assert.match(index, /## \[convention\]\n- \*\*Beta Conv\*\* — `beta-conv` — One line summary/)
+  assert.match(
+    index,
+    /## \[temp\]\n- \*\*Delta Temp\*\* — `delta-temp` — One line summary — expiresAt: 2099-01-01T00:00:00\.000Z/
+  )
+  assert.equal(
+    index.split('\n')[0],
+    '<!-- project-memory:index:start (auto-generated; do not edit; edit topics/<slug>.md instead) -->'
+  )
+  assert.equal(index.trimEnd().split('\n').pop(), '<!-- project-memory:index:end -->')
+})
+
+testWithTemp('NOTE_LIMIT_REACHED applies to active notes and still allows updates', (base) => {
+  const { root, id } = makeProject(base)
+  const created = new Date('2026-01-01T00:00:00.000Z')
+  const notes: Note[] = []
+  for (let i = 0; i < 49; i++) {
+    const saved = saveNote(
+      id,
+      baseNote({ title: `Ref ${i}`, description: `d${i}`, why: 'w', how: 'h' }),
+      { root, now: created, commit: false }
+    )
+    notes.push(saved.note)
+  }
+  saveNote(
+    id,
+    baseNote({
+      title: 'Old Temp',
+      category: 'temp',
+      expiresAt: '2026-01-02T00:00:00.000Z'
+    }),
+    { root, now: created, commit: false }
+  )
+  assert.equal(listNotes(id, root).length, 50)
+  const now = new Date('2026-01-03T00:00:00.000Z')
+  const fit = saveNote(id, baseNote({ title: 'Ref 49', description: 'd49', why: 'w', how: 'h' }), {
+    root,
+    now,
+    commit: false
+  })
+  assert.equal(fit.created, true)
+  assert.equal(listNotes(id, root).length, 51)
+  const limitError = expectMemoryError(
+    () => saveNote(id, baseNote({ title: 'Ref 50' }), { root, now, commit: false }),
+    'NOTE_LIMIT_REACHED'
+  )
+  assert.equal(
+    limitError.message,
+    'This project already has 50 active memories; delete or expire some first.'
+  )
+  const update = saveNote(
+    id,
+    baseNote({ id: notes[0].id, title: 'Ref 0', description: 'changed', why: 'w2', how: 'h2' }),
+    { root, now, commit: false }
+  )
+  assert.equal(update.created, false)
+  assert.equal(update.note.historyCount, 1)
+  assert.equal(listNotes(id, root).length, 51)
+})
+
+testWithTemp('note bytes limit is enforced at 3072 without writing', (base) => {
+  const { root, id } = makeProject(base)
+  const now = new Date('2026-01-01T00:00:00.000Z')
+  const fixed = {
+    title: 'Size Test',
+    category: 'convention' as const,
+    description: 'Byte budget check',
+    why: 'placeholder',
+    how: 'Run it'
+  }
+  const dummy = {
+    id: 'note_000000000000',
+    slug: 'size-test',
+    title: fixed.title,
+    category: fixed.category,
+    description: fixed.description,
+    updated: now.toISOString(),
+    expiresAt: null,
+    source: 'manual' as const,
+    why: '',
+    how: fixed.how,
+    history: []
+  }
+  const baseBytes = Buffer.byteLength(buildNoteFile(dummy), 'utf8')
+  const whyLength = 3072 - baseBytes
+  assert.ok(whyLength > 0)
+  const exactWhy = 'a'.repeat(whyLength)
+  assert.equal(Buffer.byteLength(buildNoteFile({ ...dummy, why: exactWhy }), 'utf8'), 3072)
+
+  const saved = saveNote(id, { ...fixed, why: exactWhy }, { root, now, commit: false })
+  assert.equal(saved.created, true)
+  assert.equal(Buffer.byteLength(saved.note.content, 'utf8'), 3072)
+
+  const notePath = path.join(getProjectDir(id, root), 'topics', `${saved.note.slug}.md`)
+  const before = fs.readFileSync(notePath, 'utf8')
+  const over = expectMemoryError(
+    () =>
+      saveNote(
+        id,
+        { ...fixed, why: exactWhy, how: `${fixed.how}!` },
+        { root, now, commit: false }
+      ),
+    'NOTE_TOO_LARGE',
+    /^Note is 3073 bytes; the limit is 3072 bytes\. Shorten the note\.$/
+  )
+  assert.ok(over.message.includes('3073'))
+  assert.equal(fs.readFileSync(notePath, 'utf8'), before)
+  assert.equal(listNotes(id, root).length, 1)
+
+  const beforeCount = listNotes(id, root).length
+  expectMemoryError(
+    () =>
+      saveNote(
+        id,
+        { ...fixed, title: 'Another Big', why: 'x'.repeat(4000) },
+        { root, now, commit: false }
+      ),
+    'NOTE_TOO_LARGE'
+  )
+  assert.equal(listNotes(id, root).length, beforeCount)
+})
+
+testWithTemp('secret guardrails reject credentials without leaking matched text', (base) => {
+  const { root, id, projectDir } = makeProject(base)
+  const samples: { field: 'title' | 'description' | 'why' | 'how'; value: string }[] = [
+    { field: 'title', value: 'Use sk-proj-AbCdEf1234567890XYZ for calls' },
+    { field: 'description', value: 'token ghp_aaaaaaaaaaaaaaaaaaaaaaaa' },
+    { field: 'why', value: 'pat github_pat_BBBBBBBBBBBBBBBBBBBBBBBB' },
+    { field: 'title', value: 'aws AKIAABCDEFGHIJKLMNOP' },
+    { field: 'description', value: 'aws ASIA1234567890ABCDEF' },
+    { field: 'how', value: 'Authorization: Bearer abcdefghijklmnop.qrstu-1234' },
+    { field: 'why', value: '-----BEGIN RSA PRIVATE KEY-----' },
+    { field: 'how', value: 'slack xoxb-1234567890-abcdef' },
+    { field: 'description', value: 'gitlab glpat-CCCCCCCCCCCCCCCCCCCC' },
+    { field: 'how', value: 'google AIzaDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD' }
+  ]
+  const now = new Date('2026-01-01T00:00:00.000Z')
+  for (let i = 0; i < samples.length; i++) {
+    const sample = samples[i]
+    const check = containsSecret(sample.value)
+    assert.equal(check.matched, true, `sample ${i} should match`)
+    assert.ok(check.kind)
+    const input = baseNote({
+      title: `Safe ${i}`,
+      description: `Safe description ${i}`,
+      why: 'safe why',
+      how: 'safe how'
+    })
+    ;(input as unknown as Record<string, unknown>)[sample.field] = sample.value
+    const error = expectMemoryError(
+      () => saveNote(id, input, { root, now, commit: false }),
+      'SECRET_DETECTED',
+      /^Potential credential detected \(.+\)\. Remove secrets before saving\.$/
+    )
+    assert.equal(error.message.includes(sample.value), false)
+  }
+  assert.equal(listNotes(id, root).length, 0)
+  assert.equal(fs.existsSync(path.join(projectDir, 'topics')), false)
+  assert.deepEqual(containsSecret(''), { matched: false })
+  assert.deepEqual(containsSecret('plain project notes without credentials'), { matched: false })
+  assert.equal(containsSecret('see sk-ant-api03-1234567890abcdefgh').matched, true)
+
+  const saved = saveNote(id, baseNote({ title: 'Clean Note' }), { root, now, commit: false })
+  const updateError = expectMemoryError(
+    () =>
+      saveNote(
+        id,
+        baseNote({ id: saved.note.id, title: 'Clean Note', why: `token ${samples[0].value}` }),
+        { root, now: new Date('2026-01-02T00:00:00.000Z'), commit: false }
+      ),
+    'SECRET_DETECTED'
+  )
+  assert.equal(updateError.message.includes(samples[0].value), false)
+  assert.deepEqual(getNote(id, 'clean-note', root), saved.note)
+})
+
+testWithTemp('deleteNote with reject writes rejected.json and candidate matching works', (base) => {
+  const { root, id, projectDir } = makeProject(base)
+  const t0 = new Date('2026-02-01T00:00:00.000Z')
+  const t1 = new Date('2026-02-01T01:00:00.000Z')
+  saveNote(id, baseNote({ title: 'Release Checklist', description: 'Run release checklist steps' }), {
+    root,
+    now: t0,
+    commit: false
+  })
+  const deleted = deleteNote(id, 'release-checklist', { root, now: t1, reject: true, commit: false })
+  assert.equal(deleted.deleted.slug, 'release-checklist')
+  assert.equal(deleted.commit, null)
+  assert.ok(deleted.rejected)
+  const entry = deleted.rejected as RejectedEntry
+  assert.match(entry.id, /^rej_[0-9a-f]{12}$/)
+  assert.equal(entry.title, 'Release Checklist')
+  assert.equal(entry.description, 'Run release checklist steps')
+  assert.equal(entry.titleFingerprint, fingerprintText('Release Checklist'))
+  assert.equal(entry.descriptionFingerprint, fingerprintText('Run release checklist steps'))
+  assert.equal(entry.rejectedAt, t1.toISOString())
+  assert.equal(getNote(id, 'release-checklist', root), null)
+  assert.equal(listNotes(id, root).length, 0)
+  assert.deepEqual(getRejected(id, root), [entry])
+  const rejectedFile = JSON.parse(fs.readFileSync(path.join(projectDir, 'rejected.json'), 'utf8'))
+  assert.equal(Array.isArray(rejectedFile), true)
+  assert.equal(rejectedFile.length, 1)
+  assert.match(readIndex(id, root), /_No memories yet\._/)
+
+  assert.equal(isRejectedCandidate(id, { title: 'Release Checklist', description: 'different' }, root), true)
+  assert.equal(
+    isRejectedCandidate(
+      id,
+      { title: 'Other title', description: '  run   RELEASE   checklist steps ' },
+      root
+    ),
+    true
+  )
+  assert.equal(isRejectedCandidate(id, { title: 'Other title', description: 'unrelated' }, root), false)
+  assert.equal(isRejectedCandidate(id, { title: 'Other title', description: '   ' }, root), false)
+  assert.equal(isRejectedCandidate(id, { description: 'Run release checklist steps' }, root), true)
+  assert.equal(isRejectedCandidate(id, {}, root), false)
+
+  const dup = addRejected(
+    id,
+    { title: 'Release Checklist', description: 'Run release checklist steps' },
+    { root, now: t1 }
+  )
+  assert.equal(dup.added, false)
+  assert.equal(dup.entry.id, entry.id)
+  assert.equal(dup.commit, null)
+  const emptyDesc = addRejected(id, { title: 'Empty Desc', description: '   ' }, { root, now: t1 })
+  assert.equal(emptyDesc.added, true)
+  assert.equal(emptyDesc.entry.descriptionFingerprint, '')
+  assert.equal(emptyDesc.entry.titleFingerprint, fingerprintText('Empty Desc'))
+  const expectedId = `rej_${crypto
+    .createHash('sha256')
+    .update(`${emptyDesc.entry.titleFingerprint}|`)
+    .digest('hex')
+    .slice(0, 12)}`
+  assert.equal(emptyDesc.entry.id, expectedId)
+  assert.equal(getRejected(id, root).length, 2)
+  assert.equal(isRejectedCandidate(id, { title: 'Empty Desc', description: 'anything' }, root), true)
+  assert.equal(isRejectedCandidate(id, { title: 'Unrelated', description: '' }, root), false)
+
+  const filtered = filterNotRejected(
+    id,
+    [
+      { title: 'Release Checklist' },
+      { title: 'Keep Me' },
+      { title: 'Other', description: 'Run release checklist steps' }
+    ],
+    root
+  )
+  assert.deepEqual(filtered, [{ title: 'Keep Me' }])
+
+  const removed = removeRejected(id, emptyDesc.entry.id, { root })
+  assert.equal(removed.removed, true)
+  assert.equal(removed.commit, null)
+  assert.equal(getRejected(id, root).length, 1)
+  const removedAgain = removeRejected(id, emptyDesc.entry.id, { root })
+  assert.equal(removedAgain.removed, false)
+
+  const second = saveNote(id, baseNote({ title: 'Second Note' }), { root, now: t1, commit: false }).note
+  const plainDelete = deleteNote(id, second.slug, { root, now: t1, reject: false, commit: false })
+  assert.equal(plainDelete.rejected, null)
+  assert.equal(getRejected(id, root).length, 1)
+  expectMemoryError(() => deleteNote(id, 'missing-slug', { root }), 'INVALID_INPUT')
+})
+
+testWithTemp('sweepExpired removes only expired temp notes, rebuilds index and commits', (base) => {
+  const { root, id, projectDir } = makeProject(base)
+  const created = new Date('2026-01-01T00:00:00.000Z')
+  const expired = saveNote(
+    id,
+    baseNote({ title: 'Expired', category: 'temp', expiresAt: '2026-02-01T00:00:00.000Z' }),
+    { root, now: created, commit: false }
+  ).note
+  const exact = saveNote(
+    id,
+    baseNote({ title: 'Exact Now', category: 'temp', expiresAt: '2026-03-01T00:00:00.000Z' }),
+    { root, now: created, commit: false }
+  ).note
+  const future = saveNote(
+    id,
+    baseNote({ title: 'Future', category: 'temp', expiresAt: '2026-04-01T00:00:00.000Z' }),
+    { root, now: created, commit: false }
+  ).note
+  const reference = saveNote(
+    id,
+    baseNote({ title: 'Past Ref', category: 'reference', expiresAt: '2026-01-02T00:00:00.000Z' }),
+    { root, now: created, commit: false }
+  ).note
+  const convention = saveNote(id, baseNote({ title: 'Keep Convention', category: 'convention' }), {
+    root,
+    now: created,
+    commit: false
+  }).note
+
+  const first = sweepExpired(id, '2026-03-01T00:00:00.000Z', { root, commit: false })
+  assert.deepEqual(first.removed.map((note) => note.slug).sort(), [expired.slug, exact.slug].sort())
+  assert.equal(first.commit, null)
+  assert.equal(fs.existsSync(path.join(projectDir, '.git')), false)
+  assert.deepEqual(
+    listNotes(id, root).map((note) => note.slug).sort(),
+    [future.slug, reference.slug, convention.slug].sort()
+  )
+  const index1 = readIndex(id, root)
+  assert.equal(index1.includes('`expired`'), false)
+  assert.equal(index1.includes('`exact-now`'), false)
+  assert.equal(index1.includes('`future`'), true)
+  assert.equal(index1.includes('`past-ref`'), true)
+
+  const second = sweepExpired(id, '2026-05-01T00:00:00.000Z', { root })
+  assert.deepEqual(second.removed.map((note) => note.slug), [future.slug])
+  assert.notEqual(second.commit, null)
+  assert.match(second.commit as string, /^[0-9a-f]{40}$/)
+  const history = getHistory(id, 5, root)
+  assert.equal(history[0].sha, second.commit)
+  assert.equal(history[0].subject, `mem: expire ${future.slug}`)
+  assert.equal(readIndex(id, root).includes('`future`'), false)
+  assert.deepEqual(
+    listNotes(id, root).map((note) => note.slug).sort(),
+    [reference.slug, convention.slug].sort()
+  )
+
+  const commitCount = getHistory(id, 100, root).length
+  const empty = sweepExpired(id, '2026-05-02T00:00:00.000Z', { root })
+  assert.deepEqual(empty.removed, [])
+  assert.equal(empty.commit, null)
+  assert.equal(getHistory(id, 100, root).length, commitCount)
+  const numeric = sweepExpired(id, Date.parse('2026-06-01T00:00:00.000Z'), {
+    root,
+    commit: false
+  })
+  assert.equal(numeric.removed.length, 0)
+})
+
+testWithTemp('watermark defaults, dedupes processedIds to 500 and keeps 20 newest runs', (base) => {
+  const { root, id } = makeProject(base)
+  const initial = loadWatermark(id, root)
+  assert.deepEqual(initial, {
+    lastConsolidatedAt: null,
+    lastCheckedAt: null,
+    lastCommit: null,
+    processedIds: [],
+    runs: []
+  })
+
+  const wm1 = updateWatermark(
+    id,
+    {
+      processedIdsToAdd: ['a', 'b', 'a'],
+      lastConsolidatedAt: '2026-01-01T00:00:00.000Z',
+      lastCheckedAt: '2026-01-01T01:00:00.000Z',
+      lastCommit: 'abc1234'
+    },
+    { root }
+  )
+  assert.deepEqual(wm1.processedIds, ['b', 'a'])
+  assert.equal(wm1.lastConsolidatedAt, '2026-01-01T00:00:00.000Z')
+  assert.equal(wm1.lastCheckedAt, '2026-01-01T01:00:00.000Z')
+  assert.equal(wm1.lastCommit, 'abc1234')
+  assert.equal(fs.existsSync(path.join(getProjectDir(id, root), 'watermark.json')), true)
+
+  const manyIds = Array.from({ length: 600 }, (_, i) => `id-${i}`)
+  const wm2 = updateWatermark(id, { processedIdsToAdd: manyIds }, { root })
+  assert.equal(wm2.processedIds.length, 500)
+  assert.equal(wm2.processedIds[0], 'id-100')
+  assert.equal(wm2.processedIds[499], 'id-599')
+  const wm3 = updateWatermark(id, { processedIdsToAdd: ['id-599', 'new-id'] }, { root })
+  assert.equal(wm3.processedIds.length, 500)
+  assert.equal(wm3.processedIds[499], 'new-id')
+  assert.equal(wm3.processedIds[498], 'id-599')
+  assert.equal(wm3.processedIds.includes('id-99'), false)
+
+  const makeRun = (at: string, model = 'm'): RunRecord => ({
+    at,
+    model,
+    mode: 'openai-http',
+    added: 1,
+    updated: 0,
+    deleted: 0,
+    expired: 0,
+    tokens: { prompt: 2, completion: 3, total: 5 },
+    commit: null,
+    summary: 'ok'
+  })
+  let latest = wm3
+  for (let i = 0; i < 25; i++) {
+    const at = `2026-01-01T00:${String(i).padStart(2, '0')}:00.000Z`
+    latest = updateWatermark(id, { run: makeRun(at, `model-${i}`) }, { root })
+  }
+  assert.equal(latest.runs.length, 20)
+  assert.equal(latest.runs[0].model, 'model-24')
+  assert.equal(latest.runs[19].model, 'model-5')
+  for (let i = 1; i < latest.runs.length; i++) {
+    assert.ok(Date.parse(latest.runs[i - 1].at) >= Date.parse(latest.runs[i].at))
+  }
+  const older = updateWatermark(id, { run: makeRun('2025-12-31T00:00:00.000Z', 'old') }, { root })
+  assert.equal(older.runs.length, 20)
+  assert.equal(older.runs.some((run) => run.model === 'old'), false)
+  const newer = updateWatermark(id, { run: makeRun('2027-01-01T00:00:00.000Z', 'new') }, { root })
+  assert.equal(newer.runs[0].model, 'new')
+  assert.equal(newer.runs.length, 20)
+  assert.equal(newer.runs[19].model, 'model-6')
+
+  const saved = saveWatermark(
+    id,
+    {
+      lastConsolidatedAt: null,
+      lastCheckedAt: null,
+      lastCommit: null,
+      processedIds: ['x', 'x', 'y'],
+      runs: [
+        makeRun('2026-01-01T00:00:00.000Z', 'first'),
+        makeRun('2026-02-01T00:00:00.000Z', 'second')
+      ]
+    },
+    { root }
+  )
+  assert.deepEqual(saved.processedIds, ['x', 'y'])
+  assert.equal(saved.runs[0].model, 'second')
+  assert.equal(saved.runs[1].model, 'first')
+  assert.deepEqual(loadWatermark(id, root), saved)
+
+  const cleared = updateWatermark(
+    id,
+    { lastConsolidatedAt: null, lastCheckedAt: null, lastCommit: null },
+    { root }
+  )
+  assert.equal(cleared.lastConsolidatedAt, null)
+  assert.equal(cleared.lastCheckedAt, null)
+  assert.equal(cleared.lastCommit, null)
+
+  const wmFile = path.join(getProjectDir(id, root), 'watermark.json')
+  fs.writeFileSync(wmFile, '{not json')
+  const corruptLoaded = loadWatermark(id, root)
+  assert.deepEqual(corruptLoaded, {
+    lastConsolidatedAt: null,
+    lastCheckedAt: null,
+    lastCommit: null,
+    processedIds: [],
+    runs: []
+  })
+  assert.equal(fs.readFileSync(wmFile, 'utf8'), '{not json')
+})
+
+testWithTemp('Git history, diff, rollback and watermark ignore work with isolated global config', (base) => {
+  const envKeys = ['HOME', 'XDG_CONFIG_HOME', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'] as const
+  const savedEnv: Record<string, string | undefined> = {}
+  for (const key of envKeys) savedEnv[key] = process.env[key]
+  const fakeHome = path.join(base, 'home')
+  fs.mkdirSync(fakeHome, { recursive: true })
+  process.env.HOME = fakeHome
+  process.env.XDG_CONFIG_HOME = path.join(fakeHome, '.config')
+  process.env.GIT_CONFIG_NOSYSTEM = '1'
+  delete process.env.GIT_CONFIG_GLOBAL
+  try {
+    const root = path.join(base, 'root')
+    const repo = path.join(base, 'git-repo')
+    fs.mkdirSync(repo, { recursive: true })
+    const meta = ensureProject({ path: repo, name: 'Git Demo' }, root)
+    const id = meta.id
+    const projectDir = getProjectDir(id, root)
+    assert.equal(fs.existsSync(path.join(projectDir, '.git')), false)
+    assert.deepEqual(getHistory(id, 10, root), [])
+    assert.equal(fs.existsSync(path.join(projectDir, '.git')), false)
+
+    assert.equal(initGit(id, root), true)
+    assert.equal(fs.existsSync(path.join(projectDir, '.git')), true)
+    const gitignore = fs.readFileSync(path.join(projectDir, '.gitignore'), 'utf8')
+    assert.match(gitignore, /^watermark\.json$/m)
+    assert.equal(gitignore, 'watermark.json\n')
+    assert.equal(runGit(projectDir, 'config', 'user.name').trim(), 'Project Memory')
+    assert.equal(runGit(projectDir, 'config', 'user.email').trim(), 'project-memory@local')
+    assert.equal(runGit(projectDir, 'config', 'commit.gpgsign').trim(), 'false')
+
+    const t1 = new Date('2026-01-01T10:00:00.000Z')
+    const addedA = saveNote(id, baseNote({ title: 'Note A', description: 'First' }), {
+      root,
+      now: t1
+    })
+    assert.match(addedA.commit as string, /^[0-9a-f]{40}$/)
+    const commitA = addedA.commit as string
+    const noteA = addedA.note
+    const t2 = new Date('2026-01-01T11:00:00.000Z')
+    const addedB = saveNote(id, baseNote({ title: 'Note B', description: 'Second' }), {
+      root,
+      now: t2
+    })
+    const commitB = addedB.commit as string
+    assert.notEqual(commitB, null)
+    const noteB = addedB.note
+
+    const h1 = getHistory(id, 10, root)
+    assert.equal(h1.length, 2)
+    assert.equal(h1[0].sha, commitB)
+    assert.equal(h1[0].subject, 'mem: add note-b')
+    assert.equal(h1[0].author, 'Project Memory')
+    assert.equal(h1[1].sha, commitA)
+    assert.equal(h1[1].subject, 'mem: add note-a')
+    assert.match(h1[0].shortSha, /^[0-9a-f]{7,}$/)
+    assert.equal(Number.isNaN(Date.parse(h1[0].date)), false)
+    assert.equal(getHistory(id, 1, root).length, 1)
+    assert.equal(getHistory(id, 0, root).length, 1)
+
+    const wm = updateWatermark(
+      id,
+      { processedIdsToAdd: ['x'], lastConsolidatedAt: t2.toISOString() },
+      { root, commit: true }
+    )
+    assert.equal(fs.existsSync(path.join(projectDir, 'watermark.json')), true)
+    assert.equal(wm.lastConsolidatedAt, t2.toISOString())
+    const tracked = runGit(projectDir, 'ls-files').split('\n').filter(Boolean)
+    assert.equal(tracked.includes('watermark.json'), false)
+    assert.equal(tracked.includes('.gitignore'), true)
+    assert.equal(tracked.includes('project.json'), true)
+    assert.equal(tracked.includes('MEMORY.md'), true)
+    assert.equal(tracked.includes('topics/note-a.md'), true)
+    assert.equal(runGit(projectDir, 'status', '--porcelain').trim(), '')
+
+    const t3 = new Date('2026-01-01T12:00:00.000Z')
+    const updatedA = saveNote(
+      id,
+      baseNote({
+        id: noteA.id,
+        title: 'Note A',
+        description: 'First changed',
+        why: 'new why',
+        how: 'new how'
+      }),
+      { root, now: t3 }
+    )
+    const commitM = updatedA.commit as string
+    assert.equal(updatedA.note.historyCount, 1)
+    assert.equal(getHistory(id, 1, root)[0].subject, 'mem: update note-a')
+    const deletedB = deleteNote(id, noteB.slug, { root, now: t3 })
+    const commitD = deletedB.commit as string
+    assert.equal(getHistory(id, 1, root)[0].subject, 'mem: delete note-b')
+    assert.equal(getNote(id, noteB.slug, root), null)
+    assert.equal(getNote(id, noteA.slug, root)?.why, 'new why')
+
+    const diffA = getCommitDiff(id, commitA.slice(0, 7), root)
+    assert.equal(diffA.sha, commitA)
+    assert.equal(diffA.subject, 'mem: add note-a')
+    assert.equal(Number.isNaN(Date.parse(diffA.date)), false)
+    assert.ok(diffA.stat.includes('topics/note-a.md'))
+    assert.ok(diffA.diff.includes('# Note A'))
+    assert.ok(diffA.diff.length <= 150000)
+    assert.ok(diffA.shortSha.length >= 7)
+    expectMemoryError(() => getCommitDiff(id, 'not-a-sha', root), 'INVALID_COMMIT')
+    expectMemoryError(() => getCommitDiff(id, 'abc', root), 'INVALID_COMMIT')
+    expectMemoryError(() => getCommitDiff(id, 'deadbeef', root), 'INVALID_COMMIT')
+    expectMemoryError(() => getCommitDiff(id, 'HEAD~999', root), 'INVALID_COMMIT')
+
+    const wmBefore = loadWatermark(id, root)
+    const rollback = rollbackToCommit(id, commitB, { root })
+    assert.match(rollback.commit, /^[0-9a-f]{40}$/)
+    assert.notEqual(rollback.commit, commitD)
+    assert.ok(rollback.restoredFiles.includes('topics/note-a.md'))
+    assert.ok(rollback.restoredFiles.includes('topics/note-b.md'))
+    assert.equal(
+      rollback.restoredFiles.some(
+        (file) =>
+          file.startsWith('/') ||
+          file.includes('..') ||
+          file === 'watermark.json' ||
+          file.startsWith('.git/')
+      ),
+      false
+    )
+    const restoredA = getNote(id, 'note-a', root)
+    assert.ok(restoredA)
+    assert.equal(restoredA?.why, noteA.why)
+    assert.equal(restoredA?.description, noteA.description)
+    assert.equal(restoredA?.historyCount, 0)
+    const restoredB = getNote(id, 'note-b', root)
+    assert.ok(restoredB)
+    assert.equal(restoredB?.description, noteB.description)
+    assert.equal(readIndex(id, root).includes('`note-b`'), true)
+    assert.deepEqual(loadWatermark(id, root), wmBefore)
+    const historyAfter = getHistory(id, 20, root)
+    assert.equal(historyAfter[0].sha, rollback.commit)
+    assert.equal(
+      historyAfter[0].subject,
+      `rollback: restore to ${getCommitDiff(id, commitB, root).shortSha}`
+    )
+    const shas = historyAfter.map((commit) => commit.sha)
+    assert.ok(shas.includes(commitA))
+    assert.ok(shas.includes(commitB))
+    assert.ok(shas.includes(commitM))
+    assert.ok(shas.includes(commitD))
+    assert.equal(runGit(projectDir, 'status', '--porcelain').trim(), '')
+    const trackedAfter = runGit(projectDir, 'ls-files').split('\n').filter(Boolean)
+    assert.equal(trackedAfter.includes('watermark.json'), false)
+
+    const rollbackToA = rollbackToCommit(id, commitA, { root })
+    assert.equal(getNote(id, 'note-b', root), null)
+    assert.equal(fs.existsSync(path.join(projectDir, 'topics', 'note-b.md')), false)
+    assert.ok(rollbackToA.restoredFiles.includes('topics/note-a.md'))
+    assert.equal(rollbackToA.restoredFiles.includes('topics/note-b.md'), false)
+    const rollbackAgain = rollbackToCommit(id, rollbackToA.commit, { root })
+    assert.match(rollbackAgain.commit, /^[0-9a-f]{40}$/)
+    assert.notEqual(rollbackAgain.commit, rollbackToA.commit)
+    assert.equal(getHistory(id, 1, root)[0].sha, rollbackAgain.commit)
+    expectMemoryError(() => rollbackToCommit(id, 'deadbeef', { root }), 'INVALID_COMMIT')
+    expectMemoryError(() => rollbackToCommit(id, '../evil', { root }), 'INVALID_COMMIT')
+
+    const addedC = saveNote(id, baseNote({ title: 'Note C', description: 'Third' }), {
+      root,
+      now: new Date('2026-01-01T13:00:00.000Z')
+    })
+    assert.notEqual(addedC.commit, null)
+    const rejectedDelete = deleteNote(id, addedC.note.slug, {
+      root,
+      now: new Date('2026-01-01T14:00:00.000Z'),
+      reject: true
+    })
+    assert.notEqual(rejectedDelete.commit, null)
+    assert.equal(rejectedDelete.rejected?.title, 'Note C')
+    const deleteDiff = getCommitDiff(id, rejectedDelete.commit as string, root)
+    assert.equal(deleteDiff.subject, 'mem: delete note-c')
+    assert.ok(deleteDiff.stat.includes('topics/note-c.md'))
+    assert.ok(deleteDiff.stat.includes('rejected.json'))
+    assert.equal(getRejected(id, root).length, 1)
+
+    const metaUpdated = saveProjectMeta(
+      id,
+      {
+        enabled: false,
+        rulesOverride: 'local rules',
+        scheduleOverride: {
+          enabled: true,
+          frequency: 'weekly',
+          timeOfDay: '25:00',
+          weekday: 12
+        }
+      },
+      { root, commit: true, now: new Date('2026-01-01T15:00:00.000Z') }
+    )
+    assert.equal(metaUpdated.id, id)
+    assert.equal(metaUpdated.enabled, false)
+    assert.equal(metaUpdated.rulesOverride, 'local rules')
+    assert.equal(metaUpdated.updatedAt, '2026-01-01T15:00:00.000Z')
+    assert.deepEqual(metaUpdated.scheduleOverride, {
+      enabled: true,
+      frequency: 'weekly',
+      timeOfDay: '03:00',
+      weekday: 6
+    })
+    assert.equal(getHistory(id, 1, root)[0].subject, 'project: update Git Demo')
+    assert.deepEqual(getProjectMeta(id, root), metaUpdated)
+
+    fs.rmSync(path.join(projectDir, 'topics', 'note-a.md'), { force: true })
+    const rebuilt = rebuildIndex(id, { root, commit: true, message: 'mem: rebuild index' })
+    assert.ok(rebuilt.includes('_No memories yet._'))
+    assert.equal(getHistory(id, 1, root)[0].subject, 'mem: rebuild index')
+
+    assert.equal(commitProject(id, 'noop', root), null)
+    const noGit = ensureProject({ path: path.join(base, 'no-git-repo') }, root)
+    assert.deepEqual(getHistory(noGit.id, 10, root), [])
+    const noGitDir = getProjectDir(noGit.id, root)
+    fs.writeFileSync(path.join(noGitDir, '.gitignore'), 'node_modules/\n')
+    assert.equal(initGit(noGit.id, root), true)
+    assert.equal(
+      fs.readFileSync(path.join(noGitDir, '.gitignore'), 'utf8'),
+      'node_modules/\nwatermark.json\n'
+    )
+    assert.deepEqual(getHistory(noGit.id, 10, root), [])
+  } finally {
+    for (const key of envKeys) {
+      const original = savedEnv[key]
+      if (original === undefined) delete process.env[key]
+      else process.env[key] = original
+    }
+  }
+})
+
+testWithTemp('buildPromptBlock renders index, active count, paths and escapes XML attributes', (base) => {
+  const root = path.join(base, 'prompt-root')
+  const cliPath = path.join(root, 'bin', 'pmem.mjs')
+  const missingBlock = buildPromptBlock('demo-12345678', root, { language: 'en', env: {} })
+  assert.equal(fs.existsSync(root), false)
+  assert.ok(missingBlock.startsWith('<project-memory-index project="demo" path="demo" notes="0">'))
+  assert.ok(missingBlock.includes('\n(no memories yet)\n'))
+  assert.ok(missingBlock.includes('## Check before starting'))
+  assert.ok(missingBlock.includes(`  node ${cliPath} index --project "demo"`))
+  assert.ok(missingBlock.includes(`  node ${cliPath} read --project "demo" --slug <slug>`))
+  assert.ok(missingBlock.includes('## Record before finishing'))
+  assert.ok(missingBlock.includes(`  node ${cliPath} save --project "demo" --title "<title>"`))
+  assert.ok(missingBlock.includes('follow the code'))
+  assert.ok(missingBlock.includes('Never write acceptance reports, /tmp/ scratch todos'))
+  assert.ok(missingBlock.endsWith('</project-memory-index>'))
+
+  const missingZh = buildPromptBlock('demo-12345678', root, { language: 'zh-CN' })
+  assert.ok(missingZh.includes('\n（暂无记忆）\n'))
+  assert.ok(missingZh.includes('## 开工先查'))
+  assert.ok(missingZh.includes('## 收口实时记'))
+  assert.ok(missingZh.includes('严禁写入验收战报、/tmp/ 临时待办、瞬时环境状态或密钥；没有就不写。'))
+  assert.equal(missingZh.includes('Check before starting'), false)
+
+  const repo = path.join(base, 'repo & <x>')
+  fs.mkdirSync(repo, { recursive: true })
+  const meta = ensureProject({ path: repo, name: 'R&D <"Tools">' }, root)
+  const id = meta.id
+  const fixedNow = new Date('2026-01-01T00:00:00.000Z')
+  saveNote(id, baseNote({ title: 'Reference Note', category: 'reference' }), {
+    root,
+    now: fixedNow,
+    commit: false
+  })
+  saveNote(id, baseNote({ title: 'Convention Note', category: 'convention' }), {
+    root,
+    now: fixedNow,
+    commit: false
+  })
+  const expiredAt = new Date(Date.now() - 3600 * 1000).toISOString()
+  saveNote(id, baseNote({ title: 'Old Temp', category: 'temp', expiresAt: expiredAt }), {
+    root,
+    now: fixedNow,
+    commit: false
+  })
+  const block = buildPromptBlock(id, root, { language: 'en', env: {} })
+  const normalizedRepo = normalizeRepoPath(repo)
+  const escapedPath = normalizedRepo
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+  assert.ok(
+    block.startsWith(
+      `<project-memory-index project="R&amp;D &lt;&quot;Tools&quot;&gt;" path="${escapedPath}" notes="2">`
+    )
+  )
+  assert.equal(block.includes('<!-- project-memory:index:start'), false)
+  assert.equal(block.includes('<!-- project-memory:index:end'), false)
+  assert.ok(block.includes('# Project Memory Index'))
+  assert.ok(block.includes('## [reference]'))
+  assert.ok(block.includes('## [convention]'))
+  assert.ok(block.includes('`reference-note`'))
+  assert.ok(block.includes('`convention-note`'))
+  assert.ok(block.includes('## Check before starting'))
+  assert.ok(block.includes(`  node ${cliPath} index --project "${normalizedRepo}"`))
+  assert.ok(block.includes(`  node ${cliPath} read --project "${normalizedRepo}" --slug <slug>`))
+  assert.ok(
+    block.includes(
+      `  node ${cliPath} save --project "${normalizedRepo}" --title "<title>" --category <reference|convention|temp> --description "<one line>" --why "<why>" --how "<how>" [--expires <ISO>]`
+    )
+  )
+  assert.ok(block.includes('- Never write acceptance reports, /tmp/ scratch todos, transient environment state, or secrets; if nothing qualifies, write nothing.'))
+  assert.ok(block.endsWith('\n</project-memory-index>'))
+  assert.equal(buildPromptBlock(id, root, { language: 'en', env: {} }), block)
+
+  const zhBlock = buildPromptBlock(id, root, { language: 'zh-CN' })
+  assert.ok(zhBlock.startsWith(`<project-memory-index project="R&amp;D &lt;&quot;Tools&quot;&gt;"`))
+  assert.ok(zhBlock.includes('# Project Memory Index'))
+  assert.ok(zhBlock.includes('## 开工先查'))
+  assert.ok(zhBlock.includes('## 收口实时记'))
+  assert.ok(zhBlock.includes(`  node ${cliPath} index --project "${normalizedRepo}"`))
+  assert.ok(zhBlock.includes(`  node ${cliPath} read --project "${normalizedRepo}" --slug <slug>`))
+  assert.ok(
+    zhBlock.includes(
+      `  node ${cliPath} save --project "${normalizedRepo}" --title "<标题>" --category <reference|convention|temp> --description "<一句话摘要>" --why "<为什么>" --how "<怎么应用>" [--expires <ISO>]`
+    )
+  )
+  assert.ok(zhBlock.includes('历史记忆与最新代码冲突时，以代码为准。'))
+  assert.ok(zhBlock.includes('- 严禁写入验收战报、/tmp/ 临时待办、瞬时环境状态或密钥；没有就不写。'))
+  assert.equal(zhBlock.includes('Check before starting'), false)
+  assert.ok(zhBlock.endsWith('\n</project-memory-index>'))
+
+  // Language resolution: auto follows locale hints, explicit choice always wins.
+  assert.ok(
+    buildPromptBlock('demo-12345678', root, { env: { LANG: 'zh_CN.UTF-8' } }).includes('## 开工先查')
+  )
+  assert.ok(
+    buildPromptBlock('demo-12345678', root, { env: { LANG: 'en_US.UTF-8' } }).includes(
+      '## Check before starting'
+    )
+  )
+  assert.ok(
+    buildPromptBlock('demo-12345678', root, {
+      language: 'en',
+      env: { LANG: 'zh_CN.UTF-8' }
+    }).includes('## Check before starting')
+  )
+  assert.ok(
+    buildPromptBlock('demo-12345678', root, {
+      language: 'zh-CN',
+      env: { LANG: 'en_US.UTF-8' }
+    }).includes('## 开工先查')
+  )
+  assert.equal(fs.existsSync(root), true)
+})
+
+testWithTemp('errors use MemoryError codes, validation trims fields and writes are atomic', (base) => {
+  const sample = new MemoryError('SAMPLE', 'sample message')
+  assert.ok(sample instanceof Error)
+  assert.ok(sample instanceof MemoryError)
+  assert.equal(sample.code, 'SAMPLE')
+  assert.equal(sample.message, 'sample message')
+
+  const { root, id, projectDir } = makeProject(base)
+  const now = new Date('2026-01-01T00:00:00.000Z')
+  expectMemoryError(() => normalizeRepoPath(''), 'INVALID_INPUT')
+  expectMemoryError(() => normalizeRepoPath('   '), 'INVALID_INPUT')
+  expectMemoryError(() => projectIdFor('   '), 'INVALID_INPUT')
+  expectMemoryError(() => getProjectDir('../escape', root), 'INVALID_INPUT')
+  expectMemoryError(() => getProjectDir('Upper', root), 'INVALID_INPUT')
+  assert.equal(projectExists('../escape', root), false)
+
+  const note = saveNote(
+    id,
+    baseNote({
+      title: '  Trimmed Title  ',
+      description: '  desc  ',
+      why: '  line1\nline2  ',
+      how: '  step1\nstep2  '
+    }),
+    { root, now, commit: false }
+  ).note
+  assert.equal(note.title, 'Trimmed Title')
+  assert.equal(note.description, 'desc')
+  assert.equal(note.why, 'line1\nline2')
+  assert.equal(note.how, 'step1\nstep2')
+  assert.equal(note.slug, 'trimmed-title')
+  assert.equal(note.content.includes('line1\nline2'), true)
+  assert.equal(parseNoteFile(note.content, note.slug)?.why, 'line1\nline2')
+
+  expectMemoryError(
+    () => saveNote(id, baseNote({ title: '' }), { root, now, commit: false }),
+    'INVALID_INPUT'
+  )
+  expectMemoryError(
+    () => saveNote(id, baseNote({ description: '   ' }), { root, now, commit: false }),
+    'INVALID_INPUT'
+  )
+  expectMemoryError(
+    () => saveNote(id, baseNote({ why: '' }), { root, now, commit: false }),
+    'INVALID_INPUT'
+  )
+  expectMemoryError(
+    () => saveNote(id, baseNote({ how: '' }), { root, now, commit: false }),
+    'INVALID_INPUT'
+  )
+  expectMemoryError(
+    () => saveNote(id, baseNote({ category: 'other' as never }), { root, now, commit: false }),
+    'INVALID_INPUT'
+  )
+  expectMemoryError(
+    () => saveNote(id, baseNote({ source: 'other' as never }), { root, now, commit: false }),
+    'INVALID_INPUT'
+  )
+  expectMemoryError(
+    () => saveNote(id, baseNote({ title: 't'.repeat(201) }), { root, now, commit: false }),
+    'INVALID_INPUT'
+  )
+  expectMemoryError(
+    () => saveNote(id, baseNote({ description: 'd'.repeat(501) }), { root, now, commit: false }),
+    'INVALID_INPUT'
+  )
+  expectMemoryError(
+    () => saveNote(id, baseNote({ slug: '../bad slug' }), { root, now, commit: false }),
+    'INVALID_SLUG'
+  )
+  expectMemoryError(
+    () => saveNote(id, baseNote({ expiresAt: 'nope' }), { root, now, commit: false }),
+    'INVALID_INPUT'
+  )
+  assert.equal(listNotes(id, root).length, 1)
+
+  const leftovers = collectFiles(projectDir).filter((file) => path.basename(file).endsWith('.tmp'))
+  assert.deepEqual(leftovers, [])
+  saveConfig({ extractionRules: 'rules' }, root)
+  assert.equal(fs.readdirSync(root).some((name) => name.endsWith('.tmp')), false)
+  JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8'))
+  const rebuilt = rebuildIndex(id, { root, now, commit: false })
+  assert.equal(rebuilt, readIndex(id, root))
+  assert.ok(rebuilt.includes('`trimmed-title`'))
+})
+
+// ---------------------------------------------------------------------------
+// Global runs.json history
+
+function globalRunRecord(overrides: Partial<GlobalRunRecord> = {}): GlobalRunRecord {
+  return {
+    id: 'run-base',
+    ranAt: '2026-12-24T10:00:00.000Z',
+    projectId: 'proj-a',
+    projectName: 'Project A',
+    trigger: 'manual',
+    status: 'completed',
+    mode: 'openai-http',
+    model: 'model-a',
+    durationMs: 1200,
+    collected: 2,
+    tokens: { prompt: 10, completion: 5, total: 15 },
+    counts: { added: 1, updated: 1, deleted: 0, expired: 0, skipped: 0 },
+    commit: 'abc123',
+    summary: 'Done',
+    error: null,
+    ...overrides
+  }
+}
+
+function globalRunInput(
+  overrides: Partial<GlobalRunRecord> = {}
+): Omit<GlobalRunRecord, 'id'> & { id?: string } {
+  const { id, ...rest } = globalRunRecord(overrides)
+  return overrides.id !== undefined ? { ...rest, id } : rest
+}
+
+testWithTemp('loadGlobalRuns tolerates missing, corrupt and wrapped files', (base) => {
+  const root = path.join(base, 'home')
+  assert.deepEqual(loadGlobalRuns(root), [])
+  assert.equal(fs.existsSync(root), false)
+
+  fs.mkdirSync(root, { recursive: true })
+  const runsPath = path.join(root, 'runs.json')
+  fs.writeFileSync(runsPath, '{not json')
+  assert.deepEqual(loadGlobalRuns(root), [])
+  fs.writeFileSync(runsPath, JSON.stringify({ hello: 'world' }))
+  assert.deepEqual(loadGlobalRuns(root), [])
+  fs.writeFileSync(runsPath, JSON.stringify('nope'))
+  assert.deepEqual(loadGlobalRuns(root), [])
+  fs.writeFileSync(runsPath, JSON.stringify(null))
+  assert.deepEqual(loadGlobalRuns(root), [])
+
+  const valid = globalRunRecord({ id: 'wrapped-1' })
+  fs.writeFileSync(runsPath, JSON.stringify({ runs: [valid, { nope: true }, { ranAt: '', projectId: 'p' }] }))
+  assert.deepEqual(loadGlobalRuns(root), [valid])
+  // load never writes the file back.
+  assert.deepEqual(JSON.parse(fs.readFileSync(runsPath, 'utf8')), { runs: [valid, { nope: true }, { ranAt: '', projectId: 'p' }] })
+})
+
+testWithTemp('saveGlobalRuns normalizes, sorts descending and caps at MAX_GLOBAL_RUNS', (base) => {
+  const root = path.join(base, 'home')
+  const many: GlobalRunRecord[] = []
+  for (let i = 0; i < MAX_GLOBAL_RUNS + 15; i++) {
+    many.push(
+      globalRunRecord({
+        id: `run-${i}`,
+        ranAt: new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + i * 60_000).toISOString()
+      })
+    )
+  }
+  const shuffled = many.slice().reverse()
+  const saved = saveGlobalRuns(shuffled, root)
+  assert.equal(MAX_GLOBAL_RUNS, 200)
+  assert.equal(saved.length, MAX_GLOBAL_RUNS)
+  assert.equal(saved[0].id, `run-${MAX_GLOBAL_RUNS + 14}`)
+  assert.equal(saved[saved.length - 1].id, 'run-15')
+  for (let i = 1; i < saved.length; i++) {
+    assert.ok(Date.parse(saved[i - 1].ranAt) >= Date.parse(saved[i].ranAt))
+  }
+  const onDisk = JSON.parse(fs.readFileSync(path.join(root, 'runs.json'), 'utf8')) as GlobalRunRecord[]
+  assert.deepEqual(onDisk, saved)
+  assert.deepEqual(loadGlobalRuns(root), saved)
+
+  // Equal timestamps keep their input order (stable).
+  const tied = saveGlobalRuns(
+    [
+      globalRunRecord({ id: 'tie-a', ranAt: '2026-12-24T10:00:00.000Z' }),
+      globalRunRecord({ id: 'tie-b', ranAt: '2026-12-24T10:00:00.000Z' }),
+      globalRunRecord({ id: 'newer', ranAt: '2026-12-24T11:00:00.000Z' })
+    ],
+    root
+  )
+  assert.deepEqual(tied.map((run) => run.id), ['newer', 'tie-a', 'tie-b'])
+
+  // Invalid records are filtered out; malformed arrays degrade to [].
+  const mixed = saveGlobalRuns(
+    [
+      globalRunRecord({ id: 'ok-1', ranAt: '2026-12-24T01:00:00.000Z' }),
+      { ranAt: '' } as unknown as GlobalRunRecord,
+      { id: 'x', ranAt: '2026-12-24T02:00:00.000Z' } as unknown as GlobalRunRecord,
+      globalRunRecord({ id: 'ok-2', ranAt: '2026-12-24T03:00:00.000Z' })
+    ],
+    root
+  )
+  assert.deepEqual(mixed.map((run) => run.id), ['ok-2', 'ok-1'])
+  assert.deepEqual(saveGlobalRuns(null as unknown as GlobalRunRecord[], root), [])
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'runs.json'), 'utf8')), [])
+})
+
+testWithTemp('normalizeGlobalRunRecord validates, defaults and copies without mutating input', (base) => {
+  void base
+  const input = {
+    id: '  run-1  ',
+    ranAt: ' 2026-12-24T10:00:00.000Z ',
+    projectId: ' proj-a ',
+    projectName: 'Project A',
+    trigger: 'scheduled',
+    status: 'completed',
+    mode: 'agent-cli',
+    model: 'kimi-k2',
+    agent: ' kimi ',
+    durationMs: 1234.6,
+    collected: 3.9,
+    tokens: { prompt: 10, completion: 5, total: 0 },
+    counts: { added: 1, updated: 2, deleted: 3, expired: 4, skipped: 5 },
+    commit: 'abc123',
+    summary: 'Done',
+    error: null
+  }
+  const snapshot = JSON.stringify(input)
+  const normalized = normalizeGlobalRunRecord(input)
+  assert.ok(normalized)
+  assert.deepEqual(normalized, {
+    id: 'run-1',
+    ranAt: '2026-12-24T10:00:00.000Z',
+    projectId: 'proj-a',
+    projectName: 'Project A',
+    trigger: 'scheduled',
+    status: 'completed',
+    mode: 'agent-cli',
+    model: 'kimi-k2',
+    agent: 'kimi',
+    durationMs: 1235,
+    collected: 3,
+    tokens: { prompt: 10, completion: 5, total: 15 },
+    counts: { added: 1, updated: 2, deleted: 3, expired: 4, skipped: 5 },
+    commit: 'abc123',
+    summary: 'Done',
+    error: null
+  })
+  assert.equal(JSON.stringify(input), snapshot)
+
+  // tokens: null stays null; non-object shapes become null; totals fall back to the sum.
+  assert.equal(normalizeGlobalRunRecord({ ...input, tokens: null })?.tokens, null)
+  assert.equal(normalizeGlobalRunRecord({ ...input, tokens: [1, 2] })?.tokens, null)
+  assert.equal(normalizeGlobalRunRecord({ ...input, tokens: 'bad' })?.tokens, null)
+  assert.equal(normalizeGlobalRunRecord({ ...input, tokens: undefined })?.tokens, null)
+  assert.deepEqual(
+    normalizeGlobalRunRecord({ ...input, tokens: { prompt: -2, completion: 3.9, total: 'x' } })?.tokens,
+    { prompt: 0, completion: 3, total: 3 }
+  )
+
+  const defaults = normalizeGlobalRunRecord({
+    ranAt: '2026-12-24T10:00:00.000Z',
+    projectId: 'p1'
+  })
+  assert.ok(defaults)
+  assert.deepEqual(defaults, {
+    id: '',
+    ranAt: '2026-12-24T10:00:00.000Z',
+    projectId: 'p1',
+    projectName: 'p1',
+    trigger: 'manual',
+    status: 'error',
+    mode: 'openai-http',
+    model: '',
+    durationMs: 0,
+    collected: 0,
+    tokens: null,
+    counts: { added: 0, updated: 0, deleted: 0, expired: 0, skipped: 0 },
+    summary: ''
+  })
+  assert.equal('agent' in defaults!, false)
+  assert.equal('commit' in defaults!, false)
+  assert.equal('error' in defaults!, false)
+
+  const weird = normalizeGlobalRunRecord({
+    ranAt: '2026-12-24T10:00:00.000Z',
+    projectId: 'p1',
+    trigger: 'bogus',
+    status: 'weird',
+    mode: 'weird',
+    agent: '   ',
+    durationMs: -5,
+    collected: -1,
+    tokens: 'bad',
+    counts: { added: -1, updated: 'x' },
+    commit: 123,
+    error: 45,
+    projectName: 7,
+    summary: null,
+    id: 9
+  })
+  assert.ok(weird)
+  assert.equal(weird.trigger, 'manual')
+  assert.equal(weird.status, 'error')
+  assert.equal(weird.mode, 'openai-http')
+  assert.equal(weird.id, '')
+  assert.equal(weird.projectName, 'p1')
+  assert.equal(weird.summary, '')
+  assert.equal(weird.model, '')
+  assert.equal(weird.agent, undefined)
+  assert.equal(weird.durationMs, 0)
+  assert.equal(weird.collected, 0)
+  assert.equal(weird.tokens, null)
+  assert.deepEqual(weird.counts, { added: 0, updated: 0, deleted: 0, expired: 0, skipped: 0 })
+  assert.equal(weird.commit, undefined)
+  assert.equal(weird.error, undefined)
+
+  assert.equal(normalizeGlobalRunRecord(null), null)
+  assert.equal(normalizeGlobalRunRecord('x'), null)
+  assert.equal(normalizeGlobalRunRecord([]), null)
+  assert.equal(normalizeGlobalRunRecord({ projectId: 'p1' }), null)
+  assert.equal(normalizeGlobalRunRecord({ ranAt: '   ', projectId: 'p1' }), null)
+  assert.equal(normalizeGlobalRunRecord({ ranAt: '2026-12-24T10:00:00.000Z' }), null)
+  assert.equal(normalizeGlobalRunRecord({ ranAt: '2026-12-24T10:00:00.000Z', projectId: '  ' }), null)
+})
+
+testWithTemp('appendGlobalRun writes unique sorted records at the root and never into a project repo', (base) => {
+  const { root, projectDir } = makeProject(base, {
+    rootName: 'home',
+    repoName: 'runs-repo',
+    name: 'Runs Repo'
+  })
+  assert.deepEqual(loadGlobalRuns(root), [])
+
+  const older = appendGlobalRun(
+    globalRunInput({ ranAt: '2026-12-24T09:00:00.000Z', summary: 'older' }),
+    { root }
+  )
+  const newer = appendGlobalRun(
+    globalRunInput({ ranAt: '2026-12-24T11:00:00.000Z', summary: 'newer' }),
+    { root }
+  )
+  const middle = appendGlobalRun(
+    globalRunInput({ ranAt: '2026-12-24T10:00:00.000Z', summary: 'middle' }),
+    { root }
+  )
+  for (const record of [older, newer, middle]) {
+    assert.equal(typeof record.id, 'string')
+    assert.ok(record.id.length > 2)
+  }
+  assert.notEqual(older.id, newer.id)
+  assert.notEqual(newer.id, middle.id)
+  assert.notEqual(older.id, middle.id)
+
+  const loaded = loadGlobalRuns(root)
+  assert.deepEqual(loaded.map((run) => run.summary), ['newer', 'middle', 'older'])
+  assert.equal(loaded[0].id, newer.id)
+  assert.equal(loaded[0].trigger, 'manual')
+  assert.equal(loaded[0].status, 'completed')
+  assert.equal(loaded[0].projectName, 'Project A')
+  assert.deepEqual(loaded[0].counts, { added: 1, updated: 1, deleted: 0, expired: 0, skipped: 0 })
+  assert.deepEqual(loaded[0].tokens, { prompt: 10, completion: 5, total: 15 })
+  assert.equal(loaded[0].commit, 'abc123')
+  assert.equal(loaded[0].error, null)
+
+  const runsPath = path.join(root, 'runs.json')
+  assert.equal(fs.existsSync(runsPath), true)
+  assert.deepEqual(JSON.parse(fs.readFileSync(runsPath, 'utf8')), loaded)
+  assert.equal(fs.readdirSync(root).some((name) => name.endsWith('.tmp')), false)
+
+  const explicit = appendGlobalRun(
+    globalRunInput({ id: 'explicit-id', ranAt: '2026-12-24T12:00:00.000Z', summary: 'explicit' }),
+    { root }
+  )
+  assert.equal(explicit.id, 'explicit-id')
+  assert.equal(loadGlobalRuns(root)[0].id, 'explicit-id')
+
+  // Root history never leaks into project directories or Git.
+  assert.equal(fs.existsSync(path.join(projectDir, 'runs.json')), false)
+  assert.equal(collectFiles(projectDir).some((file) => path.basename(file) === 'runs.json'), false)
+  assert.equal(fs.existsSync(path.join(projectDir, '.git')), false)
+
+  expectMemoryError(
+    () => appendGlobalRun(globalRunInput({ ranAt: '' }), { root }),
+    'INVALID_INPUT'
+  )
+  expectMemoryError(
+    () => appendGlobalRun(globalRunInput({ projectId: '   ' }), { root }),
+    'INVALID_INPUT'
+  )
+  expectMemoryError(
+    () => appendGlobalRun(null as unknown as Omit<GlobalRunRecord, 'id'>, { root }),
+    'INVALID_INPUT'
+  )
+
+  // Append follows the 200-record cap and drops the oldest entry.
+  const seeded: GlobalRunRecord[] = []
+  for (let i = 0; i < MAX_GLOBAL_RUNS; i++) {
+    seeded.push(
+      globalRunRecord({
+        id: `seed-${i}`,
+        ranAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString()
+      })
+    )
+  }
+  saveGlobalRuns(seeded, root)
+  const appended = appendGlobalRun(
+    globalRunInput({ ranAt: '2027-01-01T00:00:00.000Z', summary: 'after cap' }),
+    { root }
+  )
+  const capped = loadGlobalRuns(root)
+  assert.equal(capped.length, MAX_GLOBAL_RUNS)
+  assert.equal(capped[0].id, appended.id)
+  assert.equal(capped.some((run) => run.id === 'seed-0'), false)
+  assert.equal(capped.some((run) => run.id === `seed-${MAX_GLOBAL_RUNS - 1}`), true)
+})

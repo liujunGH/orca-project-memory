@@ -1,0 +1,151 @@
+# Project Memory
+
+**面向 [Orca](https://github.com/stablyai/orca) 的零 MCP 项目长期记忆插件。**
+
+Project Memory 为每个项目维护一份精简、可被智能体直接读取的长期记忆，跨新会话、worktree 与重启持续生效。它结合了 **Claude 风格的 Markdown 骨架**（`MEMORY.md` 索引 + `topics/<slug>.md`，每条都包含 `Why` 与 `How to apply`）与 **Codex 风格的离线提炼闭环**：支持定时整理、Dry Run 预览，以及可一键回滚的本地 Git 历史。
+
+[English](./README.md) | 简体中文
+
+## 为什么坚持零 MCP、零常驻进程
+
+- **清单绝不声明 `mcpServers`**：安装本插件不会给任何智能体注入 MCP 服务，因此每个会话都是 **0 个常驻 Node 进程**，也不会给对话增加额外工具定义。
+- **一个受信任 Worker + 一个轻量原生面板**：仅当 Orca 使用该插件时 Worker 才运行，只依赖 Node 内置模块；侧栏面板是 Orca 原生 HTML 自定义面板（`panel/index.html` + 纯 CSS / ESM 脚本），无需打包器或前端构建步骤。
+- **按需执行的 CLI 助手**：单文件、无依赖的 `pmem.mjs` 会在 Worker 启动时原子同步到 `~/.orca/project-memory/bin/pmem.mjs`，供 Worker 与脚本以一次性命令读写记忆，执行完立刻退出，绝非守护进程。
+- **零第三方运行时依赖**：只使用 Node >= 22 内置模块（`node:fs`、`node:path`、`node:crypto`、`node:child_process`、`node:sqlite` 等）与 Orca 插件 SDK，用户安装无需 `npm install`。
+
+## 核心能力
+
+- **每项目一份轻量 Markdown 记忆**：最多 50 条活跃笔记，单篇渲染后不超过 3072 字节；纯文本保存，frontmatter 风格简洁清晰。每条都要求写清 `Why`（为什么重要）与 `How to apply`（如何应用）；更新时把旧的 `[Current Memory]` 折叠进 `[Memory History]`（保留最近 3 条）。
+- **自动生成索引**：每次变更后重建 `MEMORY.md`，顶部带固定边界注释，并按 `[reference]` / `[convention]` / `[temp]` 分类展示标题、slug、一句话简介与 `expiresAt`。
+- **0-Token 增量采集**：只读采集 Orca 编排库中与项目/工作树匹配的新已完成任务（`worker_done` 结论 + 截断的 spec）和 Kimi Code 会话的轻量首尾元数据（绝不读完整日志）。首条 prompt 属于 Orca Worker 模板的 Kimi 会话直接跳过（权威记录已在 Orca 编排库）；按同 repoId 前缀与子 worktree 聚合采集；`worker_done` 严格按 payload 的 `taskId` / `dispatchId` 精确配对；剥离 `multi-agent-mode` 等子代理授权样板段并过滤「探针」「补发完整排查报告」等一次性噪点。没有新条目时直接跳过模型调用，零 Token 消耗；单批上限 30 条 / 32KB。
+- **双通道提炼执行器**：
+  - `OpenAI HTTP`（默认推荐）：兼容任意 OpenAI `/chat/completions` 接口，实时解析并记录真实 `usage`（`prompt_tokens` / `completion_tokens` / `total_tokens`）。支持一键探测本地网关模型，如 Magpie（`http://127.0.0.1:3425/v1`）与 Ollama（`http://127.0.0.1:11434/v1`）。
+  - `Agent CLI`（可选）：自动发现本机已安装的兼容 CLI（`kimi`、`codex`、`opencode`）及 `orca agent models` 列出的模型，带超时保护地执行单次非交互 JSON 提炼。
+- **可自定义提炼规则**：内置严格中文默认规则，以「防错价值」为唯一准入门槛，明确 3 类允许内容与禁止清单（单次验收战报/统计数字、`/tmp/` 临时报告、待办清单、瞬时环境快照、一次性探针等），强制 `Why / How to apply` 与 `noop` 宁缺毋滥；旧版未定制默认规则加载时自动平滑升级，自定义规则保持不变；支持全局修改与单项目覆盖。
+- **Dry Run 审阅、选择性落盘与互斥锁**：预览完整展示每条建议的操作类型、分类、标题、摘要、Why、How 与到期时间；默认全选可执行项并支持逐条勾选/取消，可直接把已选条目落盘（复用预览结果，无需再调模型烧 Token，自动 Git commit 并更新水位线），也可单条「忽略并加入拒绝名单」；同一项目同时只允许 1 个提炼任务。
+- **拒绝名单**：记忆卡片与预览建议上的「忽略并拒绝」会保存标题/摘要指纹，离线提炼时强过滤，防止换个说法又被重新提炼回来。
+- **本地 Git 历史与安全回滚**：每个项目目录懒初始化独立仓库，配置局部 `user.name`/`user.email`（不依赖全局 git config）；每次保存、删除、离线提炼后自动提交。支持查看提交与 Diff，并通过恢复文件内容产生一条新的回滚提交——绝不使用 `git reset --hard` 丢失历史。
+- **内置硬性护栏**：写入前拦截常见凭据（`sk-...`、`ghp_...`、`AKIA...`、`Bearer ...`、私钥头等）；中文安全 slug（模型 `add` 需提供语义化英文 kebab-case slug；纯中文标题回退 `topic-<8位hash>`，中英混合标题若 ASCII 主干 ≤ 8 字符则自动拼接 `<主干>-<6位hash>`，撞名自动避让）；50 条与 3072 字节上限；`temp` 到期自动清理；原子写文件。
+- **感知休眠的定时调度**：支持 `daily` / `every-2-days` / `weekly`、本地时区 `HH:MM`、`weekday`（0~6），以及 Mac 休眠醒来后的 `catch-up` / `skip` 策略；插件停用时彻底清理定时器。
+- **全局运行记录与消耗账单**：每次整理（手动、预览、定时、休眠补跑、0-Token 跳过或失败）都会向 `<root>/runs.json` 追加一条 `GlobalRunRecord`（保留最近 200 条、按时间倒序），记录触发源、状态、耗时、采集条数、HTTP 精确 Token（CLI 无法统计时为 `null`）、变更计数、commit 与摘要。**记录** 视图汇总真实调用次数、0-Token 跳过、Token 消耗、平均耗时/失败、按项目消耗分布、含下次预计时间的调度态势与可筛选的异步流水；`pm.applyPlan` 落盘不会重复记一次模型调用。
+- **原生 Orca HTML 面板（项目视角与全局视角清晰分层）**：Linear / Raycast 风格的精致自定义面板（`panel/index.html`、`panel/panel.css`、`panel/panel.js` 与纯视图模型 `panel/model.mjs`，并由 `src/panel-model.test.ts` 覆盖），通过明暗双主题 Token 适配 320–360px 窄侧栏。主界面 100% 当前项目视角：Sticky 顶栏含 `+`、**记录**、**全局** 与刷新操作；纯净项目下拉；状态行显示记忆条数 + 继承全局/本项目/仅手动摘要与「定时整理」开关；分段胶囊为 **记忆 / 整理 / 本项目**（English: Notes / Sync / Project）三个纯项目 Tab。记忆页保留可展开 Why/How 卡片、内联编辑与删除/拒绝；整理页保留 Dry Run 审阅勾选卡、Sticky「应用已选落盘」（不重复调模型）、全局记录快捷入口与红绿 Diff/内联回滚；本项目页只放当前项目级覆写（模型、定时频率、提炼规则）、拒绝名单与过期清理。**记录** 与 **全局** 为物理隔离的独立视图，彻底隐藏项目下拉与项目 Tab：记录页展示时间范围、含下次预计的调度态势、2×2 指标卡、按项目消耗分布、项目/触发源筛选与异步流水时间线；全局默认设置页编辑执行引擎（OpenAI 兼容接口探测/模型/脱敏 API Key，或本机已安装 Agent CLI 且无 Claude）、全局定时调度（含下次预计）、全局默认提炼规则与界面语言（自动 / 简体中文 / English）。界面内置简体中文与 English 双语，默认自动跟随 Orca / 系统语言。
+
+## 安装
+
+要求：Orca `>= 1.4.248`，Orca 宿主机 Node `>= 22`（Orca 会为插件提供内置 Node）。
+
+在 Orca 插件界面安装，或使用 CLI：
+
+```sh
+orca plugin install liujunGH/orca-project-memory
+# 根据输出提示带 --approve <fingerprint> 重新执行；插件以 trusted-worker 运行，
+# 仅申请 storage:own 与 workspace:read 两项最小权限。
+```
+
+本地开发：
+
+```sh
+git clone https://github.com/liujunGH/orca-project-memory.git
+cd orca-project-memory
+orca plugin validate .
+orca plugin test .
+orca plugin check .
+orca plugin dev watch .
+```
+
+## 快速上手
+
+1. 在 Orca 右侧边栏打开 **Project Memory**（或运行命令 **Project Memory: Open Panel**）。
+2. 在 **记忆** 顶栏下拉选择项目（只显示纯净项目名），在下方状态栏右侧拨动「定时整理」开关：开启时圆点亮绿并显示条数与 `继承全局（每天 03:00）` 或 `本项目（每周一 05:00）` 摘要；关闭时显示灰点与 `仅手动`。
+3. 点击顶栏 **全局** 进入全局默认设置：配置执行引擎（OpenAI 兼容接口 Base URL/探测/模型/脱敏 API Key，或本机已安装 Agent CLI 且无 Claude）、全局定时调度（含下次预计时间）、全局默认提炼规则与界面语言；设置自动保存，点「返回项目」回到项目视角。
+4. 在 **整理** 点击「预览整理（Dry Run）」逐条审阅并勾选要落盘的建议，可把噪点「忽略并拒绝」，再点底部「应用已选落盘」（也可直接点「直接整理落盘」）；点击快捷入口或顶栏 **记录** 进入全局运行记录与 Token 消耗页（今日/近 7 天/全部、项目与触发源筛选、按项目消耗分布），并查看红绿 Diff 与内联确认回滚。
+5. 在 **本项目** 设置当前项目级模型、定时频率、提炼规则覆写（关闭即恢复继承全局），管理本项目拒绝名单并清理过期临时记忆。
+6. 在 **记忆** 点击「复制接入提示词」，把 `<project-memory-index>` 块拼入 Worker 的 `--spec-file`，或让智能体自行调用 `pmem`。该块跟随当前面板语言（简体中文或 English），开头是精简的 `MEMORY.md` 索引，并附两条可执行规则：**开工先查**（`index` / `read`，历史记忆与最新代码冲突时以代码为准）与**收口实时记**（仅当产生防错型长期规则、权威坐标或短期发版技术门禁时才 `save`，严禁写验收战报、`/tmp/` 临时待办、瞬时环境状态或密钥；没有就不写）。
+
+每次整理都会重建 `MEMORY.md`、在项目 Git 历史中留下提交，把 Token 消耗与 commit hash 记录到 `watermark.json`，并向 `<root>/runs.json` 追加一条跨项目运行记录供全局「记录」视图汇总。
+
+## 轻量 CLI 助手
+
+Worker 启动时会把 `scripts/pmem.mjs` 原子同步到 `~/.orca/project-memory/bin/pmem.mjs`。所有子命令都是一次性执行、秒退：
+
+```sh
+# 输出项目记忆索引
+node ~/.orca/project-memory/bin/pmem.mjs index --project /path/to/repo
+
+# 读取某条完整主题
+node ~/.orca/project-memory/bin/pmem.mjs read --project /path/to/repo --slug some-topic
+
+# 保存一条手动记忆（与面板相同的护栏、历史折叠与 Git 提交）
+node ~/.orca/project-memory/bin/pmem.mjs save --project /path/to/repo \
+  --title "构建统一使用 pnpm" --category convention \
+  --description "工作区安装依赖统一使用 pnpm" \
+  --why "仓库锁文件为 pnpm-lock.yaml，npm install 会破坏依赖解析" \
+  --how "构建或测试前先在仓库根目录执行 pnpm install"
+
+# 输出可拼入 Worker --spec-file 的精简 <project-memory-index> 块（--lang auto|zh-CN|en，默认自动跟随 LANG）
+node ~/.orca/project-memory/bin/pmem.mjs prompt-block --project /path/to/repo --lang zh-CN
+
+# 清理到期的 [temp] 记忆并重建索引
+node ~/.orca/project-memory/bin/pmem.mjs sweep --project /path/to/repo
+```
+
+## 存储结构
+
+默认根目录：`~/.orca/project-memory/`（可用环境变量 `ORCA_PROJECT_MEMORY_HOME` 覆盖）。
+
+```
+~/.orca/project-memory/
+├── config.json                 # 全局规则、执行器、调度配置（绝不放 API Key）
+├── secrets.json                # 可选 API Key，权限 0600
+├── runs.json                   # 全局异步运行记录（最近 200 条，按时间倒序）
+├── bin/pmem.mjs                # 同步的轻量 CLI 助手
+└── <projectId>/                # <safe-ascii-name>-<sha256(repoPath)[0:8]>
+    ├── .git/                   # 独立本地历史，局部 user 配置
+    ├── project.json            # 项目元信息、启用开关、单项目覆盖
+    ├── MEMORY.md               # 自动生成的索引（≤50 条）
+    ├── rejected.json           # 拒绝名单（标题/摘要指纹）
+    ├── watermark.json          # 已处理 ID（保留最近 500）+ 最近 20 次运行记录
+    └── topics/<slug>.md        # 单主题笔记
+```
+
+记忆以纯文件保存，便于备份、评审或用任意编辑器阅读。API Key 与 `config.json` 分离保存，面板只显示脱敏值。
+
+### 记忆分类
+
+| 分类 | 用途 | 说明 |
+| --- | --- | --- |
+| `reference` | 稳定事实：架构、入口、接口契约、命令、数据模型、环境约束 | 不过期 |
+| `convention` | 团队约定：命名/目录规范、评审与提交流程、业务口径、已确认决策及理由 | 不过期 |
+| `temp` | 短期上下文：临时开关、绕过方案、待移除兼容层 | 需设置 `expiresAt`，到期自动清理 |
+
+### 硬性限制
+
+- 每项目最多 **50 条活跃**笔记。
+- 单篇渲染后最多 **3072 UTF-8 字节**，超限会明确报错拒绝。
+- 写入前拦截明显凭据（`sk-...`、`ghp_...`、`gho_...`、`AKIA...`、`Bearer ...`、`-----BEGIN ... PRIVATE KEY-----` 等），错误信息绝不回显密钥原文。
+- 模型 `add` 提供语义化英文 kebab-case slug；本地兜底：纯中文标题生成 `topic-<8位sha256>`，中英混合标题若 ASCII 主干 ≤ 8 字符自动拼接 `-<6位sha256>`，撞名自动追加 `-2`、`-3`……
+- `watermark.json` 被项目仓库忽略，Git 历史只记录记忆内容变更。
+
+## 采集来源
+
+- **Orca 编排库**：自动探测 `~/Library/Application Support/orca/orchestration.db`（macOS）或 `~/.config/orca/orchestration.db`（Linux），使用 Node 内置 `node:sqlite` 的 `DatabaseSync(..., { readOnly: true })` 严格只读打开。仅匹配当前项目及其 worktree 的已完成任务，提取任务标题、spec 前 400 字与 `worker_done` 结论前 1200 字；任何失败都会静默降级跳过。项目发现会过滤 `~/.orca/bots/*` 内部 Bot 目录（仅显式已存储时展示）；解析 `orca agent models` 时会过滤 Claude / Anthropic 相关条目，以符合 MITNC-1.0。
+- **Kimi Code 本地会话（可选）**：按 `~/.kimi-code/projects.json` 的 `root` 匹配项目目录，只读每个会话极小的 `state.json`（标题、最后提示词、时间戳），绝不读取完整会话或 bash 日志。
+
+## 定时调度
+
+Worker 每 60 秒轮询一次，调度默认关闭。可配置周期（`daily` / `every-2-days` / `weekly`）、本地时区时间 `timeOfDay`（`HH:MM`）、`weekday`（`0` 周日 ~ `6` 周六）以及休眠漏跑策略：
+
+- `catch-up`：Mac 休眠醒来后补跑一次，即使错过原定时间点。
+- `skip`：错过时间点（超过 15 分钟宽限窗口）后跳过本次，等待下一个周期。
+
+调度仅处理已存储且 `enabled` 的项目，按顺序依次执行；`project.json` 中的单项目调度覆盖或模型覆盖仍可进一步细化或关闭。插件 `deactivate` 时会清理所有定时器。
+
+## 链接
+
+- Agent 操作与维护指南：[docs/AGENT-GUIDE.zh-CN.md](./docs/AGENT-GUIDE.zh-CN.md)（[English](./docs/AGENT-GUIDE.md)）
+- 仓库地址：https://github.com/liujunGH/orca-project-memory
+- Orca 插件开发文档：https://github.com/stablyai/orca/blob/main/docs/reference/plugin-authoring.md
+
+## 协议
+
+[LicenseRef-MITNC-1.0](./LICENSE) — MIT + NO CLAUDE License（MITNC-1.0）。除第 2 条定义的排除对象（Anthropic 及其关联方，包括 Claude 与 Claude Code）外，授予宽松的 MIT 式权利。本插件不依赖 Claude Code；可选的 `Agent CLI` 执行器支持 `kimi`、`codex`、`opencode` 等本机 CLI。

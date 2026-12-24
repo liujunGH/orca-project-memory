@@ -1,0 +1,151 @@
+# Project Memory
+
+**Zero-MCP, per-project long-term memory for [Orca](https://github.com/stablyai/orca).**
+
+Project Memory gives every project a compact, agent-readable memory that survives new chats, worktrees and restarts. It combines a **Claude-style Markdown skeleton** (`MEMORY.md` index + `topics/<slug>.md`, with `Why` and `How to apply` on every note) with a **Codex-style offline consolidation loop** that runs on a schedule, previews changes with Dry Run, and keeps a full local Git history you can roll back.
+
+English | [简体中文](./README.zh-CN.md)
+
+## Why zero MCP, zero idle processes
+
+- **No `mcpServers` in the manifest.** Installing this plugin never adds an MCP server to your agents, so there are **0 per-session resident Node processes** and no extra tool schemas in every conversation.
+- **One trusted worker, one lightweight panel.** The Orca worker runs only while Orca uses the plugin and uses Node's built-ins; the native HTML panel (`panel/index.html` + plain CSS and ES modules) renders inside Orca's HTML panel frame with no bundler or web build step.
+- **On-demand CLI helper.** A single-file, dependency-free `pmem.mjs` is copied to `~/.orca/project-memory/bin/pmem.mjs` so workers and scripts can read/save memories in one short-lived command. It exits immediately and is never a daemon.
+- **Zero third-party runtime dependencies.** Only Node >= 22 built-ins (`node:fs`, `node:path`, `node:crypto`, `node:child_process`, `node:sqlite`, ...) and the Orca plugin SDK. No `npm install` is needed to install or run the plugin.
+
+## Features
+
+- **Small Markdown memory per project** — up to 50 active notes, each at most 3072 UTF-8 bytes, stored as plain Markdown with YAML-style frontmatter. Every note carries `Why` and `How to apply`; updates fold the previous `[Current Memory]` into `[Memory History]` (last 3 kept).
+- **Auto-generated index** — `MEMORY.md` is rebuilt after every change, with a fixed boundary comment and `[reference]` / `[convention]` / `[temp]` sections showing title, slug, one-line description and `expiresAt`.
+- **0-token incremental collection** — reads only new completed Orca orchestration tasks (`worker_done` conclusion + truncated spec) and lightweight Kimi Code session metadata (first/last state, never full logs). Kimi sessions whose first prompt is an Orca worker template are skipped (they are already in the authoritative orchestration DB), same-repoId and child worktrees are aggregated, `worker_done` reports are paired strictly by payload `taskId`/`dispatchId`, and `multi-agent-mode` boilerplate plus probe/repost noise is stripped. When there are no new items, the model call is skipped at zero token cost. Incremental batches are capped at 30 items / 32 KB.
+- **Dual consolidation backends** —
+  - `OpenAI HTTP` (default): any OpenAI-compatible `/chat/completions` endpoint, with real `usage` (`prompt_tokens` / `completion_tokens` / `total_tokens`) recorded. One-click probing discovers models from local gateways such as Magpie (`http://127.0.0.1:3425/v1`) and Ollama (`http://127.0.0.1:11434/v1`).
+  - `Agent CLI` (optional): reuses locally installed compatible CLIs (`kimi`, `codex`, `opencode`) and models discovered from `orca agent models`, run non-interactively with timeout protection.
+- **Customizable extraction rules** — a strict default prompt admits only durable rules and authoritative coordinates with real "error-prevention value", explicitly rejects one-off acceptance reports/statistics, `/tmp/` reports, todo/blocker lists, transient environment snapshots and probes, and requires `Why / How to apply`. Legacy built-in defaults in an existing `config.json` upgrade automatically while custom rules are preserved. Edit the global rules and add a per-project override.
+- **Dry Run review, selective apply and mutual exclusion** — preview full suggestion details (action, category, title, summary, Why, How, expiry) without touching disk, toggle each suggestion, apply only the selected entries directly to notes/Git/watermark without re-calling the model, or ignore a suggestion into the rejected list. Only one consolidation can run per project at a time.
+- **Rejection list** — "Ignore & reject" (on memories and on preview suggestions) stores title/description fingerprints so offline consolidation will not recreate the same memory under a new title.
+- **Local Git history and safe rollback** — every project directory lazily initializes its own repository with local `user.name`/`user.email` (no global git config needed), commits each save/delete/consolidation, shows diffs, and rolls back by restoring files in a new commit — never `git reset --hard`.
+- **Guardrails built in** — credential scanning before writes (OpenAI/GitHub/AWS/Bearer/private keys and more), CJK-safe slugs (`topic-<8hex>` for pure CJK titles, and `<ascii>-<6hex>` when a mixed CJK title yields a very short ASCII stem; models are also prompted for semantic kebab-case slugs), 50-note cap, 3072-byte cap, automatic expiry sweep for `temp` notes, and atomic file writes.
+- **Scheduling with sleep awareness** — daily, every 2 days, or weekly at a local `HH:MM`; `weekday` for weekly; `catch-up` or `skip` when a Mac wakes up after a missed slot. Timers are cleared on plugin deactivation.
+- **Global runs & usage ledger** — every consolidation run (manual, preview, scheduled, catch-up, zero-token skip or failure) appends a `GlobalRunRecord` to `<root>/runs.json` (last 200, newest first) with trigger, status, duration, collected count, exact HTTP tokens (or `null` when a CLI cannot report usage), counts, commit and summary. The **Runs** view summarizes real model calls, zero-token skips, token usage, average duration/failures, per-project distribution, schedule status with the next expected run, and a filterable async timeline; `pm.applyPlan` does not double-record a model call.
+- **Native Orca HTML panel with clear project vs global scopes** — a Linear/Raycast-style custom panel (`panel/index.html`, `panel/panel.css`, `panel/panel.js`, plus pure `panel/model.mjs` view logic covered by `src/panel-model.test.ts`) that fits 320–360px sidebars with light/dark design tokens. The main surface is 100% current-project: sticky header with `+`, **Runs** (`记录`), **Global** (`全局`) and refresh actions; pure project dropdown; status line showing note count plus inherited/project/manual schedule summary and the **Auto sync** (`定时整理`) switch; and three project tabs **Memories / Sync / Project** (`记忆` / `整理` / `本项目`). Memories keeps collapsible cards with Why/How, inline editing and delete/reject; Sync keeps the Dry Run review sheet with per-suggestion checkboxes, sticky "Apply selected" (no second model call), a shortcut to the global runs ledger, and Git commits with red/green diffs and inline-confirmed rollback; Project holds only per-project overrides (model, schedule, extraction rules), the rejected list and expired-temp sweep. **Runs** (`记录`) and **Global** (`全局`) are physically separate views that hide the project switcher and tabs: Runs shows range pills, schedule posture with next run, 2×2 usage metrics, per-project distribution, project/trigger filters and the async run timeline; Global defaults edits the execution engine (OpenAI HTTP probe/model/masked API key, or installed Agent CLI discovery without Claude), global schedule with next-run summary, global extraction rules and language (Auto / 简体中文 / English). The UI ships in Simplified Chinese and English and follows Orca/locale automatically.
+
+## Install
+
+Requirements: Orca `>= 1.4.248` and Node `>= 22` on the Orca host (Orca ships its own Node for plugins).
+
+From Orca's plugin UI or the CLI:
+
+```sh
+orca plugin install liujunGH/orca-project-memory
+# Re-run with --approve <fingerprint> as printed; the plugin runs as a trusted worker
+# with only storage:own and workspace:read.
+```
+
+For local development:
+
+```sh
+git clone https://github.com/liujunGH/orca-project-memory.git
+cd orca-project-memory
+orca plugin validate .
+orca plugin test .
+orca plugin check .
+orca plugin dev watch .
+```
+
+## Quick start
+
+1. Open **Project Memory** from Orca's right sidebar (or run the command **Project Memory: Open Panel**).
+2. In **Memories**, pick a project in the header dropdown (pure project names) and flip the **Auto sync** (`定时整理`) switch on the right of the status row. When on, the green dot shows the note count plus `Inherited (Daily 03:00)` or `Project (Mon 05:00)` when a project schedule override exists; when off, the gray dot shows `Manual only`.
+3. Click **Global** (`全局`) in the header to edit global defaults: execution engine (OpenAI HTTP Base URL/probe/model/masked API key, or installed Agent CLI without Claude), global schedule (with next expected run), global extraction rules and language. Changes save automatically; use **Back to project** to return.
+4. In **Sync**, press **Preview (Dry Run)** to review every suggestion, tick/untick items, ignore noisy ones into the rejected list, then press **Apply selected** (or use **Consolidate now** directly). Click the shortcut or **Runs** (`记录`) in the header to open the global runs & token usage ledger (today / last 7 days / all, project and trigger filters, per-project distribution), and inspect Git diffs / roll back with inline confirmation.
+5. In **Project** (`本项目`), set per-project model, schedule or extraction-rule overrides (turn off to inherit global defaults), manage the rejected list and sweep expired temp memories for this project.
+6. In **Memories**, press **Copy agent prompt** and include the `<project-memory-index>` block in a Worker spec (or let agents call `pmem`). The block follows the panel language (Simplified Chinese or English), starts with the compact `MEMORY.md` index, and adds two actionable rules: **check before starting** (`index` / `read`, with code taking precedence over stale memories) and **record before finishing** (only durable error-prevention rules, authoritative locations, or short-term release gates via `save`; never reports, `/tmp/` todos, transient state, or secrets).
+
+Every consolidation updates `MEMORY.md`, commits the change to the project's Git history, records token usage and a commit SHA in `watermark.json`, and appends a cross-project entry to `<root>/runs.json` for the global Runs view.
+
+## Using the lightweight CLI
+
+The worker atomically syncs `scripts/pmem.mjs` to `~/.orca/project-memory/bin/pmem.mjs` on startup. Commands are one-shot and exit immediately:
+
+```sh
+# Print the generated index for a project
+node ~/.orca/project-memory/bin/pmem.mjs index --project /path/to/repo
+
+# Read one full topic
+node ~/.orca/project-memory/bin/pmem.mjs read --project /path/to/repo --slug some-topic
+
+# Save a manual memory (same guardrails, history and Git commit as the panel)
+node ~/.orca/project-memory/bin/pmem.mjs save --project /path/to/repo \
+  --title "Build uses pnpm" --category convention \
+  --description "Use pnpm, not npm, for workspace installs" \
+  --why "The lockfile is pnpm-only; npm install breaks resolution" \
+  --how "Run pnpm install at the repo root before building or testing"
+
+# Compact block to splice into a Worker --spec-file (--lang auto|zh-CN|en, default auto-detects LANG)
+node ~/.orca/project-memory/bin/pmem.mjs prompt-block --project /path/to/repo --lang zh-CN
+
+# Delete expired [temp] notes and rebuild the index
+node ~/.orca/project-memory/bin/pmem.mjs sweep --project /path/to/repo
+```
+
+## How storage is laid out
+
+Default root: `~/.orca/project-memory/` (override with `ORCA_PROJECT_MEMORY_HOME`).
+
+```
+~/.orca/project-memory/
+├── config.json                 # global rules, backend, schedule (never stores API keys)
+├── secrets.json                # optional API key, mode 0600
+├── runs.json                   # global async run ledger (last 200, newest first)
+├── bin/pmem.mjs                # synced one-shot CLI helper
+└── <projectId>/                # <safe-ascii-name>-<sha256(repoPath)[0:8]>
+    ├── .git/                   # local history, local user config
+    ├── project.json            # metadata, enabled flag, per-project overrides
+    ├── MEMORY.md               # generated index (<= 50 notes)
+    ├── rejected.json           # rejected title/description fingerprints
+    ├── watermark.json          # processed IDs (last 500) + last 20 runs
+    └── topics/<slug>.md        # one memory per file
+```
+
+Project notes live in plain files, so they are easy to back up, review or read with any editor. API keys are kept out of `config.json`; the panel only ever displays a masked value.
+
+### Memory categories
+
+| Category | Use for | Notes |
+| --- | --- | --- |
+| `reference` | Stable facts: architecture, entry points, interfaces, commands, data models, environment constraints | No expiry |
+| `convention` | Team rules: naming, review, workflow, business boundaries, confirmed decisions and their reasons | No expiry |
+| `temp` | Short-lived switches, workarounds, temporary compatibility layers | Set `expiresAt`; auto-swept after expiry |
+
+### Hard limits
+
+- At most **50 active** notes per project.
+- At most **3072 UTF-8 bytes** per rendered note; oversized writes are rejected with a clear error.
+- Credential-like text (`sk-...`, `ghp_...`, `gho_...`, `AKIA...`, `Bearer ...`, `-----BEGIN ... PRIVATE KEY-----`, and similar) is blocked before writing; error messages never echo the secret.
+- Model `add` actions supply semantic English kebab-case slugs. Local fallback: titles with no ASCII letters/digits get deterministic `topic-<8hex>`; mixed CJK titles whose ASCII stem is 8 characters or shorter get a `<stem>-<6hex>` hash; collisions auto-avoid with `-2`, `-3`, ...
+- `watermark.json` is ignored by the project's Git repository so history stays about memory changes.
+
+## Collector sources
+
+- **Orca orchestration database** — auto-detected at `~/Library/Application Support/orca/orchestration.db` (macOS) or `~/.config/orca/orchestration.db` (Linux), opened strictly read-only with `node:sqlite` (`DatabaseSync(..., { readOnly: true })`). Only completed tasks with `worker_done` reports matching the project or its worktrees are read, trimmed to the task title, first 400 chars of spec and first 1200 chars of the conclusion. Failures degrade silently. Internal `~/.orca/bots/*` homes are filtered out of project discovery unless explicitly stored; `orca agent models` discovery drops Claude/Anthropic entries to match MITNC-1.0.
+- **Kimi Code sessions** — optional: matches `~/.kimi-code/projects.json` roots and reads only each session's tiny `state.json` (title, last prompt, timestamps). Full transcripts and logs are never read.
+
+## Scheduled consolidation
+
+The worker polls once every 60 seconds. Scheduling is off by default. Configure frequency (`daily`, `every-2-days`, `weekly`), local `timeOfDay` (`HH:MM`), `weekday` (`0` Sunday – `6` Saturday) and missed-run policy:
+
+- `catch-up`: run once after waking, even if the slot was missed.
+- `skip`: skip a missed slot (beyond a 15-minute grace window) and wait for the next one.
+
+Only stored projects with `enabled` set are processed, sequentially. Per-project schedule/model overrides stored in `project.json` still refine or disable the global settings. Deactivating the plugin clears every timer.
+
+## Links
+
+- Agent Operations & Maintenance Guide: [docs/AGENT-GUIDE.md](./docs/AGENT-GUIDE.md) ([简体中文](./docs/AGENT-GUIDE.zh-CN.md))
+- Repository: https://github.com/liujunGH/orca-project-memory
+- Orca plugin authoring guide: https://github.com/stablyai/orca/blob/main/docs/reference/plugin-authoring.md
+
+## License
+
+[LicenseRef-MITNC-1.0](./LICENSE) — MIT + NO CLAUDE License (MITNC-1.0). The license grants broad MIT-style rights except to excluded parties defined in Section 2 (Anthropic and its affiliates, including Claude and Claude Code). This plugin does not depend on Claude Code; the optional `Agent CLI` backend works with `kimi`, `codex`, `opencode` and other local CLIs.

@@ -1,0 +1,1343 @@
+// Trusted worker for Project Memory: file-backed per-project memory, consolidation,
+// Git history and the lightweight scheduler. No MCP servers, no third-party runtime deps.
+import type { OrcaWorkerApi } from 'orca/worker'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type {
+  AgentCliInfo,
+  ApplyPlanContext,
+  ConsolidateResult,
+  ConsolidationActionPlan,
+  GlobalConfig,
+  GlobalRunTrigger,
+  GlobalSettingsInput,
+  OverviewResponse,
+  ProjectDetailResponse,
+  ProjectEffectiveSummary,
+  ProjectMeta,
+  ProjectModelOverride,
+  ProjectScheduleOverride,
+  ProjectSettingsInput,
+  ProjectSummary,
+  RulesResponse,
+  RunsOverviewInput,
+  RunsOverviewResponse
+} from './model'
+import { DEFAULT_EXTRACTION_RULES } from './rules'
+import {
+  MemoryError,
+  addRejected,
+  buildPromptBlock,
+  clearApiKey,
+  deleteNote,
+  ensureProject,
+  getApiKey,
+  getCommitDiff,
+  getHistory,
+  getProjectMeta,
+  getRejected,
+  listNoteViews,
+  listStoredProjects,
+  loadConfig,
+  loadGlobalRuns,
+  loadWatermark,
+  maskApiKey,
+  normalizeRepoPath,
+  projectExists,
+  projectIdFor,
+  readIndex,
+  removeRejected,
+  resolveRoot,
+  rollbackToCommit,
+  saveConfig,
+  saveNote,
+  saveProjectMeta,
+  setApiKey,
+  sweepExpired,
+  toNoteView
+} from './store'
+import {
+  applyConsolidationPlan,
+  consolidate,
+  discoverAgentsAndModels,
+  discoverLocalGateways,
+  isConsolidating,
+  resolveExecution
+} from './consolidator'
+import { effectiveSchedule, parseTimeOfDay, startScheduler, type SchedulerHandle } from './scheduler'
+import { buildRunsOverview } from './runs'
+import { discoverProjectBots } from './collector'
+
+const CLI_AGENTS = ['kimi', 'codex', 'opencode'] as const
+const HOST_ERROR_CODES = new Set([
+  'invalid_request',
+  'invalid_params',
+  'unknown_method',
+  'capability_denied',
+  'consent_required',
+  'not_permitted',
+  'rate_limited',
+  'unavailable',
+  'action_failed',
+  'cancelled',
+  'timeout',
+  'conflict',
+  'too_large'
+])
+
+let schedulerHandle: SchedulerHandle | null = null
+
+function hostError(code: string, message: string): Error & { code: string } {
+  const error = new Error(message) as Error & { code: string }
+  error.code = code
+  return error
+}
+
+function asHostError(error: unknown): Error & { code: string } {
+  if (error && typeof error === 'object') {
+    const raw = error as { code?: unknown; message?: unknown }
+    const code = typeof raw.code === 'string' ? raw.code : ''
+    const message = typeof raw.message === 'string' && raw.message ? raw.message : String(error)
+    if (HOST_ERROR_CODES.has(code)) return hostError(code, message)
+    if (code === 'ALREADY_RUNNING' || code === 'CONFLICT') return hostError('conflict', message)
+    if (
+      code === 'INVALID_INPUT' ||
+      code === 'INVALID_SLUG' ||
+      code === 'INVALID_COMMIT' ||
+      code === 'NOTE_NOT_FOUND' ||
+      code === 'NOTE_TOO_LARGE' ||
+      code === 'NOTE_LIMIT_REACHED' ||
+      code === 'SECRET_DETECTED' ||
+      code === 'PROJECT_NOT_FOUND'
+    ) {
+      return hostError(code === 'NOTE_TOO_LARGE' ? 'too_large' : 'invalid_params', message)
+    }
+    if (error instanceof MemoryError) return hostError('action_failed', message)
+  }
+  return hostError('action_failed', error instanceof Error ? error.message : String(error))
+}
+
+function isLocalHostId(hostId: string | null | undefined): boolean {
+  if (hostId === undefined || hostId === null || hostId === '' || hostId === 'local') return true
+  return false
+}
+
+/** Orca's per-bot home directories are internal, not user projects. */
+function isInternalOrcaBotPath(value: string): boolean {
+  const raw = String(value ?? '')
+    .replace(/\\/g, '/')
+    .toLowerCase()
+  if (/(^|\/)\.orca\/bots(\/|$)/.test(raw)) return true
+  try {
+    const normalized = normalizeRepoPath(value)
+      .replace(/\\/g, '/')
+      .toLowerCase()
+    return /(^|\/)\.orca\/bots(\/|$)/.test(normalized)
+  } catch {
+    return false
+  }
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values.filter((value) => typeof value === 'string' && value.trim().length > 0))]
+}
+
+function cliHelperPath(root: string): string {
+  return path.join(resolveRoot(root), 'bin', 'pmem.mjs')
+}
+
+function installCliHelper(root: string): { path: string; installed: boolean } {
+  const destination = cliHelperPath(root)
+  try {
+    const here = fileURLToPath(import.meta.url)
+    const source = path.resolve(path.dirname(here), '..', 'scripts', 'pmem.mjs')
+    const content = fs.readFileSync(source)
+    fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o755 })
+    let existing: Buffer | null = null
+    try {
+      existing = fs.readFileSync(destination)
+    } catch {}
+    if (!existing || !existing.equals(content)) {
+      const temp = `${destination}.${process.pid}.${Date.now()}.tmp`
+      fs.writeFileSync(temp, content, { mode: 0o755 })
+      try {
+        fs.chmodSync(temp, 0o755)
+      } catch {}
+      fs.renameSync(temp, destination)
+    }
+    return { path: destination, installed: true }
+  } catch {
+    return { path: destination, installed: false }
+  }
+}
+
+function findOnPath(command: string): string | undefined {
+  const pathValue = process.env.PATH ?? ''
+  for (const dir of pathValue.split(path.delimiter)) {
+    if (!dir) continue
+    const candidate = path.join(dir, command)
+    try {
+      const stat = fs.statSync(candidate)
+      if (stat.isFile()) {
+        fs.accessSync(candidate, fs.constants.X_OK)
+        return candidate
+      }
+    } catch {}
+  }
+  return undefined
+}
+
+function detectAgentClis(): AgentCliInfo[] {
+  return CLI_AGENTS.map((id) => {
+    const found = findOnPath(id)
+    return { id, installed: Boolean(found), ...(found ? { path: found } : {}) }
+  })
+}
+
+interface DiscoveredProject {
+  id: string
+  name: string
+  path: string
+  worktreePaths: string[]
+}
+
+type OrcaSnapshotProject = {
+  id: string
+  name: string
+  kind: string
+  hostId: string | null
+  path: string
+}
+
+type OrcaSnapshotWorkspace = {
+  id: string
+  kind: string
+  name: string
+  project?: string | null
+  projectId?: string | null
+  path: string
+  hostId: string | null
+  repoId?: string
+  repo_id?: string
+}
+
+interface OrcaHostSnapshot {
+  projects: OrcaSnapshotProject[]
+  workspaces: OrcaSnapshotWorkspace[]
+}
+
+let lastOrcaSnapshot: OrcaHostSnapshot = { projects: [], workspaces: [] }
+
+function snapshotRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function snapshotString(record: Record<string, unknown>, key: string): string {
+  const value = record[key]
+  return typeof value === 'string' ? value : ''
+}
+
+function snapshotNullableString(record: Record<string, unknown>, key: string): string | null {
+  const value = record[key]
+  return typeof value === 'string' ? value : null
+}
+
+function normalizeSnapshotProject(value: unknown): OrcaSnapshotProject | null {
+  const raw = snapshotRecord(value)
+  if (!raw) return null
+  const id = snapshotString(raw, 'id')
+  const projectPath = snapshotString(raw, 'path')
+  if (!id || !projectPath) return null
+  return {
+    id,
+    name: snapshotString(raw, 'name'),
+    kind: snapshotString(raw, 'kind'),
+    hostId: snapshotNullableString(raw, 'hostId'),
+    path: projectPath
+  }
+}
+
+function normalizeSnapshotWorkspace(value: unknown): OrcaSnapshotWorkspace | null {
+  const raw = snapshotRecord(value)
+  if (!raw) return null
+  const id = snapshotString(raw, 'id')
+  const workspacePath = snapshotString(raw, 'path')
+  if (!id || !workspacePath) return null
+  const workspace: OrcaSnapshotWorkspace = {
+    id,
+    kind: snapshotString(raw, 'kind'),
+    name: snapshotString(raw, 'name'),
+    project: snapshotNullableString(raw, 'project'),
+    projectId: snapshotNullableString(raw, 'projectId'),
+    path: workspacePath,
+    hostId: snapshotNullableString(raw, 'hostId')
+  }
+  const repoId = snapshotString(raw, 'repoId')
+  if (repoId) workspace.repoId = repoId
+  const repoIdSnake = snapshotString(raw, 'repo_id')
+  if (repoIdSnake) workspace.repo_id = repoIdSnake
+  return workspace
+}
+
+async function refreshOrcaSnapshot(orca: OrcaWorkerApi): Promise<OrcaHostSnapshot> {
+  const projects: OrcaSnapshotProject[] = []
+  const workspaces: OrcaSnapshotWorkspace[] = []
+  try {
+    if (orca.host.has('project.list')) {
+      const result = (await orca.host.call('project.list')) as unknown
+      const rows = snapshotRecord(result)?.projects
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          const normalized = normalizeSnapshotProject(row)
+          if (normalized) projects.push(normalized)
+        }
+      }
+    }
+  } catch {}
+  try {
+    if (orca.host.has('workspace.list')) {
+      const result = (await orca.host.call('workspace.list')) as unknown
+      const rows = snapshotRecord(result)?.workspaces
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          const normalized = normalizeSnapshotWorkspace(row)
+          if (normalized) workspaces.push(normalized)
+        }
+      }
+    }
+  } catch {}
+  lastOrcaSnapshot = { projects, workspaces }
+  return lastOrcaSnapshot
+}
+
+function discoverOrcaProjectsFromSnapshot(snapshot: OrcaHostSnapshot): DiscoveredProject[] {
+  const projects = new Map<string, DiscoveredProject>()
+  const orcaIdToStoreId = new Map<string, string>()
+  for (const row of snapshot.projects) {
+    if (!isLocalHostId(row.hostId)) continue
+    if (isInternalOrcaBotPath(row.path)) continue
+    let normalized: string
+    try {
+      normalized = normalizeRepoPath(row.path)
+    } catch {
+      continue
+    }
+    const id = projectIdFor(normalized)
+    const name = (row.name || path.basename(normalized) || id).trim()
+    projects.set(id, { id, name, path: normalized, worktreePaths: [] })
+    orcaIdToStoreId.set(row.id, id)
+  }
+  for (const workspace of snapshot.workspaces) {
+    if (!isLocalHostId(workspace.hostId)) continue
+    if (isInternalOrcaBotPath(workspace.path)) continue
+    let normalized: string
+    try {
+      normalized = normalizeRepoPath(workspace.path)
+    } catch {
+      continue
+    }
+    const mappedId = workspace.projectId ? orcaIdToStoreId.get(workspace.projectId) : undefined
+    if (mappedId) {
+      const project = projects.get(mappedId)
+      if (project && project.path !== normalized && !project.worktreePaths.includes(normalized)) {
+        project.worktreePaths.push(normalized)
+      }
+      continue
+    }
+    const id = projectIdFor(normalized)
+    if (projects.has(id)) {
+      const project = projects.get(id)!
+      if (project.path !== normalized && !project.worktreePaths.includes(normalized)) {
+        project.worktreePaths.push(normalized)
+      }
+      continue
+    }
+    const name = (workspace.project || workspace.name || path.basename(normalized) || id).trim()
+    projects.set(id, { id, name, path: normalized, worktreePaths: [] })
+  }
+  return [...projects.values()]
+}
+
+const ORCA_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function orcaRepoIdFromValue(value: unknown): string {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  if (!raw) return ''
+  for (const candidate of [raw, ...raw.split(/::|:/)]) {
+    const trimmed = candidate.trim()
+    if (ORCA_UUID_RE.test(trimmed)) return trimmed.toLowerCase()
+  }
+  return ''
+}
+
+function safeNormalizeRepoPath(value: string): string {
+  try {
+    return normalizeRepoPath(value)
+  } catch {
+    return ''
+  }
+}
+
+function deriveOrcaRepoId(
+  projectPath: string,
+  worktreePaths: string[],
+  snapshot: OrcaHostSnapshot
+): string | undefined {
+  const targets = new Set(
+    [projectPath, ...worktreePaths].map(safeNormalizeRepoPath).filter(Boolean)
+  )
+  if (targets.size === 0) return undefined
+  for (const workspace of snapshot.workspaces) {
+    const normalized = safeNormalizeRepoPath(workspace.path)
+    if (!normalized || !targets.has(normalized)) continue
+    for (const candidate of [
+      workspace.projectId,
+      workspace.repoId,
+      workspace.repo_id,
+      workspace.id
+    ]) {
+      const repoId = orcaRepoIdFromValue(candidate)
+      if (repoId) return repoId
+    }
+  }
+  for (const project of snapshot.projects) {
+    const normalized = safeNormalizeRepoPath(project.path)
+    if (!normalized || !targets.has(normalized)) continue
+    const repoId = orcaRepoIdFromValue(project.id)
+    if (repoId) return repoId
+  }
+  return undefined
+}
+
+function collectorContextFor(
+  meta: ProjectMeta | null,
+  snapshot: OrcaHostSnapshot
+): { workspaces: OrcaSnapshotWorkspace[]; orcaRepoId?: string } {
+  const orcaRepoId = meta
+    ? deriveOrcaRepoId(meta.path, meta.worktreePaths, snapshot)
+    : undefined
+  return {
+    workspaces: snapshot.workspaces,
+    ...(orcaRepoId ? { orcaRepoId } : {})
+  }
+}
+
+function linkedBotsFor(meta: ProjectMeta, snapshot: OrcaHostSnapshot) {
+  return discoverProjectBots({
+    projectPath: meta.path,
+    orcaRepoId: deriveOrcaRepoId(meta.path, meta.worktreePaths, snapshot),
+    workspaces: snapshot.workspaces
+  }).map((bot) => ({ name: bot.name, folderPath: bot.folderPath }))
+}
+
+function emptyProjectMeta(id: string, name: string, projectPath: string): ProjectMeta {
+  return {
+    id,
+    name,
+    path: projectPath,
+    worktreePaths: [],
+    createdAt: '',
+    updatedAt: '',
+    enabled: false,
+    rulesOverride: null,
+    scheduleOverride: null,
+    modelOverride: null,
+    lastConsolidatedAt: null
+  }
+}
+
+function buildEffectiveSummary(
+  config: GlobalConfig,
+  meta: ProjectMeta | null
+): ProjectEffectiveSummary {
+  const modelOverride = meta?.modelOverride ?? null
+  const scheduleOverride = meta?.scheduleOverride ?? null
+  const rulesOverride = meta?.rulesOverride ?? null
+  const safeMeta = meta ?? emptyProjectMeta('', '', '')
+  const execution = resolveExecution(config, safeMeta)
+  const hasRulesOverride = Boolean(
+    typeof rulesOverride === 'string' && rulesOverride.trim().length > 0
+  )
+  return {
+    model: {
+      inherited: !modelOverride || Object.keys(modelOverride).length === 0,
+      mode: execution.mode,
+      baseUrl: execution.baseUrl,
+      model: execution.model,
+      agent: execution.agent,
+      timeoutMs: execution.timeoutMs
+    },
+    schedule: {
+      inherited: !scheduleOverride || Object.keys(scheduleOverride).length === 0,
+      schedule: effectiveSchedule(config.schedule, scheduleOverride)
+    },
+    rules: {
+      inherited: !hasRulesOverride,
+      hasOverride: hasRulesOverride
+    }
+  }
+}
+
+function clientConfig(root: string): OverviewResponse['config'] {
+  const config = loadConfig(root)
+  const apiKey = getApiKey(root)
+  return {
+    execution: config.execution,
+    schedule: config.schedule,
+    globalRules: config.extractionRules,
+    hasApiKey: Boolean(apiKey),
+    apiKeyMasked: maskApiKey(apiKey),
+    root,
+    cliPath: cliHelperPath(root)
+  }
+}
+
+async function buildOverview(
+  orca: OrcaWorkerApi,
+  root: string,
+  preferredProjectId?: string
+): Promise<OverviewResponse> {
+  const snapshot = await refreshOrcaSnapshot(orca)
+  const discovered = discoverOrcaProjectsFromSnapshot(snapshot)
+  const stored = listStoredProjects(root)
+  const discoveredById = new Map(discovered.map((project) => [project.id, project]))
+  const storedById = new Map(stored.map((project) => [project.id, project]))
+  const ids: string[] = []
+  for (const project of discovered) if (!ids.includes(project.id)) ids.push(project.id)
+  for (const project of stored) if (!ids.includes(project.id)) ids.push(project.id)
+
+  const now = new Date()
+  const globalConfig = loadConfig(root)
+  const projects: ProjectSummary[] = []
+  for (const id of ids) {
+    const orcaProject = discoveredById.get(id)
+    const meta = storedById.get(id)
+    const projectPath = meta?.path ?? orcaProject?.path
+    if (!projectPath) continue
+    const noteCount = meta ? listNoteViews(id, now, root).filter((note) => !note.expired).length : 0
+    const watermark = meta ? loadWatermark(id, root) : null
+    const worktreePaths = uniqueStrings([
+      ...(orcaProject?.worktreePaths ?? []),
+      ...(meta?.worktreePaths ?? [])
+    ]).filter((candidate) => candidate !== projectPath)
+    projects.push({
+      id,
+      name: (orcaProject?.name || meta?.name || id).trim(),
+      path: projectPath,
+      enabled: meta?.enabled ?? false,
+      stored: Boolean(meta),
+      noteCount,
+      worktreePaths,
+      hasRulesOverride: Boolean(meta?.rulesOverride && meta.rulesOverride.trim()),
+      hasScheduleOverride: Boolean(
+        meta?.scheduleOverride && Object.keys(meta.scheduleOverride).length > 0
+      ),
+      hasModelOverride: Boolean(meta?.modelOverride && Object.keys(meta.modelOverride).length > 0),
+      lastConsolidatedAt: watermark?.lastConsolidatedAt ?? meta?.lastConsolidatedAt ?? null,
+      source: orcaProject && meta ? 'both' : orcaProject ? 'orca' : 'stored',
+      effective: buildEffectiveSummary(globalConfig, meta ?? null)
+    })
+  }
+  projects.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+  const selectedProjectId =
+    preferredProjectId && projects.some((project) => project.id === preferredProjectId)
+      ? preferredProjectId
+      : (projects[0]?.id ?? null)
+
+  const selectedSummary = selectedProjectId
+    ? (projects.find((project) => project.id === selectedProjectId) ?? null)
+    : null
+  const selectedStored = selectedProjectId ? (storedById.get(selectedProjectId) ?? null) : null
+  const selectedMeta: ProjectMeta | null = selectedSummary
+    ? (selectedStored ?? {
+        id: selectedSummary.id,
+        name: selectedSummary.name,
+        path: selectedSummary.path,
+        worktreePaths: selectedSummary.worktreePaths,
+        createdAt: '',
+        updatedAt: '',
+        enabled: false,
+        rulesOverride: null,
+        scheduleOverride: null,
+        modelOverride: null,
+        lastConsolidatedAt: null
+      })
+    : null
+  const detail = selectedMeta
+    ? buildProjectDetail(orca, root, selectedMeta, Boolean(selectedStored))
+    : null
+
+  return {
+    config: clientConfig(root),
+    projects,
+    selectedProjectId,
+    root,
+    agents: detectAgentClis(),
+    detail
+  }
+}
+
+interface ResolvedProject {
+  meta: ProjectMeta
+  stored: boolean
+}
+
+async function resolveProjectForRead(
+  orca: OrcaWorkerApi,
+  root: string,
+  input: { projectId: string; path?: string; name?: string }
+): Promise<ResolvedProject> {
+  const snapshot = await refreshOrcaSnapshot(orca)
+  const existing = getProjectMeta(input.projectId, root)
+  if (existing) return { meta: existing, stored: true }
+  const discovered = discoverOrcaProjectsFromSnapshot(snapshot)
+  const fromInputPath = (() => {
+    if (!input.path) return null
+    try {
+      const normalized = normalizeRepoPath(input.path)
+      return {
+        id: projectIdFor(normalized),
+        name: (input.name || path.basename(normalized) || 'Project').trim(),
+        path: normalized,
+        worktreePaths: []
+      }
+    } catch {
+      return null
+    }
+  })()
+  const discoveredMatch = discovered.find((project) => project.id === input.projectId)
+  const target =
+    discoveredMatch ??
+    (fromInputPath && fromInputPath.id === input.projectId ? fromInputPath : null) ??
+    fromInputPath
+  if (!target) {
+    throw hostError(
+      'invalid_params',
+      `Project not found: ${input.projectId}. Select a registered project or pass its path.`
+    )
+  }
+  const storedMeta = getProjectMeta(target.id, root)
+  if (storedMeta) return { meta: storedMeta, stored: true }
+  return {
+    meta: {
+      id: target.id,
+      name: input.name || target.name || path.basename(target.path) || target.id,
+      path: target.path,
+      worktreePaths: target.worktreePaths,
+      createdAt: '',
+      updatedAt: '',
+      enabled: false,
+      rulesOverride: null,
+      scheduleOverride: null,
+      modelOverride: null,
+      lastConsolidatedAt: null
+    },
+    stored: false
+  }
+}
+
+async function resolveProjectForWrite(
+  orca: OrcaWorkerApi,
+  root: string,
+  input: { projectId: string; path?: string; name?: string },
+  options?: { enabled?: boolean }
+): Promise<ResolvedProject> {
+  const snapshot = await refreshOrcaSnapshot(orca)
+  const existing = getProjectMeta(input.projectId, root)
+  if (existing) return { meta: existing, stored: true }
+  const discovered = discoverOrcaProjectsFromSnapshot(snapshot)
+  const discoveredMatch = discovered.find((project) => project.id === input.projectId)
+  const inputPath = (() => {
+    if (!input.path) return null
+    try {
+      return normalizeRepoPath(input.path)
+    } catch {
+      return null
+    }
+  })()
+  const normalizedPath = inputPath ?? discoveredMatch?.path ?? null
+  if (!normalizedPath) {
+    throw hostError(
+      'invalid_params',
+      `Project not found: ${input.projectId}. Select a registered project or pass its path.`
+    )
+  }
+  const id = projectIdFor(normalizedPath)
+  const storedByPath = getProjectMeta(id, root)
+  if (storedByPath) return { meta: storedByPath, stored: true }
+  const meta = ensureProject(
+    {
+      path: normalizedPath,
+      name: input.name || discoveredMatch?.name || path.basename(normalizedPath) || id,
+      worktreePaths: discoveredMatch?.worktreePaths ?? [],
+      enabled: options?.enabled ?? false
+    },
+    root
+  )
+  return { meta, stored: true }
+}
+
+function buildProjectDetail(
+  orca: OrcaWorkerApi,
+  root: string,
+  meta: ProjectMeta,
+  stored: boolean
+): ProjectDetailResponse {
+  const now = new Date()
+  const exists = projectExists(meta.id, root)
+  const currentMeta = exists ? (getProjectMeta(meta.id, root) ?? meta) : meta
+  const notes = exists ? listNoteViews(meta.id, now, root) : []
+  const rejected = exists ? getRejected(meta.id, root) : []
+  const watermark = loadWatermark(meta.id, root)
+  const history = exists ? getHistory(meta.id, 20, root) : []
+  const config = loadConfig(root)
+  const effectiveRules =
+    currentMeta.rulesOverride && currentMeta.rulesOverride.trim()
+      ? currentMeta.rulesOverride
+      : config.extractionRules
+  return {
+    project: currentMeta,
+    stored: stored && exists,
+    notes,
+    index: exists ? readIndex(meta.id, root) : '',
+    rejected,
+    watermark: {
+      lastConsolidatedAt: watermark.lastConsolidatedAt ?? currentMeta.lastConsolidatedAt ?? null,
+      lastCommit: watermark.lastCommit ?? null,
+      processedCount: watermark.processedIds.length,
+      runs: watermark.runs
+    },
+    history,
+    consolidating: isConsolidating(meta.id),
+    effectiveRules,
+    cliPath: cliHelperPath(root),
+    effective: buildEffectiveSummary(config, currentMeta),
+    linkedBots: linkedBotsFor(currentMeta, lastOrcaSnapshot)
+  }
+}
+
+async function detailFor(
+  orca: OrcaWorkerApi,
+  root: string,
+  input: { projectId: string; path?: string; name?: string },
+  options?: { ensure?: boolean; enabled?: boolean }
+): Promise<ProjectDetailResponse> {
+  const resolved = options?.ensure
+    ? await resolveProjectForWrite(orca, root, input, { enabled: options.enabled })
+    : await resolveProjectForRead(orca, root, input)
+  return buildProjectDetail(orca, root, resolved.meta, resolved.stored)
+}
+
+function sanitizeExecution(input: unknown, current: GlobalConfig['execution']): GlobalConfig['execution'] {
+  if (!input || typeof input !== 'object') return current
+  const raw = input as Record<string, unknown>
+  const next = { ...current }
+  if (raw.mode === 'openai-http' || raw.mode === 'agent-cli') next.mode = raw.mode
+  if (typeof raw.baseUrl === 'string') next.baseUrl = raw.baseUrl.trim()
+  if (typeof raw.model === 'string') next.model = raw.model.trim()
+  if (typeof raw.agent === 'string' && raw.agent.trim()) next.agent = raw.agent.trim()
+  if (typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs)) {
+    next.timeoutMs = Math.min(110000, Math.max(5000, Math.round(raw.timeoutMs)))
+  }
+  return next
+}
+
+function normalizeClock(value: string | undefined): string | null {
+  if (typeof value !== 'string') return null
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim())
+  if (!match) return null
+  const hours = Number(match[1])
+  const minutes = Number(match[2])
+  if (!Number.isInteger(hours) || !Number.isInteger(minutes)) return null
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`
+}
+
+function sanitizeScheduleOverride(input: unknown): ProjectScheduleOverride | null {
+  if (input === null || input === undefined) return null
+  if (typeof input !== 'object') throw hostError('invalid_params', 'scheduleOverride must be an object or null')
+  const raw = input as Record<string, unknown>
+  const out: ProjectScheduleOverride = {}
+  if (typeof raw.enabled === 'boolean') out.enabled = raw.enabled
+  if (raw.frequency === 'daily' || raw.frequency === 'every-2-days' || raw.frequency === 'weekly') {
+    out.frequency = raw.frequency
+  }
+  if (typeof raw.timeOfDay === 'string') {
+    const clock = normalizeClock(raw.timeOfDay)
+    if (clock) out.timeOfDay = clock
+  }
+  if (typeof raw.weekday === 'number' && Number.isInteger(raw.weekday) && raw.weekday >= 0 && raw.weekday <= 6) {
+    out.weekday = raw.weekday
+  }
+  if (raw.missedRunPolicy === 'catch-up' || raw.missedRunPolicy === 'skip') {
+    out.missedRunPolicy = raw.missedRunPolicy
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
+function sanitizeModelOverride(input: unknown): ProjectModelOverride | null {
+  if (input === null || input === undefined) return null
+  if (typeof input !== 'object') throw hostError('invalid_params', 'modelOverride must be an object or null')
+  const raw = input as Record<string, unknown>
+  const out: ProjectModelOverride = {}
+  if (raw.mode === 'openai-http' || raw.mode === 'agent-cli') out.mode = raw.mode
+  if (typeof raw.baseUrl === 'string' && raw.baseUrl.trim()) out.baseUrl = raw.baseUrl.trim()
+  if (typeof raw.model === 'string' && raw.model.trim()) out.model = raw.model.trim()
+  if (typeof raw.agent === 'string' && raw.agent.trim()) out.agent = raw.agent.trim()
+  if (typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs)) {
+    out.timeoutMs = Math.min(110000, Math.max(5000, Math.round(raw.timeoutMs)))
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
+function rulesResponse(meta: ProjectMeta | null, root: string): RulesResponse {
+  const config = loadConfig(root)
+  return {
+    globalRules: config.extractionRules,
+    projectRules: meta?.rulesOverride ?? null,
+    defaultRules: DEFAULT_EXTRACTION_RULES
+  }
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  const root = resolveRoot()
+  try {
+    installCliHelper(root)
+  } catch (error) {
+    orca.log(`cli helper install failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  const wrap = <T>(handler: (input: any) => Promise<T> | T) => async (input: any): Promise<T> => {
+    try {
+      return await handler(input)
+    } catch (error) {
+      throw asHostError(error)
+    }
+  }
+
+  orca.panels.handle(
+    'pm.overview',
+    wrap(async (input: { projectId?: string } | undefined) => {
+      return buildOverview(orca, root, input?.projectId)
+    })
+  )
+
+  orca.panels.handle(
+    'pm.getProject',
+    wrap(async (input: { projectId: string; path?: string; name?: string }) => {
+      return detailFor(orca, root, input, { ensure: false })
+    })
+  )
+
+  orca.panels.handle(
+    'pm.saveGlobalSettings',
+    wrap(async (input: GlobalSettingsInput) => {
+      const config = loadConfig(root)
+      const patch: Partial<GlobalConfig> = {}
+      if (input?.execution) patch.execution = sanitizeExecution(input.execution, config.execution)
+      if (input?.schedule) {
+        patch.schedule = {
+          ...config.schedule,
+          ...(typeof input.schedule.enabled === 'boolean' ? { enabled: input.schedule.enabled } : {}),
+          ...(input.schedule.frequency === 'daily' ||
+          input.schedule.frequency === 'every-2-days' ||
+          input.schedule.frequency === 'weekly'
+            ? { frequency: input.schedule.frequency }
+            : {}),
+          ...(typeof input.schedule.timeOfDay === 'string'
+            ? {
+                timeOfDay: (() => {
+                  const clock = normalizeClock(input.schedule.timeOfDay)
+                  if (!clock) {
+                    const parsed = parseTimeOfDay(input.schedule.timeOfDay)
+                    return `${String(parsed.hours).padStart(2, '0')}:${String(parsed.minutes).padStart(2, '0')}`
+                  }
+                  return clock
+                })()
+              }
+            : {}),
+          ...(typeof input.schedule.weekday === 'number' &&
+          Number.isInteger(input.schedule.weekday) &&
+          input.schedule.weekday >= 0 &&
+          input.schedule.weekday <= 6
+            ? { weekday: input.schedule.weekday }
+            : {}),
+          ...(input.schedule.missedRunPolicy === 'catch-up' || input.schedule.missedRunPolicy === 'skip'
+            ? { missedRunPolicy: input.schedule.missedRunPolicy }
+            : {})
+        }
+      }
+      if (Object.keys(patch).length > 0) saveConfig(patch, root)
+      if (input?.apiKey !== undefined) {
+        if (input.apiKey === null) {
+          clearApiKey(root)
+        } else if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
+          setApiKey(input.apiKey, root)
+        } else {
+          throw hostError('invalid_params', 'API key must not be empty')
+        }
+      }
+      const overview = await buildOverview(orca, root)
+      orca.panels.post('pm.changed', {})
+      return overview
+    })
+  )
+
+  orca.panels.handle(
+    'pm.setApiKey',
+    wrap(async (input: { apiKey: string }) => {
+      if (!input || typeof input.apiKey !== 'string' || !input.apiKey.trim()) {
+        throw hostError('invalid_params', 'API key must not be empty')
+      }
+      setApiKey(input.apiKey, root)
+      const overview = await buildOverview(orca, root)
+      orca.panels.post('pm.changed', {})
+      return overview
+    })
+  )
+
+  orca.panels.handle(
+    'pm.clearApiKey',
+    wrap(async () => {
+      clearApiKey(root)
+      const overview = await buildOverview(orca, root)
+      orca.panels.post('pm.changed', {})
+      return overview
+    })
+  )
+
+  orca.panels.handle(
+    'pm.saveProjectSettings',
+    wrap(
+      async (input: {
+        projectId: string
+        path?: string
+        name?: string
+        patch: ProjectSettingsInput
+      }) => {
+        const patch = input.patch ?? {}
+        const resolved = await resolveProjectForWrite(orca, root, input, {
+          enabled: typeof patch.enabled === 'boolean' ? patch.enabled : false
+        })
+        const metaPatch: Partial<ProjectMeta> = {}
+        if (typeof patch.enabled === 'boolean') metaPatch.enabled = patch.enabled
+        if (patch.rulesOverride !== undefined) {
+          metaPatch.rulesOverride =
+            typeof patch.rulesOverride === 'string' && patch.rulesOverride.trim()
+              ? patch.rulesOverride
+              : null
+        }
+        if (patch.scheduleOverride !== undefined) {
+          metaPatch.scheduleOverride = sanitizeScheduleOverride(patch.scheduleOverride)
+        }
+        if (patch.modelOverride !== undefined) {
+          metaPatch.modelOverride = sanitizeModelOverride(patch.modelOverride)
+        }
+        const meta =
+          Object.keys(metaPatch).length > 0
+            ? saveProjectMeta(resolved.meta.id, metaPatch, { root })
+            : (getProjectMeta(resolved.meta.id, root) ?? resolved.meta)
+        const detail = buildProjectDetail(orca, root, meta, true)
+        orca.panels.post('pm.changed', { projectId: meta.id })
+        return detail
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.saveRules',
+    wrap(
+      async (input: {
+        projectId?: string
+        path?: string
+        name?: string
+        globalRules?: string
+        projectRules?: string | null
+      }) => {
+        if (input?.globalRules !== undefined) {
+          const rules = typeof input.globalRules === 'string' ? input.globalRules : ''
+          saveConfig({ extractionRules: rules.trim() ? rules : DEFAULT_EXTRACTION_RULES }, root)
+        }
+        let meta: ProjectMeta | null = null
+        if (input?.projectId) {
+          const resolved = await resolveProjectForWrite(orca, root, {
+            projectId: input.projectId,
+            path: input.path,
+            name: input.name
+          })
+          if (input.projectRules !== undefined) {
+            meta = saveProjectMeta(
+              resolved.meta.id,
+              {
+                rulesOverride:
+                  typeof input.projectRules === 'string' && input.projectRules.trim()
+                    ? input.projectRules
+                    : null
+              },
+              { root }
+            )
+          } else {
+            meta = resolved.meta
+          }
+        }
+        orca.panels.post('pm.changed', input?.projectId ? { projectId: input.projectId } : {})
+        return rulesResponse(meta ?? (input?.projectId ? getProjectMeta(input.projectId, root) : null), root)
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.resetRules',
+    wrap(async (input: { projectId?: string; path?: string; name?: string } | undefined) => {
+      saveConfig({ extractionRules: DEFAULT_EXTRACTION_RULES }, root)
+      let meta: ProjectMeta | null = null
+      if (input?.projectId) {
+        const resolved = await resolveProjectForWrite(orca, root, input)
+        meta = saveProjectMeta(resolved.meta.id, { rulesOverride: null }, { root })
+      }
+      orca.panels.post('pm.changed', input?.projectId ? { projectId: input.projectId } : {})
+      return rulesResponse(meta, root)
+    })
+  )
+
+  orca.panels.handle(
+    'pm.saveNote',
+    wrap(
+      async (input: {
+        projectId: string
+        path?: string
+        name?: string
+        note: Parameters<typeof saveNote>[1]
+      }) => {
+        const resolved = await resolveProjectForWrite(orca, root, input, { enabled: false })
+        const result = saveNote(resolved.meta.id, input.note, { root })
+        const detail = buildProjectDetail(orca, root, getProjectMeta(resolved.meta.id, root) ?? resolved.meta, true)
+        orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+        return {
+          note: toNoteView(result.note),
+          created: result.created,
+          commit: result.commit,
+          detail
+        }
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.deleteNote',
+    wrap(
+      async (input: {
+        projectId: string
+        path?: string
+        name?: string
+        slug: string
+        reject?: boolean
+      }) => {
+        const resolved = await resolveProjectForRead(orca, root, input)
+        if (!resolved.stored) {
+          throw hostError('invalid_params', 'Project has no stored memories yet')
+        }
+        const result = deleteNote(resolved.meta.id, input.slug, {
+          root,
+          reject: input.reject === true
+        })
+        const detail = buildProjectDetail(orca, root, getProjectMeta(resolved.meta.id, root) ?? resolved.meta, true)
+        orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+        return {
+          deleted: result.deleted.slug,
+          rejected: Boolean(result.rejected),
+          commit: result.commit,
+          detail
+        }
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.getPromptBlock',
+    wrap(async (input: { projectId: string; path?: string; name?: string; language?: string }) => {
+      const resolved = await resolveProjectForRead(orca, root, input)
+      return { block: buildPromptBlock(resolved.meta.id, root, { language: input.language }) }
+    })
+  )
+
+  orca.panels.handle(
+    'pm.consolidate',
+    wrap(
+      async (input: {
+        projectId: string
+        path?: string
+        name?: string
+        dryRun?: boolean
+        trigger?: GlobalRunTrigger
+      }): Promise<ConsolidateResult> => {
+        const resolved = await resolveProjectForWrite(orca, root, input, { enabled: false })
+        const rawTrigger = input?.trigger
+        const trigger: GlobalRunTrigger =
+          rawTrigger === 'scheduled' ||
+          rawTrigger === 'catch-up' ||
+          rawTrigger === 'manual' ||
+          rawTrigger === 'preview'
+            ? rawTrigger
+            : 'manual'
+        const dryRun = input.dryRun === true
+        const result = await consolidate({
+          root,
+          projectId: resolved.meta.id,
+          dryRun,
+          trigger: dryRun ? 'preview' : trigger,
+          collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot)
+        })
+        if (!input.dryRun) orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+        return result
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.runs',
+    wrap(async (input: RunsOverviewInput | undefined): Promise<RunsOverviewResponse> => {
+      return buildRunsOverview({
+        runs: loadGlobalRuns(root),
+        config: loadConfig(root),
+        projects: listStoredProjects(root),
+        input: input ?? undefined,
+        now: new Date()
+      })
+    })
+  )
+
+  orca.panels.handle(
+    'pm.applyPlan',
+    wrap(
+      async (input: {
+        projectId: string
+        path?: string
+        name?: string
+        plan: ConsolidationActionPlan[]
+        context?: ApplyPlanContext
+      }) => {
+        if (!Array.isArray(input?.plan) || input.plan.length === 0) {
+          throw hostError('invalid_params', 'No applicable plan actions selected.')
+        }
+        const resolved = await resolveProjectForWrite(orca, root, input, { enabled: false })
+        const result = await applyConsolidationPlan({
+          root,
+          projectId: resolved.meta.id,
+          plan: input.plan,
+          context: input.context
+        })
+        const detail = buildProjectDetail(
+          orca,
+          root,
+          getProjectMeta(resolved.meta.id, root) ?? resolved.meta,
+          true
+        )
+        orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+        return { result, detail }
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.addRejected',
+    wrap(
+      async (input: {
+        projectId: string
+        path?: string
+        name?: string
+        title: string
+        description?: string
+      }) => {
+        if (typeof input?.title !== 'string' || !input.title.trim()) {
+          throw hostError('invalid_params', 'Title is required')
+        }
+        const resolved = await resolveProjectForWrite(orca, root, input, { enabled: false })
+        const added = addRejected(
+          resolved.meta.id,
+          {
+            title: input.title.trim(),
+            description: typeof input.description === 'string' ? input.description : ''
+          },
+          { root, commit: true }
+        )
+        const detail = buildProjectDetail(
+          orca,
+          root,
+          getProjectMeta(resolved.meta.id, root) ?? resolved.meta,
+          true
+        )
+        orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+        return { rejected: added.entry, detail }
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.commitDiff',
+    wrap(async (input: { projectId: string; sha: string }) => {
+      return getCommitDiff(input.projectId, input.sha, root)
+    })
+  )
+
+  orca.panels.handle(
+    'pm.rollback',
+    wrap(async (input: { projectId: string; path?: string; name?: string; sha: string }) => {
+      const resolved = await resolveProjectForRead(orca, root, input)
+      if (!resolved.stored) {
+        throw hostError('invalid_params', 'Project has no Git history yet')
+      }
+      const result = rollbackToCommit(resolved.meta.id, input.sha, { root })
+      const detail = buildProjectDetail(orca, root, getProjectMeta(resolved.meta.id, root) ?? resolved.meta, true)
+      orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+      return { commit: result.commit, restoredFiles: result.restoredFiles, detail }
+    })
+  )
+
+  orca.panels.handle(
+    'pm.sweep',
+    wrap(async (input: { projectId: string; path?: string; name?: string }) => {
+      const resolved = await resolveProjectForRead(orca, root, input)
+      let removed: string[] = []
+      let commit: string | null = null
+      if (resolved.stored) {
+        const result = sweepExpired(resolved.meta.id, new Date(), { root, commit: true })
+        removed = result.removed.map((note) => note.slug)
+        commit = result.commit
+        if (removed.length > 0) orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+      }
+      const detail = buildProjectDetail(orca, root, getProjectMeta(resolved.meta.id, root) ?? resolved.meta, resolved.stored)
+      return { removed, commit, detail }
+    })
+  )
+
+  orca.panels.handle(
+    'pm.removeRejected',
+    wrap(async (input: { projectId: string; path?: string; name?: string; id: string }) => {
+      const resolved = await resolveProjectForRead(orca, root, input)
+      if (!resolved.stored) {
+        throw hostError('invalid_params', 'Project has no stored memories yet')
+      }
+      removeRejected(resolved.meta.id, input.id, { root, commit: true })
+      const detail = buildProjectDetail(orca, root, getProjectMeta(resolved.meta.id, root) ?? resolved.meta, true)
+      orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+      return detail
+    })
+  )
+
+  orca.panels.handle(
+    'pm.probeModels',
+    wrap(async (input: { baseUrl?: string; apiKey?: string } | undefined) => {
+      const config = loadConfig(root)
+      const baseUrl = input?.baseUrl !== undefined ? input.baseUrl.trim() : config.execution.baseUrl
+      const apiKey =
+        input?.apiKey !== undefined && input.apiKey.trim()
+          ? input.apiKey.trim()
+          : (getApiKey(root) ?? undefined)
+      const gateways = await discoverLocalGateways({ baseUrl, apiKey })
+      const preferred = baseUrl
+        ? gateways.find((gateway) => gateway.baseUrl === normalizeBaseUrl(baseUrl) && gateway.models.length > 0)
+        : undefined
+      const chosen = preferred ?? gateways.find((gateway) => gateway.models.length > 0)
+      const models = chosen?.models ?? []
+      return {
+        baseUrl: chosen?.baseUrl ?? normalizeBaseUrl(baseUrl),
+        models,
+        gateways,
+        ...(models.length === 0
+          ? { error: 'No models found. Check the Base URL or start a local OpenAI-compatible gateway.' }
+          : {})
+      }
+    })
+  )
+
+  orca.panels.handle(
+    'pm.discoverAgents',
+    wrap(async () => {
+      return discoverAgentsAndModels({ timeoutMs: 25000 })
+    })
+  )
+
+  orca.panels.handle(
+    'pm.installCli',
+    wrap(async () => {
+      return installCliHelper(root)
+    })
+  )
+
+  orca.commands.register('project-memory.open', () => {
+    return 'Project Memory is in Orca\'s right sidebar. Open the Project Memory panel to manage memories.'
+  })
+
+  orca.commands.register('project-memory.consolidateNow', async (args) => {
+    const input = args && typeof args === 'object' ? (args as { projectId?: string; dryRun?: boolean }) : {}
+    try {
+      const overview = await buildOverview(orca, root, input.projectId)
+      const targetId = input.projectId ?? overview.selectedProjectId
+      if (!targetId) {
+        return 'Project Memory: no project selected. Open a project workspace or pick one in the panel.'
+      }
+      const resolved = await resolveProjectForWrite(orca, root, { projectId: targetId }, { enabled: false })
+      const result = await consolidate({
+        root,
+        projectId: resolved.meta.id,
+        dryRun: input.dryRun === true,
+        trigger: input.dryRun === true ? 'preview' : 'manual',
+        collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot)
+      })
+      if (!input.dryRun) orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+      if (result.status === 'skipped') {
+        return `Project Memory: nothing new to consolidate for ${resolved.meta.name}.`
+      }
+      const label = input.dryRun ? 'Preview' : 'Consolidated'
+      return `${label} ${resolved.meta.name}: +${result.counts.added} added, ${result.counts.updated} updated, ${result.counts.deleted} deleted, ${result.counts.expired} expired, ${result.counts.skipped} skipped. ${result.summary}`.slice(
+        0,
+        2000
+      )
+    } catch (error) {
+      return `Project Memory consolidation failed: ${asHostError(error).message}`
+    }
+  })
+
+  schedulerHandle = startScheduler({
+    loadConfig: () => loadConfig(root),
+    loadProjects: () => listStoredProjects(root),
+    getLastRunAt: (projectId: string) => {
+      const watermark = loadWatermark(projectId, root)
+      if (watermark.lastConsolidatedAt) return watermark.lastConsolidatedAt
+      return getProjectMeta(projectId, root)?.lastConsolidatedAt ?? null
+    },
+    run: async (projectId: string, _slotAt: Date, trigger: 'scheduled' | 'catch-up') => {
+      const snapshot = await refreshOrcaSnapshot(orca)
+      const meta = getProjectMeta(projectId, root)
+      const result = await consolidate({
+        root,
+        projectId,
+        trigger,
+        ...(meta ? { collectorContext: collectorContextFor(meta, snapshot) } : {})
+      })
+      if (result.status === 'completed') orca.panels.post('pm.changed', { projectId })
+    },
+    log: (message: string) => orca.log(`[scheduler] ${message}`)
+  })
+  schedulerHandle.start()
+  void schedulerHandle.tick().catch((error) => {
+    orca.log(`[scheduler] tick failed: ${error instanceof Error ? error.message : String(error)}`)
+  })
+}
+
+function normalizeBaseUrl(value: string): string {
+  return value.trim().replace(/\/+$/, '')
+}
+
+export function deactivate(): void {
+  if (schedulerHandle) {
+    schedulerHandle.stop()
+    schedulerHandle = null
+  }
+}

@@ -1,0 +1,1491 @@
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import * as fs from 'node:fs'
+import * as http from 'node:http'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import * as main from './worker'
+import {
+  appendGlobalRun,
+  ensureProject,
+  loadConfig,
+  loadGlobalRuns,
+  loadWatermark,
+  normalizeRepoPath,
+  projectIdFor,
+  resolveRoot,
+  saveConfig
+} from './store'
+import { DEFAULT_EXTRACTION_RULES } from './rules'
+
+interface TempEnv {
+  root: string
+  projectPath: string
+  worktreePath: string
+  cleanup: () => void
+}
+
+function makeTempEnv(): TempEnv {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pmem-worker-'))
+  const root = path.join(base, 'home')
+  const projectPath = path.join(base, 'demo-repo')
+  const worktreePath = path.join(base, 'demo-worktree')
+  fs.mkdirSync(projectPath, { recursive: true })
+  fs.mkdirSync(worktreePath, { recursive: true })
+  const previous = {
+    home: process.env.ORCA_PROJECT_MEMORY_HOME,
+    orcaDb: process.env.ORCA_PROJECT_MEMORY_ORCA_DB,
+    kimiHome: process.env.ORCA_PROJECT_MEMORY_KIMI_HOME,
+    sessionDb: process.env.ORCA_PROJECT_MEMORY_SESSION_DB,
+    botsHome: process.env.ORCA_BOTS_HOME
+  }
+  process.env.ORCA_PROJECT_MEMORY_HOME = root
+  process.env.ORCA_PROJECT_MEMORY_ORCA_DB = path.join(base, 'missing-orca.db')
+  process.env.ORCA_PROJECT_MEMORY_KIMI_HOME = path.join(base, 'missing-kimi')
+  process.env.ORCA_PROJECT_MEMORY_SESSION_DB = path.join(base, 'missing-session-domain.db')
+  process.env.ORCA_BOTS_HOME = path.join(base, 'missing-bots')
+  return {
+    root,
+    projectPath,
+    worktreePath,
+    cleanup: () => {
+      if (previous.home === undefined) delete process.env.ORCA_PROJECT_MEMORY_HOME
+      else process.env.ORCA_PROJECT_MEMORY_HOME = previous.home
+      if (previous.orcaDb === undefined) delete process.env.ORCA_PROJECT_MEMORY_ORCA_DB
+      else process.env.ORCA_PROJECT_MEMORY_ORCA_DB = previous.orcaDb
+      if (previous.kimiHome === undefined) delete process.env.ORCA_PROJECT_MEMORY_KIMI_HOME
+      else process.env.ORCA_PROJECT_MEMORY_KIMI_HOME = previous.kimiHome
+      if (previous.sessionDb === undefined) delete process.env.ORCA_PROJECT_MEMORY_SESSION_DB
+      else process.env.ORCA_PROJECT_MEMORY_SESSION_DB = previous.sessionDb
+      if (previous.botsHome === undefined) delete process.env.ORCA_BOTS_HOME
+      else process.env.ORCA_BOTS_HOME = previous.botsHome
+      fs.rmSync(base, { recursive: true, force: true })
+    }
+  }
+}
+
+
+const DEMO_REPO_UUID = '11111111-1111-4111-8111-111111111111'
+const DEMO_BOT_WORKSPACE_UUID = '44444444-4444-4444-8444-444444444444'
+
+function writeWorkerBot(base: string, withSkillProject = true): { botsRoot: string; botDir: string } {
+  const botsRoot = path.join(base, '.orca', 'bots')
+  const botDir = path.join(botsRoot, 'demo-bot')
+  fs.mkdirSync(botDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(botDir, 'bot.json'),
+    JSON.stringify({
+      id: 'demo-bot-id',
+      name: 'Demo Bot',
+      ...(withSkillProject ? { skillProjects: [DEMO_REPO_UUID] } : {})
+    })
+  )
+  return { botsRoot, botDir }
+}
+
+function linkedBotHostResults(env: TempEnv, botDir: string) {
+  return {
+    'project.list': {
+      projects: [
+        {
+          id: DEMO_REPO_UUID,
+          name: 'Demo Repo',
+          kind: 'git',
+          hostId: 'local',
+          path: env.projectPath
+        }
+      ],
+      truncated: false
+    },
+    'workspace.list': {
+      workspaces: [
+        {
+          id: 'ws-demo',
+          kind: 'worktree',
+          name: 'demo-worktree',
+          project: 'Demo Repo',
+          projectId: DEMO_REPO_UUID,
+          path: env.worktreePath,
+          branch: 'feature/test',
+          hostId: 'local'
+        },
+        {
+          id: DEMO_BOT_WORKSPACE_UUID,
+          kind: 'folder',
+          name: 'demo-bot',
+          project: null,
+          projectId: null,
+          path: botDir,
+          branch: null,
+          hostId: 'local'
+        }
+      ],
+      truncated: false
+    }
+  }
+}
+
+function createWorkerSessionDb(dbPath: string, workspaceId: string): void {
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    CREATE TABLE journal_chat_state (
+      session_id TEXT, workspace_id TEXT, epoch TEXT, last_sequence INTEGER, last_activity_at INTEGER
+    );
+    CREATE TABLE journal_items (
+      session_id TEXT, epoch TEXT, item_id TEXT, ordinal INTEGER, sequence INTEGER,
+      hidden INTEGER, prompt INTEGER, assistant_prose INTEGER, payload_json TEXT
+    );
+  `)
+  db.prepare(
+    'INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)'
+  ).run('bot-session', workspaceId, 'epoch-demo', 10, 1780000020000)
+  const insert = db.prepare('INSERT INTO journal_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+  insert.run(
+    'bot-session',
+    'epoch-demo',
+    'item-1',
+    0,
+    2,
+    0,
+    1,
+    0,
+    JSON.stringify({
+      itemId: 'item-1',
+      sequence: 2,
+      observedAt: 1780000000000,
+      body: {
+        kind: 'message',
+        role: 'user',
+        blocks: [
+          {
+            type: 'text',
+            text: '退款口径必须按支付时间归属到原订单，禁止按退款成功时间统计。'
+          }
+        ]
+      }
+    })
+  )
+  insert.run(
+    'bot-session',
+    'epoch-demo',
+    'item-2',
+    1,
+    5,
+    0,
+    0,
+    1,
+    JSON.stringify({
+      itemId: 'item-2',
+      sequence: 5,
+      observedAt: 1780000005000,
+      body: {
+        kind: 'message',
+        role: 'assistant',
+        blocks: [{ type: 'text', text: '已确认：退款统计归属原支付订单。' }]
+      }
+    })
+  )
+  insert.run(
+    'bot-session',
+    'epoch-demo',
+    'item-3',
+    2,
+    8,
+    0,
+    1,
+    0,
+    JSON.stringify({
+      itemId: 'item-3',
+      sequence: 8,
+      observedAt: 1780000010000,
+      body: {
+        kind: 'message',
+        role: 'user',
+        from: 'agent-mail',
+        blocks: [{ type: 'text', text: 'Agent Mail 消息不应进入项目记忆。' }]
+      }
+    })
+  )
+  db.close()
+}
+
+function projectResults(env: TempEnv) {
+  const base = path.dirname(env.root)
+  const botProjectPath = path.join(base, '.orca', 'bots', 'bot-home')
+  const botWorkspacePath = path.join(base, '.orca', 'bots', 'bot-worktree')
+  return {
+    'project.list': {
+      projects: [
+        {
+          id: 'orca-demo',
+          name: 'Demo Repo',
+          kind: 'git',
+          hostId: 'local',
+          path: env.projectPath
+        },
+        {
+          id: 'orca-bot',
+          name: 'Bot Home',
+          kind: 'folder',
+          hostId: 'local',
+          path: botProjectPath
+        }
+      ],
+      truncated: false
+    },
+    'workspace.list': {
+      workspaces: [
+        {
+          id: 'ws-demo',
+          kind: 'worktree',
+          name: 'demo-worktree',
+          project: 'Demo Repo',
+          projectId: 'orca-demo',
+          path: env.worktreePath,
+          branch: 'feature/test',
+          hostId: 'local'
+        },
+        {
+          id: 'ws-bot',
+          kind: 'worktree',
+          name: 'bot-workspace',
+          project: 'Demo Repo',
+          projectId: 'orca-demo',
+          path: botWorkspacePath,
+          branch: 'bot',
+          hostId: 'local'
+        }
+      ],
+      truncated: false
+    }
+  }
+}
+
+test('manages projects, memories, keys, rules, git history and commands', async () => {
+  const env = makeTempEnv()
+  const normalizedProject = normalizeRepoPath(env.projectPath)
+  const normalizedWorktree = normalizeRepoPath(env.worktreePath)
+  const expectedId = projectIdFor(normalizedProject)
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const overview = await worker.request('pm.overview')
+    assert.equal(overview.root, resolveRoot(env.root))
+    assert.deepEqual(
+      overview.projects.map((project) => project.id),
+      [expectedId]
+    )
+    assert.equal(overview.projects[0].stored, false)
+    assert.equal(overview.projects[0].source, 'orca')
+    assert.deepEqual(overview.projects[0].worktreePaths, [normalizedWorktree])
+    assert.equal(overview.selectedProjectId, expectedId)
+    assert.equal(overview.detail?.project.id, expectedId)
+    assert.equal(overview.detail?.stored, false)
+    assert.deepEqual(overview.detail?.notes, [])
+    assert.equal(overview.config.hasApiKey, false)
+    assert.equal(overview.config.apiKeyMasked, '')
+    assert.equal(overview.config.cliPath, path.join(env.root, 'bin', 'pmem.mjs'))
+    assert.equal(fs.existsSync(overview.config.cliPath), true)
+    assert.equal(overview.agents.length, 3)
+
+    const initialDetail = await worker.request('pm.getProject', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.equal(initialDetail.stored, false)
+    assert.deepEqual(initialDetail.notes, [])
+    assert.deepEqual(initialDetail.history, [])
+    assert.equal(initialDetail.project.enabled, false)
+    assert.equal(fs.existsSync(path.join(env.root, expectedId)), false)
+
+    const enabledDetail = await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { enabled: true }
+    })
+    assert.equal(enabledDetail.stored, true)
+    assert.equal(enabledDetail.project.enabled, true)
+    assert.equal(fs.existsSync(path.join(env.root, expectedId, 'project.json')), true)
+
+    const saved = await worker.request('pm.saveNote', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      note: {
+        title: 'Use pnpm for workspace installs',
+        category: 'convention',
+        description: 'Use pnpm in this repository',
+        why: 'The lockfile is pnpm-only',
+        how: 'Run pnpm install at the repo root before building'
+      }
+    })
+    assert.equal(saved.created, true)
+    assert.equal(saved.note.slug, 'use-pnpm-for-workspace-installs')
+    assert.equal(saved.note.category, 'convention')
+    assert.equal(typeof saved.commit, 'string')
+    assert.equal((saved.commit ?? '').length, 40)
+    assert.equal(saved.detail.notes.length, 1)
+    assert.equal(saved.detail.history.length, 1)
+    assert.match(saved.detail.index, /\[convention\]/)
+    assert.match(saved.detail.index, /use-pnpm-for-workspace-installs/)
+
+    const updated = await worker.request('pm.saveNote', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      note: {
+        id: saved.note.id,
+        slug: saved.note.slug,
+        title: 'Use pnpm for workspace installs',
+        category: 'convention',
+        description: 'Use pnpm in this repository',
+        why: 'The lockfile is pnpm-only and npm breaks resolution',
+        how: 'Run pnpm install at the repo root before building or testing'
+      }
+    })
+    assert.equal(updated.created, false)
+    assert.equal(updated.note.id, saved.note.id)
+    assert.equal(updated.note.slug, saved.note.slug)
+    assert.equal(updated.note.historyCount, 1)
+    assert.equal(updated.detail.notes.length, 1)
+    assert.equal(updated.detail.history.length, 2)
+
+    await assert.rejects(
+      () =>
+        worker.request('pm.saveNote', {
+          projectId: expectedId,
+          path: env.projectPath,
+          name: 'Demo Repo',
+          note: {
+            title: 'Leaked credential',
+            category: 'reference',
+            description: 'Bad note',
+            why: 'Contains sk-1234567890abcdef1234567890',
+            how: 'Do not do this'
+          }
+        }),
+      (error: any) =>
+        error?.code === 'invalid_params' &&
+        typeof error?.message === 'string' &&
+        !error.message.includes('sk-1234567890')
+    )
+
+    const prompt = await worker.request('pm.getPromptBlock', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      language: 'zh-CN'
+    })
+    assert.match(prompt.block, /^<project-memory-index /)
+    assert.match(prompt.block, /use-pnpm-for-workspace-installs/)
+    assert.match(prompt.block, /## 开工先查/)
+    assert.match(prompt.block, /## 收口实时记/)
+    assert.ok(prompt.block.includes('历史记忆与最新代码冲突时，以代码为准。'))
+    assert.ok(prompt.block.includes('发 worker_done 前自查一次'))
+    assert.ok(prompt.block.includes('严禁写入验收战报、/tmp/ 临时待办、瞬时环境状态或密钥；没有就不写。'))
+    assert.ok(
+      prompt.block.includes(
+        `  node ${path.join(env.root, 'bin', 'pmem.mjs')} save --project "${normalizedProject}" --title "<标题>"`
+      )
+    )
+    assert.match(prompt.block, /<\/project-memory-index>/)
+
+    const promptEn = await worker.request('pm.getPromptBlock', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      language: 'en'
+    })
+    assert.match(promptEn.block, /^<project-memory-index /)
+    assert.match(promptEn.block, /## Check before starting/)
+    assert.match(promptEn.block, /## Record before finishing/)
+    assert.ok(promptEn.block.includes('follow the code'))
+    assert.ok(
+      promptEn.block.includes(
+        '- Never write acceptance reports, /tmp/ scratch todos, transient environment state, or secrets; if nothing qualifies, write nothing.'
+      )
+    )
+    assert.equal(promptEn.block.includes('## 开工先查'), false)
+    assert.match(promptEn.block, /<\/project-memory-index>/)
+
+    const deleted = await worker.request('pm.deleteNote', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      slug: saved.note.slug,
+      reject: true
+    })
+    assert.equal(deleted.deleted, saved.note.slug)
+    assert.equal(deleted.rejected, true)
+    assert.equal(deleted.detail.notes.length, 0)
+    assert.equal(deleted.detail.rejected.length, 1)
+    assert.equal(deleted.detail.rejected[0].title, 'Use pnpm for workspace installs')
+
+    const afterRemove = await worker.request('pm.removeRejected', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      id: deleted.detail.rejected[0].id
+    })
+    assert.equal(afterRemove.rejected.length, 0)
+
+    const tempNote = await worker.request('pm.saveNote', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      note: {
+        title: 'Temporary feature flag',
+        category: 'temp',
+        description: 'Feature flag enabled for migration',
+        why: 'Required until the migration finishes',
+        how: 'Remove after the migration lands',
+        expiresAt: new Date(Date.now() - 60_000).toISOString()
+      }
+    })
+    assert.equal(tempNote.note.expired, true)
+    const swept = await worker.request('pm.sweep', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.deepEqual(swept.removed, [tempNote.note.slug])
+    assert.equal(typeof swept.commit, 'string')
+    assert.equal(swept.detail.notes.length, 0)
+
+    const keepNote = await worker.request('pm.saveNote', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      note: {
+        title: 'Stable architecture fact',
+        category: 'reference',
+        description: 'Worker owns storage access',
+        why: 'Keeps the panel thin',
+        how: 'Request data through the worker protocol'
+      }
+    })
+    const history = keepNote.detail.history
+    assert.ok(history.length >= 2)
+    const firstCommit = history[history.length - 1]
+    const diff = await worker.request('pm.commitDiff', {
+      projectId: expectedId,
+      sha: firstCommit.sha
+    })
+    assert.equal(diff.sha, firstCommit.sha)
+    assert.ok(diff.diff.length > 0)
+    assert.match(diff.diff, /MEMORY\.md|topics\//)
+
+    await worker.request('pm.deleteNote', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      slug: keepNote.note.slug
+    })
+    const rolledBack = await worker.request('pm.rollback', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      sha: firstCommit.sha
+    })
+    assert.equal(typeof rolledBack.commit, 'string')
+    assert.ok(rolledBack.restoredFiles.some((file) => file === 'MEMORY.md' || file.startsWith('topics/')))
+    assert.equal(rolledBack.detail.notes.length, 1)
+    assert.equal(rolledBack.detail.notes[0].slug, saved.note.slug)
+    assert.ok(rolledBack.detail.history.length >= 3)
+    assert.match(rolledBack.detail.history[0].subject, /^rollback:/)
+
+    const settings = await worker.request('pm.saveGlobalSettings', {
+      execution: {
+        mode: 'openai-http',
+        baseUrl: 'http://127.0.0.1:9/v1',
+        model: 'test-model',
+        agent: 'kimi',
+        timeoutMs: 60_000
+      },
+      schedule: {
+        enabled: false,
+        frequency: 'weekly',
+        timeOfDay: '04:30',
+        weekday: 5,
+        missedRunPolicy: 'skip'
+      }
+    })
+    assert.equal(settings.config.execution.model, 'test-model')
+    assert.equal(settings.config.schedule.frequency, 'weekly')
+    assert.equal(settings.config.schedule.timeOfDay, '04:30')
+    assert.equal(settings.config.schedule.weekday, 5)
+    assert.equal(settings.config.schedule.missedRunPolicy, 'skip')
+
+    const secretKey = 'sk-test-secret-1234567890abcdef'
+    const afterKey = await worker.request('pm.setApiKey', { apiKey: secretKey })
+    assert.equal(afterKey.config.hasApiKey, true)
+    assert.notEqual(afterKey.config.apiKeyMasked, secretKey)
+    assert.equal(afterKey.config.apiKeyMasked.includes(secretKey), false)
+    assert.equal(fs.readFileSync(path.join(env.root, 'config.json'), 'utf8').includes(secretKey), false)
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(path.join(env.root, 'secrets.json')).mode & 0o777, 0o600)
+    }
+    const cleared = await worker.request('pm.clearApiKey')
+    assert.equal(cleared.config.hasApiKey, false)
+
+    const savedGlobalRules = await worker.request('pm.saveRules', { globalRules: 'Global custom rules' })
+    assert.equal(savedGlobalRules.globalRules, 'Global custom rules')
+    const savedProjectRules = await worker.request('pm.saveRules', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      projectRules: 'Project specific rules'
+    })
+    assert.equal(savedProjectRules.projectRules, 'Project specific rules')
+    const projectDetail = await worker.request('pm.getProject', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.equal(projectDetail.effectiveRules, 'Project specific rules')
+    const reset = await worker.request('pm.resetRules', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.equal(reset.globalRules, DEFAULT_EXTRACTION_RULES)
+    assert.equal(reset.projectRules, null)
+
+    const overrides = await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: {
+        rulesOverride: 'Override via project settings',
+        scheduleOverride: { frequency: 'daily', timeOfDay: '05:15' },
+        modelOverride: { mode: 'agent-cli', agent: 'kimi', model: 'kimi-model' }
+      }
+    })
+    assert.equal(overrides.project.rulesOverride, 'Override via project settings')
+    assert.equal(overrides.project.scheduleOverride?.frequency, 'daily')
+    assert.equal(overrides.project.scheduleOverride?.timeOfDay, '05:15')
+    assert.equal(overrides.project.modelOverride?.agent, 'kimi')
+
+    const afterOverview = await worker.request('pm.overview', { projectId: expectedId })
+    assert.equal(afterOverview.projects[0].hasRulesOverride, true)
+    assert.equal(afterOverview.projects[0].hasScheduleOverride, true)
+    assert.equal(afterOverview.projects[0].hasModelOverride, true)
+
+    const skipped = await worker.request('pm.consolidate', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      dryRun: true
+    })
+    assert.equal(skipped.status, 'skipped')
+    assert.equal(skipped.dryRun, true)
+    assert.equal(skipped.collected, 0)
+
+    const openMessage = await worker.command('project-memory.open')
+    assert.equal(typeof openMessage, 'string')
+    assert.match(String(openMessage), /Project Memory/)
+    const commandMessage = await worker.command('project-memory.consolidateNow', { projectId: expectedId })
+    assert.match(String(commandMessage), /nothing new/i)
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('hides ~/.orca/bots projects from discovery unless explicitly stored', async () => {
+  const env = makeTempEnv()
+  const botPath = path.join(path.dirname(env.root), '.orca', 'bots', 'explicit-bot')
+  const botId = projectIdFor(normalizeRepoPath(botPath))
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const discoveredOverview = await worker.request('pm.overview')
+    assert.equal(discoveredOverview.projects.some((project) => project.id === botId), false)
+    assert.equal(
+      discoveredOverview.projects.some((project) =>
+        (project.worktreePaths ?? []).some((worktree) => worktree.toLowerCase().includes('/.orca/bots/'))
+      ),
+      false
+    )
+
+    const stored = ensureProject({ path: botPath, name: 'Explicit Bot' }, env.root)
+    const storedOverview = await worker.request('pm.overview', { projectId: stored.id })
+    const summary = storedOverview.projects.find((project) => project.id === stored.id)
+    assert.ok(summary)
+    assert.equal(summary.stored, true)
+    assert.equal(summary.source, 'stored')
+    assert.equal(storedOverview.selectedProjectId, stored.id)
+    assert.equal(storedOverview.detail?.project.id, stored.id)
+    assert.equal(storedOverview.detail?.stored, true)
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('consolidates collected work through a local OpenAI-compatible endpoint and survives reload', async () => {
+  const env = makeTempEnv()
+  const normalizedProject = normalizeRepoPath(env.projectPath)
+  const expectedId = projectIdFor(normalizedProject)
+  const base = path.dirname(env.root)
+  const dbPath = path.join(base, 'orchestration.db')
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, task_title TEXT, display_name TEXT, spec TEXT NOT NULL, status TEXT NOT NULL,
+      result TEXT, created_at TEXT, completed_at TEXT
+    );
+    CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT, completed_at TEXT);
+    CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, state TEXT, worktree_id TEXT);
+    CREATE TABLE messages (
+      id TEXT, from_handle TEXT, to_handle TEXT, subject TEXT, body TEXT, type TEXT, payload TEXT, created_at TEXT
+    );
+  `)
+  const nowSql = '2026-12-24 01:00:00'
+  db.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+    'task_demo1',
+    'Implement cache invalidation',
+    'Implement cache invalidation',
+    'We need a deterministic cache invalidation strategy for the memory index. '.repeat(10),
+    'completed',
+    null,
+    nowSql,
+    '2026-12-24 01:30:00'
+  )
+  db.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?)').run(
+    'ctx_demo1',
+    'task_demo1',
+    'completed',
+    '2026-12-24 01:30:00'
+  )
+  db.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+    'ctx_demo1',
+    'succeeded',
+    `11111111-1111-4111-8111-111111111111::${env.projectPath}`
+  )
+  const doneBody =
+    'Implemented cache invalidation for the memory index and verified it with tests. '.repeat(20)
+  db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+    'msg_demo1',
+    'worker',
+    'coordinator',
+    'Cache invalidation done',
+    doneBody,
+    'worker_done',
+    JSON.stringify({ taskId: 'task_demo1', dispatchId: 'ctx_demo1', outcome: 'succeeded' }),
+    '2026-12-24 01:30:00'
+  )
+  db.close()
+  const kimiDir = path.join(base, 'missing-kimi')
+  fs.mkdirSync(kimiDir, { recursive: true })
+  process.env.ORCA_PROJECT_MEMORY_ORCA_DB = dbPath
+  process.env.ORCA_PROJECT_MEMORY_KIMI_HOME = kimiDir
+
+  let requestCount = 0
+  const requests: { method: string; url: string; body: string }[] = []
+  const modelReply = JSON.stringify({
+    actions: [
+      {
+        action: 'add',
+        title: 'Memory index invalidates on note changes',
+        category: 'convention',
+        description: 'The generated memory index refreshes after every memory mutation',
+        why: 'Stale indexes mislead agents about available project knowledge',
+        how: 'Rebuild MEMORY.md after save, delete, sweep and consolidation'
+      }
+    ],
+    summary: 'Added one convention about index invalidation.'
+  })
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += chunk
+    })
+    req.on('end', () => {
+      requests.push({ method: req.method ?? '', url: req.url ?? '', body })
+      if (req.url === '/v1/models') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ id: 'test-model' }] }))
+        return
+      }
+      if (req.url === '/v1/chat/completions') {
+        requestCount += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-test',
+            choices: [{ index: 0, message: { role: 'assistant', content: '```json\n' + modelReply + '\n```' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 123, completion_tokens: 45, total_tokens: 168 }
+          })
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  const baseUrl = `http://127.0.0.1:${port}/v1`
+
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('pm.saveGlobalSettings', {
+      execution: {
+        mode: 'openai-http',
+        baseUrl,
+        model: 'test-model',
+        agent: 'kimi',
+        timeoutMs: 30_000
+      }
+    })
+    await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { enabled: true }
+    })
+
+    const probed = await worker.request('pm.probeModels', { baseUrl })
+    assert.ok(probed.models.includes('test-model'))
+    assert.ok(probed.gateways.some((gateway) => gateway.baseUrl === baseUrl && gateway.models.includes('test-model')))
+
+    const preview = await worker.request('pm.consolidate', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      dryRun: true
+    })
+    assert.equal(preview.status, 'preview')
+    assert.equal(preview.dryRun, true)
+    assert.equal(preview.collected, 1)
+    assert.equal(preview.actions.length, 1)
+    assert.equal(preview.actions[0].action, 'add')
+    assert.equal(preview.actions[0].status, 'apply')
+    assert.deepEqual(preview.tokens, { prompt: 123, completion: 45, total: 168 })
+    assert.equal(requestCount, 1)
+
+    const beforeRun = await worker.request('pm.getProject', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.equal(beforeRun.notes.length, 0)
+    assert.equal(beforeRun.watermark.runs.length, 0)
+
+    const applied = await worker.request('pm.consolidate', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.equal(applied.status, 'completed')
+    assert.equal(applied.counts.added, 1)
+    assert.equal(applied.counts.updated, 0)
+    assert.equal(applied.tokens.total, 168)
+    assert.equal(typeof applied.commit, 'string')
+    assert.equal(requestCount, 2)
+
+    const afterRun = await worker.request('pm.getProject', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.equal(afterRun.notes.length, 1)
+    assert.equal(afterRun.notes[0].title, 'Memory index invalidates on note changes')
+    assert.equal(afterRun.notes[0].source, 'auto')
+    assert.match(afterRun.index, /Memory index invalidates on note changes/)
+    assert.ok(afterRun.history.length >= 1)
+    assert.equal(afterRun.history[0].sha, applied.commit)
+    assert.ok(afterRun.watermark.processedCount >= 1)
+    assert.equal(afterRun.watermark.runs.length, 1)
+    assert.equal(afterRun.watermark.runs[0].tokens.total, 168)
+    assert.equal(afterRun.watermark.runs[0].added, 1)
+    assert.equal(afterRun.watermark.runs[0].commit, applied.commit)
+
+    const secondRun = await worker.request('pm.consolidate', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.equal(secondRun.status, 'skipped')
+    assert.equal(secondRun.collected, 0)
+    assert.equal(secondRun.tokens.total, 0)
+    assert.equal(requestCount, 2)
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    env.cleanup()
+  }
+})
+
+test('applies a selected preview plan and adds rejected suggestions without calling a model', async () => {
+  const env = makeTempEnv()
+  const normalizedProject = normalizeRepoPath(env.projectPath)
+  const expectedId = projectIdFor(normalizedProject)
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { enabled: true }
+    })
+
+    const applied = await worker.request('pm.applyPlan', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      plan: [
+        {
+          action: 'add',
+          status: 'apply',
+          slug: 'sql-execution-boundary',
+          title: 'SQL 执行边界',
+          category: 'convention',
+          description: 'SQL 仅在 execution 层执行',
+          why: '避免跨层注入',
+          how: 'Mapper 只能由 execution 服务调用',
+          expiresAt: null
+        }
+      ],
+      context: {
+        ranAt: '2026-04-01T10:00:00.000Z',
+        model: 'test-model',
+        mode: 'openai-http',
+        tokens: { prompt: 111, completion: 22, total: 133 },
+        summary: 'Applied SQL boundary rule',
+        collected: 2,
+        collectedIds: ['orca:task:preview_1', 'orca:task:preview_2']
+      }
+    })
+    assert.equal(applied.result.status, 'completed')
+    assert.equal(applied.result.dryRun, false)
+    assert.deepEqual(applied.result.counts, {
+      added: 1,
+      updated: 0,
+      deleted: 0,
+      expired: 0,
+      skipped: 0
+    })
+    assert.deepEqual(applied.result.tokens, { prompt: 111, completion: 22, total: 133 })
+    assert.equal(typeof applied.result.commit, 'string')
+    assert.equal(applied.detail.notes.length, 1)
+    assert.equal(applied.detail.notes[0].slug, 'sql-execution-boundary')
+    assert.match(applied.detail.history[0].subject, /^consolidate: \+1 ~0 -0 !0$/)
+    assert.equal(applied.detail.watermark.runs[0].tokens.total, 133)
+    assert.equal(applied.detail.watermark.runs[0].model, 'test-model')
+    assert.equal(applied.detail.watermark.runs[0].commit, applied.result.commit)
+    const watermark = loadWatermark(expectedId, env.root)
+    assert.deepEqual(watermark.processedIds, ['orca:task:preview_1', 'orca:task:preview_2'])
+    assert.equal(watermark.lastCommit, applied.result.commit)
+
+    const rejected = await worker.request('pm.addRejected', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      title: 'SQL 执行边界',
+      description: 'SQL 仅在 execution 层执行'
+    })
+    assert.equal(rejected.rejected.title, 'SQL 执行边界')
+    assert.equal(rejected.detail.rejected.length, 1)
+    assert.match(rejected.detail.history[0].subject, /^mem: reject /)
+
+    await assert.rejects(
+      () =>
+        worker.request('pm.applyPlan', {
+          projectId: expectedId,
+          path: env.projectPath,
+          name: 'Demo Repo',
+          plan: []
+        }),
+      (error: any) => error?.code === 'invalid_params'
+    )
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Global runs RPC, effective project summaries and trigger forwarding
+
+test('pm.runs aggregates the shared runs.json and applies range, project and trigger filters', async () => {
+  const env = makeTempEnv()
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const stored = ensureProject({ path: env.projectPath, name: 'Configured Alpha' }, env.root)
+    const nowIso = new Date().toISOString()
+    const oldIso = new Date(Date.now() - 10 * 86_400_000).toISOString()
+    appendGlobalRun(
+      {
+        id: 'run-alpha-completed',
+        ranAt: nowIso,
+        projectId: stored.id,
+        projectName: 'Run Alpha',
+        trigger: 'scheduled',
+        status: 'completed',
+        mode: 'openai-http',
+        model: 'm1',
+        durationMs: 1500,
+        collected: 2,
+        tokens: { prompt: 30, completion: 10, total: 40 },
+        counts: { added: 2, updated: 0, deleted: 0, expired: 0, skipped: 0 },
+        commit: 'abc123',
+        summary: 'Alpha done',
+        error: null
+      },
+      { root: env.root }
+    )
+    appendGlobalRun(
+      {
+        id: 'run-alpha-skipped',
+        ranAt: nowIso,
+        projectId: stored.id,
+        projectName: 'Run Alpha',
+        trigger: 'catch-up',
+        status: 'skipped',
+        mode: 'openai-http',
+        model: 'm1',
+        durationMs: 5,
+        collected: 0,
+        tokens: { prompt: 0, completion: 0, total: 0 },
+        counts: { added: 0, updated: 0, deleted: 0, expired: 0, skipped: 0 },
+        commit: null,
+        summary: 'No new work items; model call skipped.',
+        error: null
+      },
+      { root: env.root }
+    )
+    appendGlobalRun(
+      {
+        id: 'run-ghost',
+        ranAt: oldIso,
+        projectId: 'ghost-project',
+        projectName: 'Ghost',
+        trigger: 'manual',
+        status: 'completed',
+        mode: 'agent-cli',
+        model: 'kimi-k2',
+        agent: 'kimi',
+        durationMs: 2500,
+        collected: 1,
+        tokens: null,
+        counts: { added: 1, updated: 0, deleted: 0, expired: 0, skipped: 0 },
+        commit: null,
+        summary: 'Ghost done',
+        error: null
+      },
+      { root: env.root }
+    )
+
+    const all = await worker.request('pm.runs', { range: 'all' })
+    assert.equal(all.range, 'all')
+    assert.equal(all.summary.totalRuns, 3)
+    assert.equal(all.summary.apiCalls, 2)
+    assert.equal(all.summary.skippedZeroToken, 1)
+    assert.equal(all.summary.failedRuns, 0)
+    assert.deepEqual(all.summary.tokens, { prompt: 30, completion: 10, total: 40 })
+    assert.equal(all.summary.cliUnmeasuredCalls, 1)
+    assert.equal(all.summary.avgDurationMs, 2000)
+    assert.deepEqual(all.scheduleStatus, {
+      enabled: false,
+      frequency: 'daily',
+      timeOfDay: '03:00',
+      weekday: 1,
+      missedRunPolicy: 'catch-up',
+      enabledProjectCount: 0,
+      nextRunAt: null
+    })
+    assert.deepEqual(all.byProject, [
+      {
+        projectId: stored.id,
+        projectName: 'Configured Alpha',
+        runs: 2,
+        apiCalls: 1,
+        skipped: 1,
+        totalTokens: 40
+      },
+      {
+        projectId: 'ghost-project',
+        projectName: 'Ghost',
+        runs: 1,
+        apiCalls: 1,
+        skipped: 0,
+        totalTokens: 0
+      }
+    ])
+    assert.equal(all.runs.length, 3)
+    assert.equal(all.runs[2].id, 'run-ghost')
+    assert.deepEqual(
+      all.runs
+        .slice(0, 2)
+        .map((run) => run.id)
+        .sort(),
+      ['run-alpha-completed', 'run-alpha-skipped']
+    )
+
+    const today = await worker.request('pm.runs', { range: 'today' })
+    assert.equal(today.range, 'today')
+    assert.equal(today.summary.totalRuns, 2)
+    assert.equal(today.summary.apiCalls, 1)
+    assert.equal(today.summary.skippedZeroToken, 1)
+    assert.deepEqual(today.summary.tokens, { prompt: 30, completion: 10, total: 40 })
+    assert.equal(today.summary.cliUnmeasuredCalls, 0)
+    assert.equal(today.summary.avgDurationMs, 1500)
+    assert.equal(today.byProject.length, 1)
+    assert.equal(today.byProject[0].projectId, stored.id)
+
+    const sevenDays = await worker.request('pm.runs', { range: '7d' })
+    assert.equal(sevenDays.range, '7d')
+    assert.equal(sevenDays.summary.totalRuns, 2)
+
+    const noInput = await worker.request('pm.runs')
+    assert.equal(noInput.range, 'all')
+    assert.equal(noInput.summary.totalRuns, 3)
+
+    const bogus = await worker.request('pm.runs', {
+      range: 'bogus' as never,
+      trigger: 'bogus' as never
+    })
+    assert.equal(bogus.range, 'all')
+    assert.equal(bogus.runs.length, 3)
+
+    const filtered = await worker.request('pm.runs', {
+      range: 'all',
+      projectId: stored.id,
+      trigger: 'scheduled'
+    })
+    assert.equal(filtered.runs.length, 1)
+    assert.equal(filtered.runs[0].id, 'run-alpha-completed')
+    assert.equal(filtered.summary.totalRuns, 3)
+    assert.equal(filtered.byProject.length, 2)
+
+    const skippedFilter = await worker.request('pm.runs', {
+      range: 'all',
+      projectId: stored.id,
+      trigger: 'catch-up'
+    })
+    assert.deepEqual(skippedFilter.runs.map((run) => run.id), ['run-alpha-skipped'])
+
+    const missing = await worker.request('pm.runs', { range: 'all', projectId: 'missing' })
+    assert.deepEqual(missing.runs, [])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('pm.overview and pm.getProject expose effective summaries that inherit or override globals', async () => {
+  const env = makeTempEnv()
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const expectedId = projectIdFor(normalizeRepoPath(env.projectPath))
+    const defaults = loadConfig(env.root)
+
+    const before = await worker.request('pm.overview')
+    const beforeSummary = before.projects.find((project) => project.id === expectedId)
+    assert.ok(beforeSummary)
+    assert.deepEqual(beforeSummary.effective, {
+      model: {
+        inherited: true,
+        mode: defaults.execution.mode,
+        baseUrl: defaults.execution.baseUrl,
+        model: defaults.execution.model,
+        agent: defaults.execution.agent,
+        timeoutMs: defaults.execution.timeoutMs
+      },
+      schedule: { inherited: true, schedule: defaults.schedule },
+      rules: { inherited: true, hasOverride: false }
+    })
+    assert.deepEqual(before.detail?.effective, beforeSummary.effective)
+
+    await worker.request('pm.saveGlobalSettings', {
+      execution: {
+        mode: 'agent-cli',
+        baseUrl: 'http://global.example/v1',
+        model: 'global-model',
+        agent: 'codex',
+        timeoutMs: 20_000
+      },
+      schedule: {
+        enabled: true,
+        frequency: 'weekly',
+        timeOfDay: '04:30',
+        weekday: 5,
+        missedRunPolicy: 'skip'
+      }
+    })
+    await worker.request('pm.saveRules', { globalRules: 'Global effective rules' })
+
+    const globalOverview = await worker.request('pm.overview', { projectId: expectedId })
+    const globalSummary = globalOverview.projects.find((project) => project.id === expectedId)
+    assert.ok(globalSummary)
+    const expectedGlobalEffective = {
+      model: {
+        inherited: true,
+        mode: 'agent-cli',
+        baseUrl: 'http://global.example/v1',
+        model: 'global-model',
+        agent: 'codex',
+        timeoutMs: 20_000
+      },
+      schedule: {
+        inherited: true,
+        schedule: {
+          enabled: true,
+          frequency: 'weekly',
+          timeOfDay: '04:30',
+          weekday: 5,
+          missedRunPolicy: 'skip'
+        }
+      },
+      rules: { inherited: true, hasOverride: false }
+    }
+    assert.deepEqual(globalSummary.effective, expectedGlobalEffective)
+    assert.deepEqual(globalOverview.detail?.effective, expectedGlobalEffective)
+
+    const saved = await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: {
+        enabled: true,
+        rulesOverride: 'Project effective rules',
+        scheduleOverride: { frequency: 'daily', timeOfDay: '06:00' },
+        modelOverride: {
+          mode: 'openai-http',
+          baseUrl: 'http://project.example/v1',
+          model: 'project-model'
+        }
+      }
+    })
+    const expectedOverrideEffective = {
+      model: {
+        inherited: false,
+        mode: 'openai-http',
+        baseUrl: 'http://project.example/v1',
+        model: 'project-model',
+        agent: 'codex',
+        timeoutMs: 20_000
+      },
+      schedule: {
+        inherited: false,
+        schedule: {
+          enabled: true,
+          frequency: 'daily',
+          timeOfDay: '06:00',
+          weekday: 5,
+          missedRunPolicy: 'skip'
+        }
+      },
+      rules: { inherited: false, hasOverride: true }
+    }
+    assert.deepEqual(saved.effective, expectedOverrideEffective)
+
+    const detail = await worker.request('pm.getProject', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.deepEqual(detail.effective, expectedOverrideEffective)
+
+    const overriddenOverview = await worker.request('pm.overview', { projectId: expectedId })
+    const overriddenSummary = overriddenOverview.projects.find(
+      (project) => project.id === expectedId
+    )
+    assert.ok(overriddenSummary)
+    assert.deepEqual(overriddenSummary.effective, expectedOverrideEffective)
+    assert.deepEqual(overriddenOverview.detail?.effective, expectedOverrideEffective)
+
+    const reset = await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { modelOverride: null, scheduleOverride: null, rulesOverride: null }
+    })
+    assert.deepEqual(reset.effective, expectedGlobalEffective)
+    assert.equal(reset.effective.model.inherited, true)
+    assert.equal(reset.effective.schedule.inherited, true)
+    assert.equal(reset.effective.rules.inherited, true)
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('pm.consolidate forwards explicit triggers and always records preview for dry runs', async () => {
+  const env = makeTempEnv()
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const expectedId = projectIdFor(normalizeRepoPath(env.projectPath))
+    await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { enabled: true }
+    })
+
+    const manual = await worker.request('pm.consolidate', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.equal(manual.status, 'skipped')
+    const scheduled = await worker.request('pm.consolidate', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      trigger: 'scheduled'
+    })
+    assert.equal(scheduled.status, 'skipped')
+    const catchUp = await worker.request('pm.consolidate', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      trigger: 'catch-up'
+    })
+    assert.equal(catchUp.status, 'skipped')
+    const dryPreview = await worker.request('pm.consolidate', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      dryRun: true,
+      trigger: 'scheduled'
+    })
+    assert.equal(dryPreview.status, 'skipped')
+    assert.equal(dryPreview.dryRun, true)
+    const bogus = await worker.request('pm.consolidate', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      trigger: 'bogus' as never
+    })
+    assert.equal(bogus.status, 'skipped')
+
+    let runs = loadGlobalRuns(env.root)
+    assert.equal(runs.length, 5)
+    const countTrigger = (trigger: string): number =>
+      runs.filter((run) => run.trigger === trigger).length
+    assert.equal(countTrigger('manual'), 2)
+    assert.equal(countTrigger('scheduled'), 1)
+    assert.equal(countTrigger('catch-up'), 1)
+    assert.equal(countTrigger('preview'), 1)
+    for (const run of runs) {
+      assert.equal(run.status, 'skipped')
+      assert.equal(run.projectId, expectedId)
+      assert.equal(run.projectName, 'Demo Repo')
+      assert.deepEqual(run.tokens, { prompt: 0, completion: 0, total: 0 })
+      assert.equal(run.collected, 0)
+      assert.equal(run.commit, null)
+    }
+
+    const commandResult = await worker.command('project-memory.consolidateNow', {
+      projectId: expectedId
+    })
+    assert.match(String(commandResult), /nothing new/i)
+    const dryCommandResult = await worker.command('project-memory.consolidateNow', {
+      projectId: expectedId,
+      dryRun: true
+    })
+    assert.match(String(dryCommandResult), /nothing new/i)
+    runs = loadGlobalRuns(env.root)
+    assert.equal(runs.length, 7)
+    assert.equal(runs.filter((run) => run.trigger === 'manual').length, 3)
+    assert.equal(runs.filter((run) => run.trigger === 'preview').length, 2)
+    assert.equal(fs.existsSync(path.join(env.root, 'runs.json')), true)
+    assert.equal(fs.existsSync(path.join(env.root, expectedId, 'runs.json')), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('scheduler-triggered consolidation forwards its trigger into runs.json', async () => {
+  const env = makeTempEnv()
+  const dueAt = new Date(Date.now() - 60_000)
+  const timeOfDay = `${String(dueAt.getHours()).padStart(2, '0')}:${String(dueAt.getMinutes()).padStart(2, '0')}`
+  saveConfig(
+    {
+      schedule: {
+        enabled: true,
+        frequency: 'daily',
+        timeOfDay,
+        weekday: 1,
+        missedRunPolicy: 'catch-up'
+      }
+    },
+    env.root
+  )
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Scheduler Repo', enabled: true },
+    env.root
+  )
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    let runs = loadGlobalRuns(env.root)
+    const deadline = Date.now() + 5000
+    while (runs.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      runs = loadGlobalRuns(env.root)
+    }
+    assert.equal(runs.length, 1)
+    const run = runs[0]
+    assert.equal(run.projectId, stored.id)
+    assert.equal(run.projectName, 'Scheduler Repo')
+    assert.equal(run.status, 'skipped')
+    assert.equal(run.trigger, 'scheduled')
+    assert.deepEqual(run.tokens, { prompt: 0, completion: 0, total: 0 })
+    assert.equal(run.collected, 0)
+    assert.equal(run.commit, null)
+    assert.equal(run.summary, 'No new work items; model call skipped.')
+    assert.equal(run.error, null)
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('pm.overview and pm.getProject expose linked Bots for a project', async () => {
+  const env = makeTempEnv()
+  const base = path.dirname(env.root)
+  const { botsRoot, botDir } = writeWorkerBot(base)
+  process.env.ORCA_BOTS_HOME = botsRoot
+  const host = mockHost({ results: linkedBotHostResults(env, botDir) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const overview = await worker.request('pm.overview')
+    const expectedId = projectIdFor(normalizeRepoPath(env.projectPath))
+    assert.ok(overview.projects.some((project) => project.id === expectedId))
+    assert.equal(overview.selectedProjectId, expectedId)
+    assert.deepEqual(overview.detail?.linkedBots, [
+      { name: 'Demo Bot', folderPath: botDir }
+    ])
+
+    const detail = await worker.request('pm.getProject', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.deepEqual(detail.linkedBots, [{ name: 'Demo Bot', folderPath: botDir }])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('pm.consolidate collects linked Bot owner decisions from the session DB', async () => {
+  const env = makeTempEnv()
+  const base = path.dirname(env.root)
+  const { botsRoot, botDir } = writeWorkerBot(base)
+  const sessionDbPath = path.join(base, 'agent-session-domain.db')
+  createWorkerSessionDb(sessionDbPath, `folder:${DEMO_BOT_WORKSPACE_UUID}`)
+  process.env.ORCA_BOTS_HOME = botsRoot
+  process.env.ORCA_PROJECT_MEMORY_SESSION_DB = sessionDbPath
+
+  const requests: string[] = []
+  const modelReply = JSON.stringify({
+    actions: [
+      {
+        action: 'add',
+        slug: 'refund-payment-time-attribution',
+        title: 'Refund reporting attributes to original payment time',
+        category: 'convention',
+        description: 'Refund statistics belong to the original payment order time',
+        why: 'Reporting by refund time double counts across settlement periods',
+        how: 'Attribute refund rows to the original payment time when aggregating'
+      }
+    ],
+    summary: 'Added one convention from an owner decision.'
+  })
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += chunk
+    })
+    req.on('end', () => {
+      if (req.url === '/v1/chat/completions') {
+        requests.push(body)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-demo',
+            choices: [
+              {
+                index: 0,
+                message: { role: 'assistant', content: modelReply },
+                finish_reason: 'stop'
+              }
+            ],
+            usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 }
+          })
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  const baseUrl = `http://127.0.0.1:${port}/v1`
+
+  const host = mockHost({ results: linkedBotHostResults(env, botDir) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const expectedId = projectIdFor(normalizeRepoPath(env.projectPath))
+    await worker.request('pm.saveGlobalSettings', {
+      execution: {
+        mode: 'openai-http',
+        baseUrl,
+        model: 'demo-model',
+        agent: 'kimi',
+        timeoutMs: 30_000
+      }
+    })
+    await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { enabled: true }
+    })
+    const preview = await worker.request('pm.consolidate', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      dryRun: true
+    })
+    assert.equal(preview.status, 'preview')
+    assert.equal(preview.collected, 1)
+    assert.equal(preview.actions.length, 1)
+    assert.equal(requests.length, 1)
+    assert.ok(requests[0].includes('bot-chat'))
+    assert.ok(requests[0].includes('Owner: 退款口径必须按支付时间归属到原订单，禁止按退款成功时间统计。'))
+    assert.ok(requests[0].includes('Bot结论: 已确认：退款统计归属原支付订单。'))
+    assert.equal(requests[0].includes('Agent Mail 消息不应进入项目记忆'), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    env.cleanup()
+  }
+})

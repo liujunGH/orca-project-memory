@@ -1,0 +1,2164 @@
+// Storage + Git layer for Project Memory. Everything on disk lives under resolveRoot():
+// config.json, secrets.json and one directory per project (<projectId>/).
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import * as crypto from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { CATEGORIES } from './model'
+import { DEFAULT_EXTRACTION_RULES, isLegacyDefaultRules } from './rules'
+import { resolveLocale } from './i18n'
+import type { LanguageSetting, LocaleHints, ResolvedLocale } from './i18n'
+import type {
+  Category,
+  CollectorConfig,
+  CommitDiffInfo,
+  ExecutionConfig,
+  GitCommitInfo,
+  GlobalConfig,
+  GlobalRunCounts,
+  GlobalRunRecord,
+  GlobalRunStatus,
+  GlobalRunTrigger,
+  MissedRunPolicy,
+  Note,
+  NoteSource,
+  NoteView,
+  ProjectMeta,
+  ProjectModelOverride,
+  ProjectScheduleOverride,
+  RejectedEntry,
+  RunRecord,
+  SaveNoteInput,
+  ScheduleConfig,
+  ScheduleFrequency,
+  TokenUsage,
+  Watermark
+} from './model'
+
+export const MAX_NOTE_BYTES = 3072
+export const MAX_ACTIVE_NOTES = 50
+export const MAX_HISTORY_ENTRIES = 3
+export const MAX_INDEX_ENTRIES = 50
+export const MAX_PROCESSED_IDS = 500
+export const MAX_RUNS = 20
+export const MAX_GLOBAL_RUNS = 200
+export const MAX_TITLE_LENGTH = 200
+export const MAX_DESCRIPTION_LENGTH = 500
+export const MAX_DIFF_CHARS = 150000
+
+const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]*$/
+const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
+const COMMIT_SHA_RE = /^[0-9a-fA-F]{4,40}$/
+const TIME_OF_DAY_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+
+const INDEX_START = '<!-- project-memory:index:start (auto-generated; do not edit; edit topics/<slug>.md instead) -->'
+const INDEX_END = '<!-- project-memory:index:end -->'
+
+const GIT_TIMEOUT_MS = 15000
+const GIT_IDENTITY_ARGS = [
+  '-c',
+  'user.name=Project Memory',
+  '-c',
+  'user.email=project-memory@local',
+  '-c',
+  'commit.gpgsign=false',
+  '-c',
+  'core.hooksPath=/dev/null'
+]
+
+export class MemoryError extends Error {
+  code: string
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'MemoryError'
+    this.code = code
+  }
+}
+
+export interface StoreWriteOptions {
+  root?: string
+  now?: Date
+  commit?: boolean
+}
+
+type HistoryEntry = { updated: string; why: string; how: string }
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function pickDefined(record: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(record)) {
+    if (value !== undefined) out[key] = value
+  }
+  return out
+}
+
+function readJsonFile(filePath: string): unknown {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown
+  } catch {
+    return null
+  }
+}
+
+function readTextFile(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+function atomicWrite(filePath: string, content: string | Buffer, mode = 0o600): void {
+  const dir = path.dirname(filePath)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const tempPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+  )
+  try {
+    fs.writeFileSync(tempPath, content, { encoding: 'utf8', mode })
+    fs.renameSync(tempPath, filePath)
+  } catch (error) {
+    try {
+      fs.rmSync(tempPath, { force: true })
+    } catch {
+      // best effort cleanup
+    }
+    throw error
+  }
+}
+
+function writeJsonAtomic(filePath: string, value: unknown, mode = 0o600): void {
+  atomicWrite(filePath, `${JSON.stringify(value, null, 2)}\n`, mode)
+}
+
+function isValidIsoDate(value: unknown): boolean {
+  return typeof value === 'string' && value.trim() !== '' && !Number.isNaN(Date.parse(value))
+}
+
+function toDate(value: Date | string | number | undefined): Date {
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) throw new MemoryError('INVALID_INPUT', 'Invalid date.')
+    return new Date(value.getTime())
+  }
+  if (typeof value === 'string' || typeof value === 'number') {
+    const date = new Date(value)
+    if (Number.isNaN(date.getTime())) throw new MemoryError('INVALID_INPUT', 'Invalid date.')
+    return date
+  }
+  return new Date()
+}
+
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function sameStringArray(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index])
+}
+
+function uniqueStrings(values: string[]): string[] {
+  const out: string[] = []
+  for (const value of values) {
+    if (value && !out.includes(value)) out.push(value)
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// Root, paths and project ids
+// ---------------------------------------------------------------------------
+
+export function resolveRoot(root?: string): string {
+  const explicit = typeof root === 'string' ? root.trim() : ''
+  const fromEnv = process.env.ORCA_PROJECT_MEMORY_HOME?.trim()
+  return path.resolve(explicit || fromEnv || path.join(os.homedir(), '.orca', 'project-memory'))
+}
+
+export function normalizeRepoPath(repoPath: string): string {
+  if (typeof repoPath !== 'string') throw new MemoryError('INVALID_INPUT', 'Project path is required.')
+  const trimmed = repoPath.trim()
+  if (!trimmed || trimmed.includes('\0')) throw new MemoryError('INVALID_INPUT', 'Project path is required.')
+  let resolved: string
+  try {
+    resolved = path.resolve(trimmed)
+  } catch {
+    throw new MemoryError('INVALID_INPUT', 'Project path is invalid.')
+  }
+  let real = resolved
+  try {
+    if (fs.existsSync(resolved)) {
+      const native = (fs.realpathSync as unknown as { native?: (p: string) => string }).native
+      const next = native ? native(resolved) : fs.realpathSync(resolved)
+      if (typeof next === 'string' && next) real = next
+    }
+  } catch {
+    real = resolved
+  }
+  const root = path.parse(real).root
+  let out = real
+  while (
+    out.length > root.length &&
+    (out.endsWith(path.sep) || (path.sep === '\\' && out.endsWith('/')))
+  ) {
+    out = out.slice(0, -1)
+  }
+  return out || root || real
+}
+
+function projectIdFromNormalized(normalizedPath: string): string {
+  const base = path.basename(normalizedPath)
+  let safeName = base
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  safeName = safeName.slice(0, 40).replace(/-+$/g, '')
+  if (!safeName) safeName = 'project'
+  const hash = crypto.createHash('sha256').update(normalizedPath).digest('hex').slice(0, 8)
+  return `${safeName}-${hash}`
+}
+
+export function projectIdFor(repoPath: string): string {
+  return projectIdFromNormalized(normalizeRepoPath(repoPath))
+}
+
+export function getProjectDir(projectId: string, root?: string): string {
+  if (typeof projectId !== 'string' || !PROJECT_ID_RE.test(projectId)) {
+    throw new MemoryError('INVALID_INPUT', 'Invalid project id.')
+  }
+  return path.join(resolveRoot(root), projectId)
+}
+
+export function projectExists(projectId: string, root?: string): boolean {
+  if (typeof projectId !== 'string' || !PROJECT_ID_RE.test(projectId)) return false
+  try {
+    return fs.statSync(path.join(getProjectDir(projectId, root), 'project.json')).isFile()
+  } catch {
+    return false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Slugs, fingerprints and secret detection
+// ---------------------------------------------------------------------------
+
+function isSafeSlug(value: unknown): value is string {
+  return typeof value === 'string' && SLUG_RE.test(value)
+}
+
+export function slugifyTitle(title: string, explicitSlug?: string): string {
+  if (explicitSlug !== undefined && explicitSlug !== null) {
+    if (!isSafeSlug(explicitSlug)) {
+      throw new MemoryError('INVALID_SLUG', 'Slug must be 1-64 lowercase letters, digits or hyphens.')
+    }
+    return explicitSlug
+  }
+  const raw = typeof title === 'string' ? title : ''
+  const normalized = raw.normalize('NFKC').trim()
+  const hasNonAscii = /[^\x00-\x7f]/.test(normalized)
+  if (/[A-Za-z0-9]/.test(normalized)) {
+    let candidate = normalized
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .replace(/-+/g, '-')
+    candidate = candidate.slice(0, 48).replace(/-+$/g, '')
+    if (candidate) {
+      if (hasNonAscii && candidate.length <= 8) {
+        const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 6)
+        return `${candidate}-${hash}`
+      }
+      return candidate
+    }
+  }
+  const hash = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 8)
+  return `topic-${hash}`
+}
+
+export function fingerprintText(value: string): string {
+  const input = typeof value === 'string' ? value : ''
+  const normalized = input.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')
+  return crypto.createHash('sha256').update(normalized).digest('hex')
+}
+
+function descriptionFingerprint(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const probe = value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')
+  if (!probe) return ''
+  return fingerprintText(value)
+}
+
+const SECRET_PATTERNS: { kind: string; pattern: RegExp }[] = [
+  { kind: 'OpenAI/Anthropic-style API key', pattern: /sk-[A-Za-z0-9_-]{16,}/ },
+  { kind: 'GitHub token', pattern: /gh[pousr]_[A-Za-z0-9]{20,}/ },
+  { kind: 'GitHub fine-grained token', pattern: /github_pat_[A-Za-z0-9_]{20,}/ },
+  { kind: 'AWS access key id', pattern: /(?:AKIA|ASIA)[0-9A-Z]{16}/ },
+  { kind: 'Bearer token', pattern: /Bearer\s+[A-Za-z0-9._~+/-]{12,}=*/ },
+  { kind: 'private key header', pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+  { kind: 'Slack token', pattern: /xox[baprs]-[A-Za-z0-9-]{10,}/ },
+  { kind: 'GitLab token', pattern: /glpat-[A-Za-z0-9_-]{16,}/ },
+  { kind: 'Google API key', pattern: /AIza[0-9A-Za-z_-]{30,}/ }
+]
+
+export function containsSecret(text: string): { matched: boolean; kind?: string } {
+  if (typeof text !== 'string' || !text) return { matched: false }
+  for (const entry of SECRET_PATTERNS) {
+    if (entry.pattern.test(text)) return { matched: true, kind: entry.kind }
+  }
+  return { matched: false }
+}
+
+function assertNoSecrets(fields: { title: string; description: string; why: string; how: string }): void {
+  for (const value of [fields.title, fields.description, fields.why, fields.how]) {
+    const result = containsSecret(value)
+    if (result.matched) {
+      throw new MemoryError(
+        'SECRET_DETECTED',
+        `Potential credential detected (${result.kind ?? 'secret'}). Remove secrets before saving.`
+      )
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Global config and API key
+// ---------------------------------------------------------------------------
+
+export function defaultConfig(): GlobalConfig {
+  return {
+    version: 1,
+    extractionRules: DEFAULT_EXTRACTION_RULES,
+    execution: {
+      mode: 'openai-http',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: '',
+      agent: 'kimi',
+      timeoutMs: 60000
+    },
+    schedule: {
+      enabled: false,
+      frequency: 'daily',
+      timeOfDay: '03:00',
+      weekday: 1,
+      missedRunPolicy: 'catch-up'
+    },
+    collector: {},
+    updatedAt: new Date().toISOString()
+  }
+}
+
+function normalizeFrequency(value: unknown): ScheduleFrequency {
+  return value === 'daily' || value === 'every-2-days' || value === 'weekly' ? value : 'daily'
+}
+
+function normalizeMissedRunPolicy(value: unknown): MissedRunPolicy {
+  return value === 'skip' ? 'skip' : 'catch-up'
+}
+
+function normalizeTimeOfDay(value: unknown): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (TIME_OF_DAY_RE.test(trimmed)) return trimmed
+  }
+  return '03:00'
+}
+
+function normalizeWeekday(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.min(6, Math.max(0, Math.trunc(value)))
+  }
+  return 1
+}
+
+function normalizeScheduleConfig(input: unknown): ScheduleConfig {
+  const record = isRecord(input) ? input : {}
+  return {
+    enabled: typeof record.enabled === 'boolean' ? record.enabled : false,
+    frequency: normalizeFrequency(record.frequency),
+    timeOfDay: normalizeTimeOfDay(record.timeOfDay),
+    weekday: normalizeWeekday(record.weekday),
+    missedRunPolicy: normalizeMissedRunPolicy(record.missedRunPolicy)
+  }
+}
+
+function normalizeExecutionConfig(input: unknown): ExecutionConfig {
+  const base: ExecutionConfig = {
+    mode: 'openai-http',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: '',
+    agent: 'kimi',
+    timeoutMs: 60000
+  }
+  if (!isRecord(input)) return base
+  const mode = input.mode === 'agent-cli' || input.mode === 'openai-http' ? input.mode : base.mode
+  const baseUrl = typeof input.baseUrl === 'string' ? input.baseUrl.trim() : base.baseUrl
+  const model = typeof input.model === 'string' ? input.model.trim() : base.model
+  const agent = typeof input.agent === 'string' ? input.agent.trim() : base.agent
+  const timeoutMs =
+    typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+      ? input.timeoutMs
+      : base.timeoutMs
+  return { mode, baseUrl, model, agent, timeoutMs }
+}
+
+function normalizeCollectorConfig(input: unknown): CollectorConfig {
+  if (!isRecord(input)) return {}
+  const out: CollectorConfig = {}
+  for (const key of ['orcaDbPath', 'kimiHome', 'sessionDbPath', 'botsRoot'] as const) {
+    const value = input[key]
+    if (typeof value === 'string' && value.trim()) out[key] = value.trim()
+  }
+  return out
+}
+
+function normalizeConfig(raw: unknown): GlobalConfig {
+  const base = defaultConfig()
+  if (!isRecord(raw)) return base
+  const executionInput = {
+    ...base.execution,
+    ...pickDefined(isRecord(raw.execution) ? raw.execution : {})
+  }
+  const scheduleInput = {
+    ...base.schedule,
+    ...pickDefined(isRecord(raw.schedule) ? raw.schedule : {})
+  }
+  const collectorInput = {
+    ...base.collector,
+    ...pickDefined(isRecord(raw.collector) ? raw.collector : {})
+  }
+  const rawRules =
+    typeof raw.extractionRules === 'string' ? raw.extractionRules : base.extractionRules
+  const extractionRules = isLegacyDefaultRules(rawRules) ? DEFAULT_EXTRACTION_RULES : rawRules
+  return {
+    version: 1,
+    extractionRules,
+    execution: normalizeExecutionConfig(executionInput),
+    schedule: normalizeScheduleConfig(scheduleInput),
+    collector: normalizeCollectorConfig(collectorInput),
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : base.updatedAt
+  }
+}
+
+export function loadConfig(root?: string): GlobalConfig {
+  const rootDir = resolveRoot(root)
+  const file = path.join(rootDir, 'config.json')
+  const raw = readJsonFile(file)
+  if (raw === null) return defaultConfig()
+  const normalized = normalizeConfig(raw)
+  if (isRecord(raw) && isLegacyDefaultRules(raw.extractionRules)) {
+    try {
+      const upgraded: GlobalConfig = {
+        ...normalized,
+        extractionRules: DEFAULT_EXTRACTION_RULES,
+        updatedAt: new Date().toISOString()
+      }
+      atomicWrite(file, `${JSON.stringify(upgraded, null, 2)}\n`, 0o600)
+      return upgraded
+    } catch {
+      // Keep the upgraded in-memory value even if persisting fails.
+    }
+  }
+  return normalized
+}
+
+export function saveConfig(patch: Partial<GlobalConfig>, root?: string): GlobalConfig {
+  const rootDir = resolveRoot(root)
+  const existing = loadConfig(rootDir)
+  const record = isRecord(patch) ? patch : {}
+  const executionPatch = isRecord(record.execution) ? pickDefined(record.execution) : {}
+  const schedulePatch = isRecord(record.schedule) ? pickDefined(record.schedule) : {}
+  const collectorPatch = isRecord(record.collector) ? pickDefined(record.collector) : {}
+  const config: GlobalConfig = {
+    version: 1,
+    extractionRules:
+      typeof record.extractionRules === 'string' ? record.extractionRules : existing.extractionRules,
+    execution: normalizeExecutionConfig({ ...existing.execution, ...executionPatch }),
+    schedule: normalizeScheduleConfig({ ...existing.schedule, ...schedulePatch }),
+    collector: normalizeCollectorConfig({ ...existing.collector, ...collectorPatch }),
+    updatedAt: new Date().toISOString()
+  }
+  atomicWrite(path.join(rootDir, 'config.json'), `${JSON.stringify(config, null, 2)}\n`, 0o600)
+  return config
+}
+
+function secretsFilePath(root?: string): string {
+  return path.join(resolveRoot(root), 'secrets.json')
+}
+
+export function getApiKey(root?: string): string | null {
+  const raw = readJsonFile(secretsFilePath(root))
+  if (!isRecord(raw)) return null
+  const value = raw.apiKey
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed || null
+}
+
+export function setApiKey(apiKey: string, root?: string): void {
+  if (typeof apiKey !== 'string' || !apiKey.trim()) {
+    throw new MemoryError('INVALID_INPUT', 'API key is required.')
+  }
+  const file = secretsFilePath(root)
+  const existing = readJsonFile(file)
+  const next: Record<string, unknown> = isRecord(existing) ? { ...existing } : {}
+  next.apiKey = apiKey.trim()
+  atomicWrite(file, `${JSON.stringify(next, null, 2)}\n`, 0o600)
+  try {
+    fs.chmodSync(file, 0o600)
+  } catch {
+    // chmod is best effort on platforms without POSIX modes
+  }
+}
+
+export function clearApiKey(root?: string): void {
+  const file = secretsFilePath(root)
+  if (!fs.existsSync(file)) return
+  let raw: unknown = null
+  try {
+    raw = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown
+  } catch {
+    try {
+      fs.rmSync(file, { force: true })
+    } catch {
+      // ignore
+    }
+    return
+  }
+  if (!isRecord(raw)) {
+    try {
+      fs.rmSync(file, { force: true })
+    } catch {
+      // ignore
+    }
+    return
+  }
+  if (!('apiKey' in raw)) return
+  const next = { ...raw }
+  delete next.apiKey
+  if (Object.keys(next).length === 0) {
+    try {
+      fs.rmSync(file, { force: true })
+    } catch {
+      // ignore
+    }
+  } else {
+    atomicWrite(file, `${JSON.stringify(next, null, 2)}\n`, 0o600)
+    try {
+      fs.chmodSync(file, 0o600)
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function maskApiKey(apiKey: string | null | undefined): string {
+  if (typeof apiKey !== 'string') return ''
+  const value = apiKey.trim()
+  if (!value) return ''
+  if (value.length <= 8) return '••••'
+  return `${value.slice(0, 3)}…${value.slice(-4)}`
+}
+
+// ---------------------------------------------------------------------------
+// Project metadata
+// ---------------------------------------------------------------------------
+
+function normalizeWorktreePaths(input: unknown): string[] {
+  if (!Array.isArray(input)) return []
+  const out: string[] = []
+  for (const entry of input) {
+    if (typeof entry !== 'string' || !entry.trim()) continue
+    try {
+      const normalized = normalizeRepoPath(entry)
+      if (!out.includes(normalized)) out.push(normalized)
+    } catch {
+      // skip invalid worktree entries
+    }
+  }
+  return out
+}
+
+function normalizeProjectScheduleOverride(input: unknown): ProjectScheduleOverride | null {
+  if (!isRecord(input)) return null
+  const out: ProjectScheduleOverride = {}
+  if (typeof input.enabled === 'boolean') out.enabled = input.enabled
+  if (typeof input.frequency === 'string') out.frequency = normalizeFrequency(input.frequency)
+  if (typeof input.timeOfDay === 'string') out.timeOfDay = normalizeTimeOfDay(input.timeOfDay)
+  if (typeof input.weekday === 'number') out.weekday = normalizeWeekday(input.weekday)
+  if (typeof input.missedRunPolicy === 'string') {
+    out.missedRunPolicy = normalizeMissedRunPolicy(input.missedRunPolicy)
+  }
+  return out
+}
+
+function normalizeProjectModelOverride(input: unknown): ProjectModelOverride | null {
+  if (!isRecord(input)) return null
+  const out: ProjectModelOverride = {}
+  if (input.mode === 'openai-http' || input.mode === 'agent-cli') out.mode = input.mode
+  if (typeof input.baseUrl === 'string') out.baseUrl = input.baseUrl.trim()
+  if (typeof input.model === 'string') out.model = input.model.trim()
+  if (typeof input.agent === 'string') out.agent = input.agent.trim()
+  if (typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
+    out.timeoutMs = input.timeoutMs
+  }
+  return out
+}
+
+function normalizeProjectMeta(raw: unknown, fallbackId: string): ProjectMeta | null {
+  if (!isRecord(raw)) return null
+  const id = typeof raw.id === 'string' && raw.id ? raw.id : fallbackId
+  const storedPath = typeof raw.path === 'string' ? raw.path : ''
+  const fallbackName = storedPath ? path.basename(storedPath) : id
+  const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : fallbackName || 'project'
+  const createdRaw = typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : ''
+  const updatedRaw = typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : ''
+  const fallbackTime = updatedRaw || createdRaw || new Date(0).toISOString()
+  const meta: ProjectMeta = {
+    id,
+    name,
+    path: storedPath,
+    worktreePaths: normalizeWorktreePaths(raw.worktreePaths),
+    createdAt: createdRaw || fallbackTime,
+    updatedAt: updatedRaw || createdRaw || fallbackTime,
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
+    rulesOverride: typeof raw.rulesOverride === 'string' ? raw.rulesOverride : null,
+    scheduleOverride: normalizeProjectScheduleOverride(raw.scheduleOverride),
+    modelOverride: normalizeProjectModelOverride(raw.modelOverride)
+  }
+  if (typeof raw.lastConsolidatedAt === 'string') meta.lastConsolidatedAt = raw.lastConsolidatedAt
+  else if (raw.lastConsolidatedAt === null) meta.lastConsolidatedAt = null
+  return meta
+}
+
+export function getProjectMeta(projectId: string, root?: string): ProjectMeta | null {
+  const dir = getProjectDir(projectId, root)
+  const raw = readJsonFile(path.join(dir, 'project.json'))
+  return normalizeProjectMeta(raw, projectId)
+}
+
+export function listStoredProjects(root?: string): ProjectMeta[] {
+  const rootDir = resolveRoot(root)
+  let names: string[] = []
+  try {
+    names = fs.readdirSync(rootDir)
+  } catch {
+    return []
+  }
+  const projects: ProjectMeta[] = []
+  for (const name of names.sort(compareStrings)) {
+    if (!PROJECT_ID_RE.test(name)) continue
+    const meta = getProjectMeta(name, rootDir)
+    if (meta) projects.push(meta)
+  }
+  return projects
+}
+
+function defaultProjectName(normalizedPath: string, projectId: string): string {
+  const base = path.basename(normalizedPath).trim()
+  if (base) return base
+  const derived = projectId.replace(/-[0-9a-f]{8}$/i, '')
+  return derived || projectId || 'project'
+}
+
+export function ensureProject(
+  input: { path: string; name?: string; worktreePaths?: string[]; enabled?: boolean },
+  root?: string
+): ProjectMeta {
+  if (!isRecord(input)) throw new MemoryError('INVALID_INPUT', 'Project input is required.')
+  const rootDir = resolveRoot(root)
+  const normalizedPath = normalizeRepoPath(input.path)
+  const projectId = projectIdFromNormalized(normalizedPath)
+  const dir = getProjectDir(projectId, rootDir)
+  const nowIso = new Date().toISOString()
+  const existing = getProjectMeta(projectId, rootDir)
+  const providedName = typeof input.name === 'string' ? input.name.trim() : ''
+  const extraWorktrees = normalizeWorktreePaths(input.worktreePaths)
+
+  if (!existing) {
+    const meta: ProjectMeta = {
+      id: projectId,
+      name: providedName || defaultProjectName(normalizedPath, projectId),
+      path: normalizedPath,
+      worktreePaths: uniqueStrings([normalizedPath, ...extraWorktrees]),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
+      rulesOverride: null,
+      scheduleOverride: null,
+      modelOverride: null
+    }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeJsonAtomic(path.join(dir, 'project.json'), meta)
+    atomicWrite(path.join(dir, 'MEMORY.md'), renderIndex(listNotes(projectId, rootDir)))
+    return meta
+  }
+
+  const next: ProjectMeta = { ...existing }
+  let changed = false
+  if (providedName && providedName !== existing.name) {
+    next.name = providedName
+    changed = true
+  }
+  if (typeof input.enabled === 'boolean' && input.enabled !== existing.enabled) {
+    next.enabled = input.enabled
+    changed = true
+  }
+  const worktrees = uniqueStrings([...existing.worktreePaths, normalizedPath, ...extraWorktrees])
+  if (!sameStringArray(worktrees, existing.worktreePaths)) {
+    next.worktreePaths = worktrees
+    changed = true
+  }
+  if (!next.path) {
+    next.path = normalizedPath
+    changed = true
+  }
+  if (changed) {
+    next.updatedAt = nowIso
+    writeJsonAtomic(path.join(dir, 'project.json'), next)
+  }
+  if (!fs.existsSync(path.join(dir, 'MEMORY.md'))) {
+    atomicWrite(path.join(dir, 'MEMORY.md'), renderIndex(listNotes(projectId, rootDir)))
+  }
+  return next
+}
+
+export function saveProjectMeta(
+  projectId: string,
+  patch: Partial<ProjectMeta>,
+  options?: StoreWriteOptions
+): ProjectMeta {
+  const rootDir = resolveRoot(options?.root)
+  const existing = getProjectMeta(projectId, rootDir)
+  if (!existing) throw new MemoryError('INVALID_INPUT', `Project not found: ${projectId}`)
+  const p = isRecord(patch) ? patch : {}
+  const next: ProjectMeta = { ...existing }
+
+  if (typeof p.name === 'string' && p.name.trim()) next.name = p.name.trim()
+  if (typeof p.path === 'string' && p.path.trim()) {
+    next.path = normalizeRepoPath(p.path)
+  }
+  if (p.worktreePaths !== undefined) {
+    next.worktreePaths = normalizeWorktreePaths(p.worktreePaths)
+  }
+  if (typeof p.enabled === 'boolean') next.enabled = p.enabled
+  if (p.rulesOverride !== undefined) {
+    next.rulesOverride = typeof p.rulesOverride === 'string' ? p.rulesOverride : null
+  }
+  if (p.scheduleOverride !== undefined) {
+    next.scheduleOverride = normalizeProjectScheduleOverride(p.scheduleOverride)
+  }
+  if (p.modelOverride !== undefined) {
+    next.modelOverride = normalizeProjectModelOverride(p.modelOverride)
+  }
+  if (typeof p.createdAt === 'string' && p.createdAt) next.createdAt = p.createdAt
+  if (p.lastConsolidatedAt === null || typeof p.lastConsolidatedAt === 'string') {
+    next.lastConsolidatedAt = p.lastConsolidatedAt
+  }
+  const now = options?.now instanceof Date ? options.now : new Date()
+  next.updatedAt = now.toISOString()
+  writeJsonAtomic(path.join(getProjectDir(projectId, rootDir), 'project.json'), next)
+  if (options?.commit === true) {
+    commitProject(projectId, `project: update ${next.name}`, rootDir)
+  }
+  return next
+}
+
+// ---------------------------------------------------------------------------
+// Note markdown format
+// ---------------------------------------------------------------------------
+
+function isCategory(value: unknown): value is Category {
+  return typeof value === 'string' && (CATEGORIES as readonly string[]).includes(value)
+}
+
+function buildHistoryBlock(history: HistoryEntry[]): string[] {
+  const lines: string[] = ['', '[Memory History]']
+  history.forEach((entry, index) => {
+    if (index > 0) lines.push('')
+    lines.push(`### ${entry.updated}`, 'Why:', entry.why, '', 'How to apply:', entry.how)
+  })
+  return lines
+}
+
+export function buildNoteFile(
+  note: Omit<Note, 'content' | 'historyCount'> & { history?: HistoryEntry[] }
+): string {
+  const lines: string[] = [
+    '---',
+    `id: ${JSON.stringify(note.id)}`,
+    `title: ${JSON.stringify(note.title)}`,
+    `category: ${JSON.stringify(note.category)}`,
+    `description: ${JSON.stringify(note.description)}`,
+    `updated: ${JSON.stringify(note.updated)}`
+  ]
+  if (note.expiresAt !== null && note.expiresAt !== undefined && note.expiresAt !== '') {
+    lines.push(`expiresAt: ${JSON.stringify(note.expiresAt)}`)
+  }
+  lines.push(`source: ${JSON.stringify(note.source)}`, '---', '')
+  lines.push(`# ${note.title}`, '', '[Current Memory]', 'Why:', note.why, '', 'How to apply:', note.how)
+  const history = Array.isArray(note.history) ? note.history : []
+  if (history.length > 0) {
+    lines.push(...buildHistoryBlock(history))
+  }
+  return `${lines.join('\n')}\n`
+}
+
+function parseFrontmatterValue(raw: string): string {
+  if (!raw) return ''
+  if (raw.startsWith('"')) {
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (typeof parsed === 'string') return parsed
+    } catch {
+      // fall through to raw
+    }
+  }
+  return raw
+}
+
+function parseWhyHowBlock(lines: string[]): { why: string; how: string } | null {
+  let whyIndex = -1
+  let howIndex = -1
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    if (whyIndex < 0 && trimmed === 'Why:') {
+      whyIndex = i
+    } else if (whyIndex >= 0 && howIndex < 0 && trimmed === 'How to apply:') {
+      howIndex = i
+      break
+    }
+  }
+  if (whyIndex < 0 || howIndex < 0) return null
+  const why = lines.slice(whyIndex + 1, howIndex).join('\n').trim()
+  const how = lines.slice(howIndex + 1).join('\n').trim()
+  return { why, how }
+}
+
+function parseBodyParts(
+  bodyLines: string[]
+): { why: string; how: string; history: HistoryEntry[] } | null {
+  let currentIndex = -1
+  let historyIndex = -1
+  for (let i = 0; i < bodyLines.length; i++) {
+    const trimmed = bodyLines[i].trim()
+    if (trimmed === '[Current Memory]' && currentIndex < 0) currentIndex = i
+    if (trimmed === '[Memory History]' && currentIndex >= 0 && historyIndex < 0) {
+      historyIndex = i
+      break
+    }
+  }
+  if (currentIndex < 0) return null
+  const currentLines = bodyLines.slice(currentIndex + 1, historyIndex >= 0 ? historyIndex : bodyLines.length)
+  const current = parseWhyHowBlock(currentLines)
+  if (!current) return null
+  const history: HistoryEntry[] = []
+  if (historyIndex >= 0) {
+    const historyLines = bodyLines.slice(historyIndex + 1)
+    let i = 0
+    while (i < historyLines.length) {
+      const trimmed = historyLines[i].trim()
+      if (!trimmed.startsWith('### ')) {
+        i++
+        continue
+      }
+      const updated = parseFrontmatterValue(trimmed.slice(4).trim())
+      let j = i + 1
+      while (j < historyLines.length && !historyLines[j].trim().startsWith('### ')) j++
+      const parsed = parseWhyHowBlock(historyLines.slice(i + 1, j))
+      if (parsed) history.push({ updated, why: parsed.why, how: parsed.how })
+      i = j
+    }
+  }
+  return { why: current.why, how: current.how, history }
+}
+
+function parseNoteFileFull(
+  content: string,
+  fallbackSlug?: string
+): { note: Note; history: HistoryEntry[] } | null {
+  if (typeof content !== 'string' || !content) return null
+  const lines = content.split(/\r?\n/)
+  if (lines[0] !== '---') return null
+  let closeIndex = -1
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i] === '---') {
+      closeIndex = i
+      break
+    }
+  }
+  if (closeIndex < 0) return null
+  const frontmatter: Record<string, string> = {}
+  for (let i = 1; i < closeIndex; i++) {
+    const line = lines[i]
+    if (!line.trim()) continue
+    const colon = line.indexOf(':')
+    if (colon <= 0) continue
+    const key = line.slice(0, colon).trim()
+    frontmatter[key] = parseFrontmatterValue(line.slice(colon + 1).trim())
+  }
+  const id = (frontmatter.id ?? '').trim()
+  const title = frontmatter.title ?? ''
+  const categoryRaw = (frontmatter.category ?? '').trim()
+  const updated = (frontmatter.updated ?? '').trim()
+  if (!id || !title.trim() || !updated) return null
+  if (!isCategory(categoryRaw)) return null
+  const body = parseBodyParts(lines.slice(closeIndex + 1))
+  if (!body) return null
+  const expiresRaw = (frontmatter.expiresAt ?? '').trim()
+  let expiresAt: string | null = null
+  if (expiresRaw) {
+    const time = Date.parse(expiresRaw)
+    if (!Number.isNaN(time)) expiresAt = new Date(time).toISOString()
+  }
+  const note: Note = {
+    id,
+    slug: fallbackSlug ?? '',
+    title,
+    category: categoryRaw,
+    description: frontmatter.description ?? '',
+    updated,
+    expiresAt,
+    source: frontmatter.source === 'auto' ? 'auto' : 'manual',
+    why: body.why,
+    how: body.how,
+    content,
+    historyCount: body.history.length
+  }
+  return { note, history: body.history }
+}
+
+export function parseNoteFile(content: string, fallbackSlug?: string): Note | null {
+  const parsed = parseNoteFileFull(content, fallbackSlug)
+  return parsed ? parsed.note : null
+}
+
+// ---------------------------------------------------------------------------
+// Notes: read, save, delete, expire, views
+// ---------------------------------------------------------------------------
+
+function noteTime(note: Note): number {
+  const time = Date.parse(note.updated)
+  return Number.isNaN(time) ? 0 : time
+}
+
+export function listNotes(projectId: string, root?: string): Note[] {
+  const topicsDir = path.join(getProjectDir(projectId, root), 'topics')
+  let names: string[] = []
+  try {
+    names = fs.readdirSync(topicsDir)
+  } catch {
+    return []
+  }
+  const notes: Note[] = []
+  for (const name of names) {
+    if (!name.endsWith('.md')) continue
+    const slug = name.slice(0, -3)
+    if (!isSafeSlug(slug)) continue
+    const content = readTextFile(path.join(topicsDir, name))
+    if (content === null) continue
+    const parsed = parseNoteFileFull(content, slug)
+    if (parsed) notes.push(parsed.note)
+  }
+  notes.sort((a, b) => {
+    const diff = noteTime(b) - noteTime(a)
+    if (diff !== 0) return diff
+    return compareStrings(a.slug, b.slug)
+  })
+  return notes
+}
+
+function noteExpiredAt(note: Note, nowMs: number): boolean {
+  if (note.category !== 'temp' || !note.expiresAt) return false
+  const time = Date.parse(note.expiresAt)
+  return !Number.isNaN(time) && time <= nowMs
+}
+
+export function toNoteView(note: Note, now?: Date): NoteView {
+  const nowDate = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date()
+  const nowMs = nowDate.getTime()
+  const expiresMs = note.expiresAt ? Date.parse(note.expiresAt) : Number.NaN
+  const hasExpiry = !Number.isNaN(expiresMs)
+  const expired = note.category === 'temp' && hasExpiry && expiresMs <= nowMs
+  return {
+    ...note,
+    expired,
+    bytes: Buffer.byteLength(note.content ?? '', 'utf8'),
+    expiresInMs: hasExpiry ? expiresMs - nowMs : null
+  }
+}
+
+export function listNoteViews(projectId: string, now?: Date, root?: string): NoteView[] {
+  const nowDate = now instanceof Date ? now : new Date()
+  return listNotes(projectId, root).map((note) => toNoteView(note, nowDate))
+}
+
+export function getNote(projectId: string, slugOrId: string, root?: string): Note | null {
+  if (typeof slugOrId !== 'string' || !slugOrId) return null
+  const notes = listNotes(projectId, root)
+  const byId = notes.find((note) => note.id === slugOrId)
+  if (byId) return byId
+  return notes.find((note) => note.slug === slugOrId) ?? null
+}
+
+function validateRequiredField(value: unknown, field: string): string {
+  if (typeof value !== 'string') throw new MemoryError('INVALID_INPUT', `${field} is required.`)
+  const trimmed = value.trim()
+  if (!trimmed) throw new MemoryError('INVALID_INPUT', `${field} is required.`)
+  return trimmed
+}
+
+function validateWhyHow(value: unknown, field: string): string {
+  if (typeof value !== 'string') throw new MemoryError('INVALID_INPUT', `${field} is required.`)
+  const normalized = value.replace(/\r\n?/g, '\n').trim()
+  if (!normalized) throw new MemoryError('INVALID_INPUT', `${field} is required.`)
+  return normalized
+}
+
+function normalizeExpiresAt(value: unknown): string | null {
+  if (value === null || value === undefined) return null
+  if (typeof value !== 'string') {
+    throw new MemoryError('INVALID_INPUT', 'expiresAt must be an ISO date string.')
+  }
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const time = Date.parse(trimmed)
+  if (Number.isNaN(time)) {
+    throw new MemoryError('INVALID_INPUT', `Invalid expiresAt: ${trimmed}`)
+  }
+  return new Date(time).toISOString()
+}
+
+function normalizeSource(value: unknown, fallback: NoteSource): NoteSource {
+  if (value === undefined) return fallback
+  if (value === 'manual' || value === 'auto') return value
+  throw new MemoryError('INVALID_INPUT', 'source must be manual or auto.')
+}
+
+function slugExists(projectDir: string, slug: string): boolean {
+  return fs.existsSync(path.join(projectDir, 'topics', `${slug}.md`))
+}
+
+function allocateSlug(projectDir: string, base: string): string {
+  if (!slugExists(projectDir, base)) return base
+  for (let i = 2; i <= 100; i++) {
+    const suffix = `-${i}`
+    const head = base
+      .slice(0, Math.max(1, 64 - suffix.length))
+      .replace(/-+$/g, '')
+    const candidate = `${head || 'topic'}${suffix}`
+    if (isSafeSlug(candidate) && !slugExists(projectDir, candidate)) return candidate
+  }
+  throw new MemoryError('INVALID_SLUG', `Unable to allocate a unique slug for "${base}".`)
+}
+
+function newNoteId(existingIds: Set<string>): string {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const id = `note_${crypto.randomBytes(6).toString('hex')}`
+    if (!existingIds.has(id)) return id
+  }
+  return `note_${crypto.randomBytes(6).toString('hex')}`
+}
+
+function dedupeHistory(entries: HistoryEntry[]): HistoryEntry[] {
+  const out: HistoryEntry[] = []
+  for (const entry of entries) {
+    const previous = out[out.length - 1]
+    if (previous && previous.why === entry.why && previous.how === entry.how) continue
+    out.push(entry)
+  }
+  return out
+}
+
+export function saveNote(
+  projectId: string,
+  input: SaveNoteInput,
+  options?: StoreWriteOptions
+): { note: Note; created: boolean; commit: string | null } {
+  if (!isRecord(input)) throw new MemoryError('INVALID_INPUT', 'Note input is required.')
+  const title = validateRequiredField(input.title, 'title')
+  if ([...title].length > MAX_TITLE_LENGTH) {
+    throw new MemoryError('INVALID_INPUT', `title must be ${MAX_TITLE_LENGTH} characters or fewer.`)
+  }
+  const description = validateRequiredField(input.description, 'description')
+  if ([...description].length > MAX_DESCRIPTION_LENGTH) {
+    throw new MemoryError('INVALID_INPUT', `description must be ${MAX_DESCRIPTION_LENGTH} characters or fewer.`)
+  }
+  const why = validateWhyHow(input.why, 'why')
+  const how = validateWhyHow(input.how, 'how')
+  if (!isCategory(input.category)) {
+    throw new MemoryError('INVALID_INPUT', 'category must be reference, convention or temp.')
+  }
+  const category = input.category
+  const expiresAt = normalizeExpiresAt(input.expiresAt)
+  let explicitSlug: string | undefined
+  if (input.slug !== undefined && input.slug !== null) {
+    if (!isSafeSlug(input.slug)) {
+      throw new MemoryError('INVALID_SLUG', 'Slug must be 1-64 lowercase letters, digits or hyphens.')
+    }
+    explicitSlug = input.slug
+  }
+  assertNoSecrets({ title, description, why, how })
+
+  const rootDir = resolveRoot(options?.root)
+  const now = options?.now instanceof Date ? options.now : new Date()
+  const nowIso = now.toISOString()
+  const nowMs = now.getTime()
+  const projectDir = getProjectDir(projectId, rootDir)
+  const notes = listNotes(projectId, rootDir)
+  let existing = input.id ? notes.find((note) => note.id === input.id) : undefined
+  if (!existing && explicitSlug) existing = notes.find((note) => note.slug === explicitSlug)
+
+  let note: Note
+  let created: boolean
+  let history: HistoryEntry[]
+
+  if (existing) {
+    const source = normalizeSource(input.source, existing.source)
+    const previous = parseNoteFileFull(existing.content, existing.slug)
+    const existingHistory = previous ? previous.history : []
+    if (existing.why !== why || existing.how !== how) {
+      const oldEntry: HistoryEntry = { updated: existing.updated, why: existing.why, how: existing.how }
+      const newest = existingHistory[0]
+      const alreadyFirst = newest && newest.why === oldEntry.why && newest.how === oldEntry.how
+      history = dedupeHistory(alreadyFirst ? existingHistory : [oldEntry, ...existingHistory]).slice(
+        0,
+        MAX_HISTORY_ENTRIES
+      )
+    } else {
+      history = dedupeHistory(existingHistory).slice(0, MAX_HISTORY_ENTRIES)
+    }
+    const base = {
+      id: existing.id,
+      slug: existing.slug,
+      title,
+      category,
+      description,
+      updated: nowIso,
+      expiresAt,
+      source,
+      why,
+      how
+    }
+    const content = buildNoteFile({ ...base, history })
+    const bytes = Buffer.byteLength(content, 'utf8')
+    if (bytes > MAX_NOTE_BYTES) {
+      throw new MemoryError(
+        'NOTE_TOO_LARGE',
+        `Note is ${bytes} bytes; the limit is ${MAX_NOTE_BYTES} bytes. Shorten the note.`
+      )
+    }
+    atomicWrite(path.join(projectDir, 'topics', `${existing.slug}.md`), content)
+    note = { ...base, content, historyCount: history.length }
+    created = false
+  } else {
+    const activeCount = notes.filter((candidate) => !noteExpiredAt(candidate, nowMs)).length
+    if (activeCount >= MAX_ACTIVE_NOTES) {
+      throw new MemoryError(
+        'NOTE_LIMIT_REACHED',
+        'This project already has 50 active memories; delete or expire some first.'
+      )
+    }
+    const baseSlug = explicitSlug ?? slugifyTitle(title)
+    const slug = allocateSlug(projectDir, baseSlug)
+    const existingIds = new Set(notes.map((candidate) => candidate.id))
+    const id = newNoteId(existingIds)
+    const source = normalizeSource(input.source, 'manual')
+    const base = {
+      id,
+      slug,
+      title,
+      category,
+      description,
+      updated: nowIso,
+      expiresAt,
+      source,
+      why,
+      how
+    }
+    history = []
+    const content = buildNoteFile({ ...base, history })
+    const bytes = Buffer.byteLength(content, 'utf8')
+    if (bytes > MAX_NOTE_BYTES) {
+      throw new MemoryError(
+        'NOTE_TOO_LARGE',
+        `Note is ${bytes} bytes; the limit is ${MAX_NOTE_BYTES} bytes. Shorten the note.`
+      )
+    }
+    atomicWrite(path.join(projectDir, 'topics', `${slug}.md`), content)
+    note = { ...base, content, historyCount: 0 }
+    created = true
+  }
+
+  rebuildIndex(projectId, { root: rootDir, now, commit: false })
+  let commit: string | null = null
+  if (options?.commit !== false) {
+    commit = commitProject(projectId, `${created ? 'mem: add' : 'mem: update'} ${note.slug}`, rootDir)
+  }
+  return { note, created, commit }
+}
+
+export function deleteNote(
+  projectId: string,
+  slugOrId: string,
+  options?: StoreWriteOptions & { reject?: boolean }
+): { deleted: Note; rejected: RejectedEntry | null; commit: string | null } {
+  const rootDir = resolveRoot(options?.root)
+  const now = options?.now instanceof Date ? options.now : new Date()
+  const note = getNote(projectId, slugOrId, rootDir)
+  if (!note) throw new MemoryError('INVALID_INPUT', `Note not found: ${slugOrId}`)
+  const projectDir = getProjectDir(projectId, rootDir)
+  try {
+    fs.rmSync(path.join(projectDir, 'topics', `${note.slug}.md`), { force: true })
+  } catch {
+    // treat as already removed
+  }
+  let rejected: RejectedEntry | null = null
+  if (options?.reject) {
+    const added = addRejected(
+      projectId,
+      { title: note.title, description: note.description },
+      { root: rootDir, now, commit: false }
+    )
+    rejected = added.entry
+  }
+  rebuildIndex(projectId, { root: rootDir, now, commit: false })
+  let commit: string | null = null
+  if (options?.commit !== false) {
+    commit = commitProject(projectId, `mem: delete ${note.slug}`, rootDir)
+  }
+  return { deleted: note, rejected, commit }
+}
+
+export function sweepExpired(
+  projectId: string,
+  now?: Date | string | number,
+  options?: { root?: string; commit?: boolean }
+): { removed: Note[]; commit: string | null } {
+  const rootDir = resolveRoot(options?.root)
+  const nowDate = toDate(now)
+  const nowMs = nowDate.getTime()
+  const notes = listNotes(projectId, rootDir)
+  const expired = notes
+    .filter((note) => noteExpiredAt(note, nowMs))
+    .slice()
+    .sort((a, b) => compareStrings(a.slug, b.slug))
+  if (expired.length === 0) return { removed: [], commit: null }
+  const projectDir = getProjectDir(projectId, rootDir)
+  for (const note of expired) {
+    try {
+      fs.rmSync(path.join(projectDir, 'topics', `${note.slug}.md`), { force: true })
+    } catch {
+      // best effort
+    }
+  }
+  rebuildIndex(projectId, { root: rootDir, now: nowDate, commit: false })
+  let commit: string | null = null
+  if (options?.commit !== false) {
+    const slugs = expired.map((note) => note.slug).join(', ')
+    commit = commitProject(projectId, `mem: expire ${slugs}`, rootDir)
+  }
+  return { removed: expired, commit }
+}
+
+// ---------------------------------------------------------------------------
+// MEMORY.md index
+// ---------------------------------------------------------------------------
+
+function compareNotesForIndex(a: Note, b: Note): number {
+  const diff = noteTime(b) - noteTime(a)
+  if (diff !== 0) return diff
+  return compareStrings(a.slug, b.slug)
+}
+
+function renderIndex(notes: Note[]): string {
+  const buckets: Record<Category, Note[]> = { reference: [], convention: [], temp: [] }
+  for (const note of notes) {
+    if (isCategory(note.category)) buckets[note.category].push(note)
+  }
+  const lines: string[] = [INDEX_START, '', '# Project Memory Index', '']
+  let emitted = 0
+  let emittedSection = false
+  for (const category of CATEGORIES) {
+    const remaining = MAX_INDEX_ENTRIES - emitted
+    if (remaining <= 0) break
+    const entries = buckets[category].slice().sort(compareNotesForIndex).slice(0, remaining)
+    if (entries.length === 0) continue
+    if (emittedSection) lines.push('')
+    lines.push(`## [${category}]`)
+    for (const note of entries) {
+      const expires = note.expiresAt ? ` — expiresAt: ${note.expiresAt}` : ''
+      lines.push(`- **${note.title}** — \`${note.slug}\` — ${note.description}${expires}`)
+      emitted++
+    }
+    emittedSection = true
+  }
+  if (!emittedSection) lines.push('_No memories yet._')
+  lines.push('', INDEX_END)
+  return `${lines.join('\n')}\n`
+}
+
+export function rebuildIndex(
+  projectId: string,
+  options?: { root?: string; now?: Date; commit?: boolean; message?: string }
+): string {
+  const rootDir = resolveRoot(options?.root)
+  const notes = listNotes(projectId, rootDir)
+  const content = renderIndex(notes)
+  const dir = getProjectDir(projectId, rootDir)
+  atomicWrite(path.join(dir, 'MEMORY.md'), content)
+  if (options?.commit === true) {
+    const message = typeof options.message === 'string' && options.message.trim()
+      ? options.message.trim()
+      : 'mem: rebuild index'
+    commitProject(projectId, message, rootDir)
+  }
+  return content
+}
+
+export function readIndex(projectId: string, root?: string): string {
+  const dir = getProjectDir(projectId, root)
+  return readTextFile(path.join(dir, 'MEMORY.md')) ?? ''
+}
+
+// ---------------------------------------------------------------------------
+// Rejected candidates
+// ---------------------------------------------------------------------------
+
+function rejectedEntryId(titleFingerprint: string, descFingerprint: string): string {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${titleFingerprint}|${descFingerprint}`)
+    .digest('hex')
+    .slice(0, 12)
+  return `rej_${digest}`
+}
+
+function normalizeRejectedEntry(raw: unknown): RejectedEntry | null {
+  if (!isRecord(raw)) return null
+  const title = typeof raw.title === 'string' ? raw.title : ''
+  const description = typeof raw.description === 'string' ? raw.description : ''
+  const titleFingerprint =
+    typeof raw.titleFingerprint === 'string' && raw.titleFingerprint
+      ? raw.titleFingerprint
+      : fingerprintText(title)
+  const descFingerprint =
+    typeof raw.descriptionFingerprint === 'string'
+      ? raw.descriptionFingerprint
+      : descriptionFingerprint(description)
+  const id =
+    typeof raw.id === 'string' && raw.id ? raw.id : rejectedEntryId(titleFingerprint, descFingerprint)
+  const rejectedAt =
+    typeof raw.rejectedAt === 'string' && raw.rejectedAt
+      ? raw.rejectedAt
+      : new Date(0).toISOString()
+  return { id, title, description, titleFingerprint, descriptionFingerprint: descFingerprint, rejectedAt }
+}
+
+export function getRejected(projectId: string, root?: string): RejectedEntry[] {
+  const dir = getProjectDir(projectId, root)
+  const raw = readJsonFile(path.join(dir, 'rejected.json'))
+  if (!Array.isArray(raw)) return []
+  const entries: RejectedEntry[] = []
+  for (const item of raw) {
+    const entry = normalizeRejectedEntry(item)
+    if (entry) entries.push(entry)
+  }
+  return entries
+}
+
+export function addRejected(
+  projectId: string,
+  note: Pick<Note, 'title' | 'description'>,
+  options?: { root?: string; now?: Date; commit?: boolean }
+): { entry: RejectedEntry; added: boolean; commit: string | null } {
+  const rootDir = resolveRoot(options?.root)
+  const title = typeof note?.title === 'string' ? note.title : ''
+  const description = typeof note?.description === 'string' ? note.description : ''
+  const titleFingerprint = fingerprintText(title)
+  const descFingerprint = descriptionFingerprint(description)
+  const id = rejectedEntryId(titleFingerprint, descFingerprint)
+  const entries = getRejected(projectId, rootDir)
+  const existing = entries.find(
+    (entry) =>
+      entry.id === id ||
+      (entry.titleFingerprint === titleFingerprint &&
+        (entry.descriptionFingerprint || '') === descFingerprint)
+  )
+  if (existing) return { entry: existing, added: false, commit: null }
+  const now = options?.now instanceof Date ? options.now : new Date()
+  const entry: RejectedEntry = {
+    id,
+    title,
+    description,
+    titleFingerprint,
+    descriptionFingerprint: descFingerprint,
+    rejectedAt: now.toISOString()
+  }
+  const next = [...entries, entry]
+  writeJsonAtomic(path.join(getProjectDir(projectId, rootDir), 'rejected.json'), next)
+  let commit: string | null = null
+  if (options?.commit === true) {
+    commit = commitProject(projectId, `mem: reject ${entry.id}`, rootDir)
+  }
+  return { entry, added: true, commit }
+}
+
+export function removeRejected(
+  projectId: string,
+  id: string,
+  options?: { root?: string; commit?: boolean }
+): { removed: boolean; commit: string | null } {
+  if (typeof id !== 'string' || !id) return { removed: false, commit: null }
+  const rootDir = resolveRoot(options?.root)
+  const entries = getRejected(projectId, rootDir)
+  const next = entries.filter((entry) => entry.id !== id)
+  if (next.length === entries.length) return { removed: false, commit: null }
+  writeJsonAtomic(path.join(getProjectDir(projectId, rootDir), 'rejected.json'), next)
+  let commit: string | null = null
+  if (options?.commit === true) {
+    commit = commitProject(projectId, `mem: unreject ${id}`, rootDir)
+  }
+  return { removed: true, commit }
+}
+
+function candidateTitleProbe(value: unknown): string {
+  return typeof value === 'string' ? value.normalize('NFKC').trim() : ''
+}
+
+function candidateDescriptionProbe(value: unknown): string {
+  return typeof value === 'string' ? value.normalize('NFKC').trim() : ''
+}
+
+export function isRejectedCandidate(
+  projectId: string,
+  candidate: { title?: string; description?: string },
+  root?: string
+): boolean {
+  if (!isRecord(candidate)) return false
+  const titleProbe = candidateTitleProbe(candidate.title)
+  const descProbe = candidateDescriptionProbe(candidate.description)
+  if (!titleProbe && !descProbe) return false
+  const titleFingerprint = titleProbe ? fingerprintText(candidate.title as string) : ''
+  const descFingerprint = descProbe ? fingerprintText(candidate.description as string) : ''
+  const entries = getRejected(projectId, root)
+  return entries.some((entry) => {
+    if (titleFingerprint && entry.titleFingerprint === titleFingerprint) return true
+    if (descFingerprint && entry.descriptionFingerprint && entry.descriptionFingerprint === descFingerprint) {
+      return true
+    }
+    return false
+  })
+}
+
+export function filterNotRejected<T extends { title?: string; description?: string }>(
+  projectId: string,
+  candidates: T[],
+  root?: string
+): T[] {
+  if (!Array.isArray(candidates)) return []
+  const entries = getRejected(projectId, root)
+  if (entries.length === 0) return candidates.slice()
+  const titleFingerprints = new Set(
+    entries.map((entry) => entry.titleFingerprint).filter((value) => Boolean(value))
+  )
+  const descFingerprints = new Set(
+    entries
+      .map((entry) => entry.descriptionFingerprint)
+      .filter((value) => Boolean(value))
+  )
+  return candidates.filter((candidate) => {
+    if (!isRecord(candidate)) return true
+    const titleProbe = candidateTitleProbe(candidate.title)
+    const descProbe = candidateDescriptionProbe(candidate.description)
+    const titleHit =
+      titleProbe && titleFingerprints.has(fingerprintText(candidate.title as string))
+    const descHit =
+      descProbe && descFingerprints.has(fingerprintText(candidate.description as string))
+    return !titleHit && !descHit
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Watermark
+// ---------------------------------------------------------------------------
+
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function normalizeRunRecord(raw: unknown): RunRecord | null {
+  if (!isRecord(raw)) return null
+  if (typeof raw.at !== 'string' || !raw.at) return null
+  const tokensRaw = isRecord(raw.tokens) ? raw.tokens : {}
+  const tokens: TokenUsage = {
+    prompt: numberOr(tokensRaw.prompt, 0),
+    completion: numberOr(tokensRaw.completion, 0),
+    total: numberOr(tokensRaw.total, 0)
+  }
+  const run: RunRecord = {
+    at: raw.at,
+    model: typeof raw.model === 'string' ? raw.model : '',
+    added: numberOr(raw.added, 0),
+    updated: numberOr(raw.updated, 0),
+    deleted: numberOr(raw.deleted, 0),
+    expired: numberOr(raw.expired, 0),
+    tokens
+  }
+  if (raw.mode === 'openai-http' || raw.mode === 'agent-cli') run.mode = raw.mode
+  if (typeof raw.skipped === 'number' && Number.isFinite(raw.skipped)) run.skipped = raw.skipped
+  if (raw.commit === null) run.commit = null
+  else if (typeof raw.commit === 'string') run.commit = raw.commit
+  if (typeof raw.summary === 'string') run.summary = raw.summary
+  if (typeof raw.error === 'string') run.error = raw.error
+  if (typeof raw.dryRun === 'boolean') run.dryRun = raw.dryRun
+  if (typeof raw.skippedReason === 'string') run.skippedReason = raw.skippedReason
+  return run
+}
+
+function runTime(run: RunRecord): number {
+  const time = Date.parse(run.at)
+  return Number.isNaN(time) ? 0 : time
+}
+
+function sortRunsNewestFirst(runs: RunRecord[]): RunRecord[] {
+  return runs
+    .map((run, index) => ({ run, index }))
+    .sort((a, b) => {
+      const diff = runTime(b.run) - runTime(a.run)
+      if (diff !== 0) return diff
+      return a.index - b.index
+    })
+    .map((item) => item.run)
+}
+
+function dedupeKeepLast(ids: string[]): string[] {
+  const lastIndex = new Map<string, number>()
+  ids.forEach((id, index) => lastIndex.set(id, index))
+  const out: string[] = []
+  ids.forEach((id, index) => {
+    if (lastIndex.get(id) === index) out.push(id)
+  })
+  return out
+}
+
+function normalizeWatermark(input: unknown): Watermark {
+  const record = isRecord(input) ? input : {}
+  const processedRaw = Array.isArray(record.processedIds) ? record.processedIds : []
+  const processed = processedRaw.filter((value): value is string => typeof value === 'string')
+  const runsRaw = Array.isArray(record.runs) ? record.runs : []
+  const runs = runsRaw
+    .map((item) => normalizeRunRecord(item))
+    .filter((item): item is RunRecord => item !== null)
+  return {
+    lastConsolidatedAt: typeof record.lastConsolidatedAt === 'string' ? record.lastConsolidatedAt : null,
+    lastCheckedAt: typeof record.lastCheckedAt === 'string' ? record.lastCheckedAt : null,
+    lastCommit: typeof record.lastCommit === 'string' ? record.lastCommit : null,
+    processedIds: dedupeKeepLast(processed).slice(-MAX_PROCESSED_IDS),
+    runs: sortRunsNewestFirst(runs).slice(0, MAX_RUNS)
+  }
+}
+
+export function loadWatermark(projectId: string, root?: string): Watermark {
+  const dir = getProjectDir(projectId, root)
+  return normalizeWatermark(readJsonFile(path.join(dir, 'watermark.json')))
+}
+
+export function saveWatermark(
+  projectId: string,
+  watermark: Watermark,
+  options?: { root?: string; commit?: boolean }
+): Watermark {
+  const rootDir = resolveRoot(options?.root)
+  const normalized = normalizeWatermark(watermark)
+  const dir = getProjectDir(projectId, rootDir)
+  writeJsonAtomic(path.join(dir, 'watermark.json'), normalized)
+  if (options?.commit === true) {
+    commitProject(projectId, 'mem: update watermark', rootDir)
+  }
+  return normalized
+}
+
+export function updateWatermark(
+  projectId: string,
+  patch: {
+    processedIdsToAdd?: string[]
+    run?: RunRecord
+    lastConsolidatedAt?: string | null
+    lastCheckedAt?: string | null
+    lastCommit?: string | null
+  },
+  options?: { root?: string; commit?: boolean }
+): Watermark {
+  const rootDir = resolveRoot(options?.root)
+  const current = loadWatermark(projectId, rootDir)
+  const next: Watermark = {
+    lastConsolidatedAt: current.lastConsolidatedAt,
+    lastCheckedAt: current.lastCheckedAt ?? null,
+    lastCommit: current.lastCommit ?? null,
+    processedIds: current.processedIds.slice(),
+    runs: current.runs.slice()
+  }
+  const p = isRecord(patch) ? patch : {}
+  if (p.lastConsolidatedAt !== undefined) {
+    next.lastConsolidatedAt = typeof p.lastConsolidatedAt === 'string' ? p.lastConsolidatedAt : null
+  }
+  if (p.lastCheckedAt !== undefined) {
+    next.lastCheckedAt = typeof p.lastCheckedAt === 'string' ? p.lastCheckedAt : null
+  }
+  if (p.lastCommit !== undefined) {
+    next.lastCommit = typeof p.lastCommit === 'string' ? p.lastCommit : null
+  }
+  if (Array.isArray(p.processedIdsToAdd)) {
+    const added = p.processedIdsToAdd.filter((value): value is string => typeof value === 'string')
+    next.processedIds = dedupeKeepLast([...next.processedIds, ...added])
+  }
+  if (p.run !== undefined) {
+    const run = normalizeRunRecord(p.run)
+    if (run) next.runs = sortRunsNewestFirst([run, ...next.runs])
+  }
+  return saveWatermark(projectId, next, { root: rootDir, commit: options?.commit })
+}
+
+// ---------------------------------------------------------------------------
+// Global run history (<root>/runs.json, shared across projects)
+// ---------------------------------------------------------------------------
+
+function globalRunsFilePath(root?: string): string {
+  return path.join(resolveRoot(root), 'runs.json')
+}
+
+function nonNegativeInt(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0
+  return Math.trunc(value)
+}
+
+function normalizeGlobalTokens(value: unknown): TokenUsage | null {
+  if (value === null) return null
+  if (!isRecord(value)) return null
+  const prompt = nonNegativeInt(value.prompt)
+  const completion = nonNegativeInt(value.completion)
+  const total = nonNegativeInt(value.total)
+  return { prompt, completion, total: total > 0 ? total : prompt + completion }
+}
+
+function normalizeGlobalCounts(value: unknown): GlobalRunCounts {
+  const record = isRecord(value) ? value : {}
+  return {
+    added: nonNegativeInt(record.added),
+    updated: nonNegativeInt(record.updated),
+    deleted: nonNegativeInt(record.deleted),
+    expired: nonNegativeInt(record.expired),
+    skipped: nonNegativeInt(record.skipped)
+  }
+}
+
+function normalizeGlobalRunTrigger(value: unknown): GlobalRunTrigger {
+  return value === 'scheduled' || value === 'catch-up' || value === 'manual' || value === 'preview'
+    ? value
+    : 'manual'
+}
+
+function normalizeGlobalRunStatus(value: unknown): GlobalRunStatus {
+  return value === 'completed' || value === 'skipped' || value === 'preview' || value === 'error'
+    ? value
+    : 'error'
+}
+
+export function normalizeGlobalRunRecord(input: unknown): GlobalRunRecord | null {
+  if (!isRecord(input)) return null
+  const ranAtRaw = input.ranAt
+  if (typeof ranAtRaw !== 'string' || !ranAtRaw.trim()) return null
+  const projectIdRaw = input.projectId
+  if (typeof projectIdRaw !== 'string' || !projectIdRaw.trim()) return null
+  const ranAt = ranAtRaw.trim()
+  const projectId = projectIdRaw.trim()
+  const durationMs =
+    typeof input.durationMs === 'number' && Number.isFinite(input.durationMs)
+      ? Math.max(0, Math.round(input.durationMs))
+      : 0
+  const record: GlobalRunRecord = {
+    id: typeof input.id === 'string' ? input.id.trim() : '',
+    ranAt,
+    projectId,
+    projectName: typeof input.projectName === 'string' ? input.projectName : projectId,
+    trigger: normalizeGlobalRunTrigger(input.trigger),
+    status: normalizeGlobalRunStatus(input.status),
+    mode: input.mode === 'agent-cli' ? 'agent-cli' : 'openai-http',
+    model: typeof input.model === 'string' ? input.model : '',
+    durationMs,
+    collected: nonNegativeInt(input.collected),
+    tokens: normalizeGlobalTokens(input.tokens),
+    counts: normalizeGlobalCounts(input.counts),
+    summary: typeof input.summary === 'string' ? input.summary : ''
+  }
+  if (typeof input.agent === 'string' && input.agent.trim()) record.agent = input.agent.trim()
+  if (typeof input.commit === 'string') record.commit = input.commit
+  else if (input.commit === null) record.commit = null
+  if (typeof input.error === 'string') record.error = input.error
+  else if (input.error === null) record.error = null
+  return record
+}
+
+function globalRunTime(run: GlobalRunRecord): number {
+  const time = Date.parse(run.ranAt)
+  return Number.isNaN(time) ? 0 : time
+}
+
+function sortGlobalRunsNewestFirst(runs: GlobalRunRecord[]): GlobalRunRecord[] {
+  return runs
+    .map((run, index) => ({ run, index }))
+    .sort((a, b) => {
+      const diff = globalRunTime(b.run) - globalRunTime(a.run)
+      if (diff !== 0) return diff
+      return a.index - b.index
+    })
+    .map((item) => item.run)
+}
+
+function normalizeGlobalRunList(input: unknown): GlobalRunRecord[] {
+  let list: unknown[] = []
+  if (Array.isArray(input)) list = input
+  else if (isRecord(input) && Array.isArray(input.runs)) list = input.runs
+  else return []
+  const normalized = list
+    .map((item) => normalizeGlobalRunRecord(item))
+    .filter((item): item is GlobalRunRecord => item !== null)
+  return sortGlobalRunsNewestFirst(normalized).slice(0, MAX_GLOBAL_RUNS)
+}
+
+export function loadGlobalRuns(root?: string): GlobalRunRecord[] {
+  return normalizeGlobalRunList(readJsonFile(globalRunsFilePath(root)))
+}
+
+export function saveGlobalRuns(runs: GlobalRunRecord[], root?: string): GlobalRunRecord[] {
+  const normalized = normalizeGlobalRunList(runs)
+  writeJsonAtomic(globalRunsFilePath(root), normalized)
+  return normalized
+}
+
+function newGlobalRunId(existingIds: Set<string>): string {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const id = `run_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`
+    if (!existingIds.has(id)) return id
+  }
+  return `run_${crypto.randomUUID()}`
+}
+
+export function appendGlobalRun(
+  record: Omit<GlobalRunRecord, 'id'> & { id?: string },
+  options?: { root?: string }
+): GlobalRunRecord {
+  const normalized = normalizeGlobalRunRecord(record)
+  if (!normalized) {
+    throw new MemoryError('INVALID_INPUT', 'Global run record requires ranAt and projectId.')
+  }
+  const rootDir = resolveRoot(options?.root)
+  const existing = loadGlobalRuns(rootDir)
+  const withId: GlobalRunRecord = normalized.id
+    ? normalized
+    : { ...normalized, id: newGlobalRunId(new Set(existing.map((item) => item.id))) }
+  const next = sortGlobalRunsNewestFirst([withId, ...existing]).slice(0, MAX_GLOBAL_RUNS)
+  writeJsonAtomic(globalRunsFilePath(rootDir), next)
+  return withId
+}
+
+// ---------------------------------------------------------------------------
+// Git
+// ---------------------------------------------------------------------------
+
+function gitText(dir: string, args: string[]): string {
+  return execFileSync('git', ['-C', dir, ...args], {
+    encoding: 'utf8',
+    timeout: GIT_TIMEOUT_MS,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    maxBuffer: 32 * 1024 * 1024
+  }) as string
+}
+
+function gitBytes(dir: string, args: string[]): Buffer {
+  return execFileSync('git', ['-C', dir, ...args], {
+    timeout: GIT_TIMEOUT_MS,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    maxBuffer: 32 * 1024 * 1024
+  }) as Buffer
+}
+
+function errorStatus(error: unknown): number | null {
+  if (isRecord(error)) {
+    const status = error.status
+    if (typeof status === 'number') return status
+  }
+  return null
+}
+
+function ensureGitignore(dir: string): void {
+  const file = path.join(dir, '.gitignore')
+  if (fs.existsSync(file)) {
+    const existing = readTextFile(file) ?? ''
+    const lines = existing.split(/\r?\n/).map((line) => line.trim())
+    if (lines.includes('watermark.json') || lines.includes('/watermark.json')) return
+    const next = existing.length > 0
+      ? `${existing.replace(/\n*$/, '\n')}watermark.json\n`
+      : 'watermark.json\n'
+    atomicWrite(file, next, 0o644)
+    return
+  }
+  atomicWrite(file, 'watermark.json\n', 0o644)
+}
+
+function prepareGit(projectId: string, root?: string): string | null {
+  const dir = getProjectDir(projectId, root)
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    if (!fs.existsSync(path.join(dir, '.git'))) {
+      gitText(dir, ['init', '-q'])
+      gitText(dir, ['config', 'user.name', 'Project Memory'])
+      gitText(dir, ['config', 'user.email', 'project-memory@local'])
+      gitText(dir, ['config', 'commit.gpgsign', 'false'])
+    }
+    ensureGitignore(dir)
+    return dir
+  } catch {
+    return null
+  }
+}
+
+export function initGit(projectId: string, root?: string): boolean {
+  try {
+    return prepareGit(projectId, root) !== null
+  } catch {
+    return false
+  }
+}
+
+export function commitProject(projectId: string, message: string, root?: string): string | null {
+  try {
+    const dir = prepareGit(projectId, root)
+    if (!dir) return null
+    gitText(dir, ['add', '-A'])
+    let staged = false
+    try {
+      gitText(dir, ['diff', '--cached', '--quiet'])
+    } catch (error) {
+      if (errorStatus(error) === 1) staged = true
+      else return null
+    }
+    if (!staged) return null
+    const subject = typeof message === 'string' && message.trim() ? message.trim() : 'mem: update'
+    gitText(dir, [...GIT_IDENTITY_ARGS, 'commit', '--no-verify', '-m', subject])
+    const sha = gitText(dir, ['rev-parse', 'HEAD']).trim()
+    return sha || null
+  } catch {
+    return null
+  }
+}
+
+function clampHistoryLimit(limit: unknown): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) return 20
+  return Math.min(100, Math.max(1, Math.trunc(limit)))
+}
+
+export function getHistory(projectId: string, limit = 20, root?: string): GitCommitInfo[] {
+  const dir = getProjectDir(projectId, root)
+  if (!fs.existsSync(path.join(dir, '.git'))) return []
+  const count = clampHistoryLimit(limit)
+  let output = ''
+  try {
+    output = gitText(dir, ['log', '-n', String(count), '--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1e'])
+  } catch {
+    return []
+  }
+  const commits: GitCommitInfo[] = []
+  for (const rawRecord of output.split('\x1e')) {
+    const record = rawRecord.replace(/^\r?\n+/, '').trim()
+    if (!record) continue
+    const fields = record.split('\x1f')
+    if (fields.length < 5) continue
+    commits.push({
+      sha: fields[0],
+      shortSha: fields[1],
+      author: fields[2],
+      date: fields[3],
+      subject: fields.slice(4).join('\x1f')
+    })
+  }
+  return commits
+}
+
+function resolveExistingCommit(dir: string, sha: string): { full: string; short: string } {
+  if (typeof sha !== 'string' || !COMMIT_SHA_RE.test(sha)) {
+    throw new MemoryError('INVALID_COMMIT', 'Invalid commit reference.')
+  }
+  const ref = sha.toLowerCase()
+  let full = ''
+  try {
+    full = gitText(dir, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).trim()
+  } catch {
+    full = ''
+  }
+  if (!/^[0-9a-f]{40}$/.test(full)) {
+    throw new MemoryError('INVALID_COMMIT', `Unknown commit: ${sha}`)
+  }
+  let short = ''
+  try {
+    short = gitText(dir, ['rev-parse', '--short', full]).trim()
+  } catch {
+    short = ''
+  }
+  return { full, short: short || full.slice(0, 7) }
+}
+
+export function getCommitDiff(projectId: string, sha: string, root?: string): CommitDiffInfo {
+  if (typeof sha !== 'string' || !COMMIT_SHA_RE.test(sha)) {
+    throw new MemoryError('INVALID_COMMIT', 'Invalid commit reference.')
+  }
+  const dir = getProjectDir(projectId, root)
+  if (!fs.existsSync(path.join(dir, '.git'))) {
+    throw new MemoryError('INVALID_COMMIT', 'Invalid commit reference.')
+  }
+  const ready = prepareGit(projectId, root)
+  if (!ready) throw new MemoryError('INVALID_COMMIT', 'Git history is unavailable.')
+  const target = resolveExistingCommit(dir, sha)
+  try {
+    const meta = gitText(dir, ['show', '-s', '--format=%s%x1f%aI', target.full])
+    const separator = meta.indexOf('\x1f')
+    let subject = ''
+    let date = ''
+    if (separator >= 0) {
+      subject = meta.slice(0, separator).replace(/\r?\n$/, '')
+      date = meta.slice(separator + 1).trim()
+    } else {
+      subject = meta.trim()
+    }
+    const stat = gitText(dir, ['show', '--stat', '--format=', '--no-color', target.full]).trim()
+    let diff = gitText(dir, ['show', '--format=', '--no-color', '--patch', target.full])
+    if (diff.length > MAX_DIFF_CHARS) diff = diff.slice(0, MAX_DIFF_CHARS)
+    return {
+      sha: target.full,
+      shortSha: target.short,
+      subject,
+      date,
+      stat,
+      diff
+    }
+  } catch (error) {
+    if (error instanceof MemoryError) throw error
+    throw new MemoryError('INVALID_COMMIT', `Unable to read commit: ${sha}`)
+  }
+}
+
+function isSafeRelativeGitPath(filePath: unknown): filePath is string {
+  if (typeof filePath !== 'string' || !filePath) return false
+  if (filePath.startsWith('/') || filePath.includes('\\') || filePath.includes('\0')) return false
+  const segments = filePath.split('/')
+  if (segments.length === 0) return false
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..') return false
+  }
+  return segments[0] !== '.git'
+}
+
+function listTreeFiles(dir: string, treeish: string): string[] {
+  let output: string
+  try {
+    output = gitText(dir, ['ls-tree', '-r', '-z', '--name-only', treeish])
+  } catch {
+    return []
+  }
+  return output
+    .split('\0')
+    .filter((name) => name.length > 0)
+    .filter((name) => isSafeRelativeGitPath(name))
+}
+
+function listHeadFiles(dir: string): string[] {
+  try {
+    return listTreeFiles(dir, 'HEAD')
+  } catch {
+    return []
+  }
+}
+
+function resolveInsideDir(dir: string, relativePath: string): string | null {
+  const resolved = path.resolve(dir, relativePath)
+  const root = path.resolve(dir)
+  if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) return null
+  return resolved
+}
+
+export function rollbackToCommit(
+  projectId: string,
+  sha: string,
+  options?: { root?: string }
+): { commit: string; restoredFiles: string[] } {
+  if (typeof sha !== 'string' || !COMMIT_SHA_RE.test(sha)) {
+    throw new MemoryError('INVALID_COMMIT', 'Invalid commit reference.')
+  }
+  const dir = getProjectDir(projectId, options?.root)
+  if (!fs.existsSync(path.join(dir, '.git'))) {
+    throw new MemoryError('INVALID_COMMIT', 'Invalid commit reference.')
+  }
+  const ready = prepareGit(projectId, options?.root)
+  if (!ready) throw new MemoryError('INVALID_COMMIT', 'Git history is unavailable.')
+  const target = resolveExistingCommit(ready, sha)
+  const targetFiles = listTreeFiles(ready, target.full)
+  const headFiles = listHeadFiles(ready)
+  const targetSet = new Set(targetFiles)
+  const restoredFiles: string[] = []
+
+  try {
+    for (const file of targetFiles) {
+      if (file === 'watermark.json') continue
+      const absolute = resolveInsideDir(ready, file)
+      if (!absolute) continue
+      const bytes = gitBytes(ready, ['show', `${target.full}:${file}`])
+      atomicWrite(absolute, bytes)
+      restoredFiles.push(file)
+    }
+    for (const file of headFiles) {
+      if (targetSet.has(file)) continue
+      if (file === 'watermark.json') continue
+      const absolute = resolveInsideDir(ready, file)
+      if (!absolute) continue
+      try {
+        fs.rmSync(absolute, { force: true })
+      } catch {
+        // ignore missing/already removed files
+      }
+    }
+    ensureGitignore(ready)
+    gitText(ready, ['add', '-A'])
+    gitText(ready, [
+      ...GIT_IDENTITY_ARGS,
+      'commit',
+      '--allow-empty',
+      '--no-verify',
+      '-m',
+      `rollback: restore to ${target.short}`
+    ])
+    const newSha = gitText(ready, ['rev-parse', 'HEAD']).trim()
+    if (!newSha) throw new MemoryError('INVALID_COMMIT', 'Rollback commit failed.')
+    return { commit: newSha, restoredFiles }
+  } catch (error) {
+    if (error instanceof MemoryError) throw error
+    throw new MemoryError('INVALID_COMMIT', `Unable to rollback to commit: ${sha}`)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Prompt block
+// ---------------------------------------------------------------------------
+
+function stripIndexComments(content: string): string {
+  const lines = content.split(/\r?\n/)
+  const kept = lines.filter((line) => {
+    const trimmed = line.trim()
+    return (
+      !trimmed.startsWith('<!-- project-memory:index:start') &&
+      !trimmed.startsWith('<!-- project-memory:index:end')
+    )
+  })
+  return kept.join('\n').trim()
+}
+
+function escapeXmlAttribute(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+export interface PromptBlockOptions {
+  language?: string | null
+  env?: Record<string, string | undefined>
+}
+
+function toLanguageSetting(language?: string | null): LanguageSetting {
+  const raw = typeof language === 'string' ? language.trim().toLowerCase() : ''
+  if (!raw || raw === 'auto') return 'auto'
+  if (raw === 'cn' || raw === 'zh' || raw === 'zh-hans' || raw === 'zh-cn' || raw === 'zh_cn') {
+    return 'zh-CN'
+  }
+  if (raw === 'en' || raw.startsWith('en-') || raw.startsWith('en_')) return 'en'
+  return 'auto'
+}
+
+export function resolvePromptBlockLocale(options?: PromptBlockOptions): ResolvedLocale {
+  const env = options?.env ?? process.env
+  const hints: LocaleHints = { env }
+  if (typeof env.ORCA_LOCALE === 'string' && env.ORCA_LOCALE.trim()) {
+    hints.orcaLocale = env.ORCA_LOCALE
+  }
+  return resolveLocale(toLanguageSetting(options?.language), hints)
+}
+
+function promptBlockGuidance(locale: ResolvedLocale, cliPath: string, projectPath: string): string[] {
+  if (locale === 'zh-CN') {
+    return [
+      '## 开工先查',
+      '- 先看上方项目记忆索引（MEMORY.md）；需要查看完整索引时运行：',
+      `  node ${cliPath} index --project "${projectPath}"`,
+      '- 遇到相关主题，用以下命令读取详情（slug 取自上方的 `slug`）：',
+      `  node ${cliPath} read --project "${projectPath}" --slug <slug>`,
+      '- 历史记忆与最新代码冲突时，以代码为准。',
+      '',
+      '## 收口实时记',
+      '- 发 worker_done 前自查一次：仅当本轮产生了「后续 Worker 不知道就会写错代码、踩环境坑或报假 Bug」的长期规则、权威坐标或短期发版技术门禁时，才运行下方命令实时落盘：',
+      `  node ${cliPath} save --project "${projectPath}" --title "<标题>" --category <reference|convention|temp> --description "<一句话摘要>" --why "<为什么>" --how "<怎么应用>" [--expires <ISO>]`,
+      '- 严禁写入验收战报、/tmp/ 临时待办、瞬时环境状态或密钥；没有就不写。'
+    ]
+  }
+  return [
+    '## Check before starting',
+    '- Start with the project memory index above (MEMORY.md); to view the full index, run:',
+    `  node ${cliPath} index --project "${projectPath}"`,
+    '- When a topic looks relevant, read it with:',
+    `  node ${cliPath} read --project "${projectPath}" --slug <slug>`,
+    '- If stored memories conflict with the latest code, follow the code.',
+    '',
+    '## Record before finishing',
+    '- Before sending worker_done, check once: only when this run produced a durable rule, authoritative location, or short-term release gate that a future Worker must know to avoid writing wrong code, hitting environment pitfalls, or reporting false bugs, save it immediately with:',
+    `  node ${cliPath} save --project "${projectPath}" --title "<title>" --category <reference|convention|temp> --description "<one line>" --why "<why>" --how "<how>" [--expires <ISO>]`,
+    '- Never write acceptance reports, /tmp/ scratch todos, transient environment state, or secrets; if nothing qualifies, write nothing.'
+  ]
+}
+
+export function buildPromptBlock(
+  projectId: string,
+  root?: string,
+  options?: PromptBlockOptions
+): string {
+  const rootDir = resolveRoot(root)
+  const meta = getProjectMeta(projectId, rootDir)
+  const derivedName = projectId.replace(/-[0-9a-f]{8}$/i, '') || projectId || 'project'
+  const name = meta?.name?.trim() || derivedName
+  const projectPath = meta?.path?.trim() || derivedName
+  const notes = listNotes(projectId, rootDir)
+  const nowMs = Date.now()
+  const activeCount = notes.filter((note) => !noteExpiredAt(note, nowMs)).length
+  const locale = resolvePromptBlockLocale(options)
+  let rawIndex = readIndex(projectId, rootDir)
+  if (!rawIndex.trim() && notes.length > 0) rawIndex = renderIndex(notes)
+  const stripped = stripIndexComments(rawIndex)
+  const body = stripped || (locale === 'zh-CN' ? '（暂无记忆）' : '(no memories yet)')
+  const cliPath = path.join(rootDir, 'bin', 'pmem.mjs')
+  const lines = [
+    `<project-memory-index project="${escapeXmlAttribute(name)}" path="${escapeXmlAttribute(projectPath)}" notes="${activeCount}">`,
+    body,
+    '',
+    ...promptBlockGuidance(locale, cliPath, projectPath),
+    '</project-memory-index>'
+  ]
+  return lines.join('\n')
+}

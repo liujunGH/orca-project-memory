@@ -1,0 +1,191 @@
+# Agent 操作与维护指南（Project Memory）
+
+本指南面向在 Orca 中协助用户运维 **Project Memory** 插件的协调 Agent、项目 Bot 及开发/验收 Worker。全篇不依赖任何 MCP 常驻进程，也不写入全局 `~/.agents/skills/` 或业务仓库 `AGENTS.md`，对其他自带记忆系统的外部工具保持零干扰。
+
+---
+
+## 1. 角色分工与记忆边界
+
+| 角色 | 负责内容 | 严禁越界 |
+|---|---|---|
+| **协调 Agent（插件运维）** | 配置全局/项目参数、检查异步运行与 Token 账单、预览/审阅离线提炼、查看 Git Diff 与回滚、调优规则、为项目 Bot 接入规范 | 不直接修改业务仓库代码；不把个人协作偏好混进项目记忆；不泄露密钥 |
+| **项目 Bot** | 自身 `MEMORY.md` 仅存用户个人协作偏好；派发新 Worker 时在 `--spec` 附带项目记忆读写指引 | 不把单次任务流水账写入项目记忆 |
+| **开发 / 验收 Worker** | 开工前扫项目记忆索引按需 `read`；发 `worker_done` 前按「防错价值」门槛调用 `pmem.mjs save` 实时落盘 | 历史记忆与最新代码冲突时以代码为准；不写验收战报、`/tmp/` 待办或凭据 |
+| **只读盲审 / 质检 Worker** | 开工前只读查索引避开已拍板非缺陷口径 | 严禁写入或修改项目记忆 |
+
+---
+
+## 2. 存储结构（仓库外，零 Git 污染）
+
+默认根目录为 `~/.orca/project-memory/`（支持环境变量 `ORCA_PROJECT_MEMORY_HOME` 覆盖）：
+
+```text
+~/.orca/project-memory/
+├── config.json                # 全局默认配置（执行引擎、默认调度、全局规则）
+├── secrets.json               # 脱敏受限存储的 API 密钥（0600，绝不输出或入库）
+├── runs.json                  # 跨项目全局异步运行与 Token 消耗账单（最近 200 条）
+├── bin/pmem.mjs               # 零依赖一次性 CLI（用完即退，非 MCP 常驻进程）
+└── <projectId>/               # 按项目隔离（自带独立 .git 版本库）
+    ├── project.json           # 单项目开关与模型/调度/规则覆写
+    ├── MEMORY.md              # 自动生成的精简索引（≤50 条，勿手工编辑）
+    ├── topics/<slug>.md       # 单主题笔记（≤3KB，含 Why / How to apply）
+    ├── rejected.json          # 拒绝名单（离线整理永不重提）
+    └── watermark.json         # 增量采集水位线（被本地 .git 忽略）
+```
+
+---
+
+## 3. Bot 与 Worker 日常读写（`pmem.mjs` CLI）
+
+`pmem.mjs` 由插件自动同步至 `~/.orca/project-memory/bin/pmem.mjs`，所有 Agent/Worker 均可直接调用（零常驻进程）：
+
+```bash
+# 1) 查看项目记忆索引（开工先查）
+node ~/.orca/project-memory/bin/pmem.mjs index --project '<repo-path>'
+
+# 2) 按需读取单条主题详情
+node ~/.orca/project-memory/bin/pmem.mjs read --project '<repo-path>' --slug '<slug>'
+
+# 3) 实时写入或原地更新一条高价值记忆（自动校验脱敏、重建索引并 git commit）
+node ~/.orca/project-memory/bin/pmem.mjs save \
+  --project '<repo-path>' \
+  --title '<简短明确标题>' \
+  --category '<reference|convention|temp>' \
+  --description '<一句话摘要>' \
+  --why '<为什么重要/不遵守会踩什么坑>' \
+  --how '<后续 Worker 具体怎么应用或检查>' \
+  [--slug '<semantic-kebab-slug>'] \
+  [--expires '<ISO-8601，仅 temp 必填>']
+
+# 4) 生成带索引与门槛指引的提示词块（支持 --lang zh-CN|en|auto）
+node ~/.orca/project-memory/bin/pmem.mjs prompt-block --project '<repo-path>' --lang zh-CN
+
+# 5) 清理已到期的 temp 临时记忆
+node ~/.orca/project-memory/bin/pmem.mjs sweep --project '<repo-path>' --json
+```
+
+### 3.1 写入准入门槛（防错价值原则）
+
+- **允许写入（3 类）**：
+  - `reference`（稳定事实）：架构边界、权威文件/配置/文档/表坐标、构建与验证命令、非显而易见的接口契约。
+  - `convention`（团队约定）：分支合并方向、业务口径与已拍板“不算缺陷”的边界、反复踩过的环境/工具坑。
+  - `temp`（临时技术门禁）：短期影响代码或发版的明确前置约束（如某版本上线前需先执行的 DDL/配置切换），**必须带 `expiresAt`**。
+- **严禁写入**：
+  - 任何 API Key、Token、密码、Cookie、私钥或带凭据的连接串；
+  - 单次验收战报与统计数字、`/tmp/` 临时报告路径、一次性项目管理待办清单；
+  - 瞬时环境运行状态快照（如“某服务当前停用”“某环境目前无表”）；
+  - 一次性探针/调试实验，或随手在代码里能搜到的易变实现细节。
+
+---
+
+## 4. 协调 Agent 维护插件（RPC 与运维命令）
+
+当插件以开发模式加载（`local.project-memory`）时，协调 Agent 可直接通过 `orca plugin dev request <plugin-key> <method> --data '<json>' --json` 运维所有配置与账单（正式安装版建议在 Orca 侧栏面板操作，或通过 `pmem.mjs` 读写笔记）：
+
+### 4.1 查看全局与项目状态
+```bash
+# 查看已发现项目、全局配置与默认项目详情
+orca plugin dev request local.project-memory pm.overview --json
+
+# 查看指定项目详情（笔记、覆盖项、Git 历史、拒绝名单）
+orca plugin dev request local.project-memory pm.getProject \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>"}' --json
+```
+
+### 4.2 探测模型与配置全局默认（全局视角）
+```bash
+# 探测本机 OpenAI 兼容网关（如本地代理或 Ollama）的可用模型
+orca plugin dev request local.project-memory pm.probeModels \
+  --data '{"baseUrl":"http://127.0.0.1:<port>/v1"}' --json
+
+# 探测本机兼容的 Agent CLI（如 kimi / codex / opencode）
+orca plugin dev request local.project-memory pm.discoverAgents --json
+
+# 配置全局默认执行引擎与定时调度（示例：每天 03:30，休眠漏跑后补跑）
+orca plugin dev request local.project-memory pm.saveGlobalSettings \
+  --data '{"execution":{"mode":"openai-http","baseUrl":"http://127.0.0.1:<port>/v1","model":"<model-id>"},"schedule":{"enabled":true,"frequency":"daily","timeOfDay":"03:30","missedRunPolicy":"catch-up"}}' --json
+```
+
+### 4.3 开启单项目定时与项目级覆写（项目视角）
+```bash
+# 开启某项目的定时整理（继承全局频率与模型）
+orca plugin dev request local.project-memory pm.saveProjectSettings \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","patch":{"enabled":true}}' --json
+
+# 为低频项目单独覆写为每周日 03:30（传 null 即恢复继承全局）
+orca plugin dev request local.project-memory pm.saveProjectSettings \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","patch":{"enabled":true,"scheduleOverride":{"enabled":true,"frequency":"weekly","weekday":0,"timeOfDay":"03:30","missedRunPolicy":"catch-up"}}}' --json
+```
+
+### 4.4 检查异步运行记录、调度状态与 Token 消耗
+```bash
+# 查询近 7 天跨项目统计、下次预计运行时间、按项目消耗与详细流水（range: today | 7d | all）
+orca plugin dev request local.project-memory pm.runs \
+  --data '{"range":"7d"}' --json
+
+# 按指定项目与触发源筛选（trigger: all | scheduled | catch-up | manual | preview）
+orca plugin dev request local.project-memory pm.runs \
+  --data '{"range":"all","projectId":"<project-id>","trigger":"scheduled"}' --json
+```
+
+### 4.5 预览整理、选择性落盘、Git Diff 与一键回滚
+```bash
+# 1) 始终优先 Dry Run 预览（不改文件、不推进水位线）
+orca plugin dev request local.project-memory pm.consolidate \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","dryRun":true}' \
+  --timeout-ms 100000 --json
+
+# 2) 查看某次本地 Git 提交的 Diff
+orca plugin dev request local.project-memory pm.commitDiff \
+  --data '{"projectId":"<project-id>","sha":"<commit-sha>"}' --json
+
+# 3) 发现提炼不准时，安全回滚到指定历史版本（保留完整 Git 历史，不做 reset --hard）
+orca plugin dev request local.project-memory pm.rollback \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","sha":"<target-sha>"}' --json
+
+# 4) 删除某条记忆并加入拒绝名单（防止后台整理再次提炼）
+orca plugin dev request local.project-memory pm.deleteNote \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","slug":"<slug>","reject":true}' --json
+```
+
+### 4.6 调优规则提示词与排障
+```bash
+# 更新全局默认提炼规则（或传 projectId + projectRules 仅覆写单项目）
+orca plugin dev request local.project-memory pm.saveRules \
+  --data '{"globalRules":"<规则文本>"}' --json
+
+# 恢复内置默认规则
+orca plugin dev request local.project-memory pm.resetRules --data '{}' --json
+
+# 查看插件运行日志与状态
+orca plugin list
+orca plugin logs local.project-memory
+```
+
+---
+
+## 5. 给 Orca Bot 的 `SOUL.md` 标准接入片段
+
+### 5.1 开发 / 交付型项目 Bot
+在项目 Bot 的 `SOUL.md` 中加入一段（替换 `<repo-path>`）：
+
+```markdown
+- **项目共享长期记忆（Project Memory）**：Bot 自身 `MEMORY.md` 仅存个人协作偏好；项目技术规则、环境坑与发版门禁统一走 `~/.orca/project-memory/`。新开 Worker 时在 `--spec` 固定附两句：① 开工先运行 `node ~/.orca/project-memory/bin/pmem.mjs index --project '<repo-path>'` 扫一眼索引，相关主题再 `read --slug <slug>`（与最新代码冲突以代码为准）；② 发 `worker_done` 前自查——仅当本轮产生后续 Worker 不知道就会写错代码/踩环境坑/报假 Bug 的长期规则、权威坐标或带 `expiresAt` 的短期发版技术门禁时，才调 `pmem.mjs save` 实时落盘（严禁写验收战报、`/tmp/` 待办、瞬时状态或凭据），没有就不写。
+```
+
+### 5.2 纯只读盲审 / 质检 Bot
+```markdown
+- **只读参考项目记忆**：新开盲审/验收 Worker 时，在 `--spec` 附一句只读核对目标仓库项目记忆索引（`node ~/.orca/project-memory/bin/pmem.mjs index --project '<target-repo-path>'`，相关再 `read`）以避开已拍板不算缺陷的假 Bug，严禁写入修改。
+```
+
+---
+
+## 6. 推荐运维 SOP 与安全红线
+
+1. **首次开通 SOP**：配置全局执行引擎 → 用 `pm.probeModels` 验证模型可用 → 对目标项目先跑 1 次 `dryRun: true` 检查提炼质量 → 满意后再开启全局定时总开关与具体项目开关（活跃开发项目建议 `daily`，低频维护项目建议覆写 `weekly`）。
+2. **定期体检 SOP**：调用 `pm.runs` 核对定时是否按期触发、0-Token 跳过是否正常、Token 消耗有无异常暴涨；抽查最近新增笔记的 Git Diff，发现低价值条目及时「删除并加入拒绝名单」并收紧规则提示词。
+3. **安全红线**：
+   - 绝不向用户或日志输出 `secrets.json`、API Key、Token 或任何个人隐私；
+   - 修改配置或执行非预览落盘前，涉及批量变更先征得用户确认；
+   - 不要为了测试去 `disable` 其他运行中插件；
+   - 不要擅自 `git push` 插件源码仓库或推送公开版本 tag。
