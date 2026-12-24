@@ -2,8 +2,35 @@
   "manifestVersion": 2,
   "id": "project-memory",
   "name": "Project Memory",
-  "version": "1.0.0",
-  "description": "Zero-MCP per-project long-term memory for Orca: Claude-style Markdown index, Codex-style scheduled offline consolidation, customizable extraction rules, Git history & rollback.",
+  "version": "1.0.1",
+  "description": "Zero-MCP long-term memory for Orca: Claude-style Markdown index, Codex-style offline consolidation, owner-decision capture, Dry-Run review, Git diff rollback and exact token usage.",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Project Memory — 项目长期记忆：零 MCP 无常驻进程，真实面板亮暗双主题预览"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshots/01-memories.png",
+      "alt": "Project Memory 记忆页：三类分区、搜索筛选与展开的 Why / How 规则卡片",
+      "caption": "记忆：稳定事实 / 团队约定 / 临时记忆三类分区，展开 Why / How，到期倒计时与即时搜索过滤。"
+    },
+    {
+      "path": "assets/screenshots/02-consolidate-diff.png",
+      "alt": "Project Memory 整理页：Dry Run 预览勾选卡片、底部应用已选操作条与红绿 Git Diff 回滚",
+      "caption": "整理：Dry Run 逐条勾选落盘（不再调模型），展开红绿 Git Diff，一键安全回滚。"
+    },
+    {
+      "path": "assets/screenshots/03-runs-cost.png",
+      "alt": "Project Memory 运行记录与消耗页：2×2 指标卡、项目占比条、定时下次预计与异步流水",
+      "caption": "记录：真实调用 / 0-Token 跳过 / Token 消耗 / 耗时与失败，按项目占比、下次定时与异步流水。"
+    },
+    {
+      "path": "assets/screenshots/04-two-layer-settings.png",
+      "alt": "Project Memory 两层设置：左侧本项目覆写页与右侧全局默认设置页并排展示",
+      "caption": "两层边界：本项目覆写与全局默认设置分屏呈现，继承/覆写状态清晰可见。"
+    }
+  ],
   "author": {
     "name": "liujunGH",
     "url": "https://github.com/liujunGH"
