@@ -7,7 +7,7 @@ import type {
   ProjectMeta,
   ScheduleConfig
 } from './model'
-import { DEFAULT_SCHEDULE } from './scheduler'
+import { DEFAULT_REALTIME_SCHEDULE, DEFAULT_SCHEDULE } from './scheduler'
 import { buildRunsOverview } from './runs'
 
 let idCounter = 0
@@ -547,6 +547,44 @@ test('buildRunsOverview filters runs by projectId and trigger while keeping newe
   assert.deepEqual(noMatch.runs, [])
 })
 
+test('buildRunsOverview filters and counts debounce realtime runs', () => {
+  const now = new Date(2026, 11, 24, 12, 0)
+  const runs = [
+    record({
+      id: 'realtime-run',
+      trigger: 'debounce',
+      status: 'completed',
+      durationMs: 1200,
+      tokens: { prompt: 10, completion: 5, total: 15 }
+    }),
+    record({ id: 'manual-run', trigger: 'manual', durationMs: 800 })
+  ]
+  const config = makeConfig()
+  const filtered = buildRunsOverview({
+    runs,
+    config,
+    projects: [],
+    input: { range: 'all', trigger: 'debounce' },
+    now
+  })
+  assert.deepEqual(filtered.runs.map((run) => run.id), ['realtime-run'])
+  assert.equal(filtered.summary.totalRuns, 2)
+  assert.equal(filtered.summary.apiCalls, 2)
+  assert.equal(filtered.summary.skippedZeroToken, 0)
+  assert.deepEqual(filtered.summary.tokens, { prompt: 20, completion: 10, total: 30 })
+  assert.equal(filtered.byProject.length, 1)
+  assert.equal(filtered.byProject[0].runs, 2)
+
+  const invalidTrigger = buildRunsOverview({
+    runs,
+    config,
+    projects: [],
+    input: { range: 'all', trigger: 'nope' as never },
+    now
+  })
+  assert.equal(invalidTrigger.runs.length, 2)
+})
+
 test('buildRunsOverview reports normalized schedule status with enabled project count and next run', () => {
   const now = new Date(2026, 11, 24, 2, 0, 0, 0)
   const projects = [
@@ -571,6 +609,7 @@ test('buildRunsOverview reports normalized schedule status with enabled project 
     timeOfDay: '03:00',
     weekday: 1,
     missedRunPolicy: 'catch-up',
+    realtime: DEFAULT_REALTIME_SCHEDULE,
     enabledProjectCount: 3,
     nextRunAt: localIso(2026, 11, 24, 3, 0)
   })
@@ -588,6 +627,7 @@ test('buildRunsOverview reports normalized schedule status with enabled project 
     timeOfDay: '03:00',
     weekday: 1,
     missedRunPolicy: 'catch-up',
+    realtime: DEFAULT_REALTIME_SCHEDULE,
     enabledProjectCount: 0,
     nextRunAt: null
   })

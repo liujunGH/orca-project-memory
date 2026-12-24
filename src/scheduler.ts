@@ -6,21 +6,31 @@ import type {
   MissedRunPolicy,
   ProjectMeta,
   ProjectScheduleOverride,
+  RealtimeScheduleConfig,
   ScheduleConfig,
   ScheduleFrequency
 } from './model'
+
+export const DEFAULT_REALTIME_SCHEDULE: RealtimeScheduleConfig = {
+  enabled: false,
+  minItems: 3,
+  idleMinutes: 20,
+  cooldownMinutes: 30
+}
 
 export const DEFAULT_SCHEDULE: ScheduleConfig = {
   enabled: false,
   frequency: 'daily',
   timeOfDay: '03:00',
   weekday: 1,
-  missedRunPolicy: 'catch-up'
+  missedRunPolicy: 'catch-up',
+  realtime: { ...DEFAULT_REALTIME_SCHEDULE }
 }
 
 export const SCHEDULE_GRACE_MS = 15 * 60 * 1000
 
 const DEFAULT_INTERVAL_MS = 60_000
+export const DEFAULT_REALTIME_INTERVAL_MS = 2 * 60_000
 
 // Two-digit 24-hour local time, 00:00 through 23:59.
 const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/
@@ -53,6 +63,52 @@ export function parseTimeOfDay(value: string | undefined | null): { hours: numbe
   return parseValidTimeOfDay(DEFAULT_SCHEDULE.timeOfDay) ?? { hours: 0, minutes: 0 }
 }
 
+function clampedInt(value: unknown, min: number, max: number, fallback: number): number {
+  const numeric =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value)
+        : Number.NaN
+  if (!Number.isFinite(numeric)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(numeric)))
+}
+
+export function normalizeRealtimeSchedule(
+  input: Partial<RealtimeScheduleConfig> | null | undefined,
+  base?: RealtimeScheduleConfig
+): RealtimeScheduleConfig {
+  const source = (input ?? {}) as Partial<Record<keyof RealtimeScheduleConfig, unknown>>
+  const fallback = base ?? DEFAULT_REALTIME_SCHEDULE
+  const rawEnabled = source.enabled
+  const enabled =
+    rawEnabled === undefined || rawEnabled === null ? Boolean(fallback.enabled) : Boolean(rawEnabled)
+  const minItems = clampedInt(source.minItems, 1, 20, fallback.minItems)
+  const idleMinutes = clampedInt(source.idleMinutes, 5, 180, fallback.idleMinutes)
+  const cooldownMinutes = clampedInt(source.cooldownMinutes, 5, 360, fallback.cooldownMinutes)
+  return { enabled, minItems, idleMinutes, cooldownMinutes }
+}
+
+/** Normalize only the fields explicitly present in a project override, keeping inheritance intact. */
+export function normalizeRealtimeOverride(input: unknown): Partial<RealtimeScheduleConfig> | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined
+  const source = input as Record<string, unknown>
+  const out: Partial<RealtimeScheduleConfig> = {}
+  if (typeof source.enabled === 'boolean') out.enabled = source.enabled
+  const normalized = normalizeRealtimeSchedule(source as Partial<RealtimeScheduleConfig>)
+  for (const key of ['minItems', 'idleMinutes', 'cooldownMinutes'] as const) {
+    const raw = source[key]
+    const numeric =
+      typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim()
+          ? Number(raw)
+          : Number.NaN
+    if (Number.isFinite(numeric)) out[key] = normalized[key]
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 export function normalizeSchedule(
   input: Partial<ScheduleConfig> | null | undefined,
   base?: ScheduleConfig
@@ -83,7 +139,17 @@ export function normalizeSchedule(
     : DEFAULT_SCHEDULE.missedRunPolicy
   const missedRunPolicy = validMissedRunPolicy(rawPolicy) ? rawPolicy : fallbackPolicy
 
-  return { enabled, frequency, timeOfDay, weekday, missedRunPolicy }
+  const fallbackRealtime = normalizeRealtimeSchedule(
+    (fallback as ScheduleConfig).realtime,
+    DEFAULT_REALTIME_SCHEDULE
+  )
+  const rawRealtime = source.realtime
+  const realtime =
+    rawRealtime && typeof rawRealtime === 'object' && !Array.isArray(rawRealtime)
+      ? normalizeRealtimeSchedule(rawRealtime as Partial<RealtimeScheduleConfig>, fallbackRealtime)
+      : fallbackRealtime
+
+  return { enabled, frequency, timeOfDay, weekday, missedRunPolicy, realtime }
 }
 
 export function effectiveSchedule(
@@ -279,6 +345,63 @@ export function evaluateSchedule(
   return { due: true, slotAt, missed: false, reason: 'scheduled' }
 }
 
+export type RealtimeTriggerReason =
+  | 'disabled'
+  | 'no-items'
+  | 'cooldown'
+  | 'threshold'
+  | 'idle'
+  | 'waiting'
+
+export interface RealtimeTriggerInput {
+  config?:
+    | Partial<RealtimeScheduleConfig>
+    | (Partial<ScheduleConfig> & { realtime?: Partial<RealtimeScheduleConfig> })
+    | null
+  newItemCount?: number | null
+  latestItemAt?: string | number | Date | null
+  lastAutoRunAt?: string | number | Date | null
+  now?: Date | string | number
+}
+
+export interface RealtimeTriggerDecision {
+  due: boolean
+  reason: RealtimeTriggerReason
+}
+
+export function evaluateRealtimeTrigger(input: RealtimeTriggerInput): RealtimeTriggerDecision {
+  const rawConfig =
+    input?.config && typeof input.config === 'object' && !Array.isArray(input.config)
+      ? (input.config as Record<string, unknown>)
+      : {}
+  const nestedRealtime =
+    rawConfig.realtime && typeof rawConfig.realtime === 'object' && !Array.isArray(rawConfig.realtime)
+      ? (rawConfig.realtime as Partial<RealtimeScheduleConfig>)
+      : null
+  const config = normalizeRealtimeSchedule(
+    nestedRealtime ?? (rawConfig as Partial<RealtimeScheduleConfig>),
+    DEFAULT_REALTIME_SCHEDULE
+  )
+  if (!config.enabled) return { due: false, reason: 'disabled' }
+  const count =
+    typeof input?.newItemCount === 'number' && Number.isFinite(input.newItemCount)
+      ? Math.floor(input.newItemCount)
+      : 0
+  if (count <= 0) return { due: false, reason: 'no-items' }
+
+  const nowMs = resolveNowDate(input?.now).getTime()
+  const lastMs = toTimestamp(input?.lastAutoRunAt)
+  if (lastMs > 0 && nowMs - lastMs < config.cooldownMinutes * 60_000) {
+    return { due: false, reason: 'cooldown' }
+  }
+  if (count >= config.minItems) return { due: true, reason: 'threshold' }
+  const latestMs = toTimestamp(input?.latestItemAt)
+  if (latestMs > 0 && nowMs - latestMs >= config.idleMinutes * 60_000) {
+    return { due: true, reason: 'idle' }
+  }
+  return { due: false, reason: 'waiting' }
+}
+
 export interface SchedulerDeps {
   /** Current time; default () => new Date(). */
   now?: () => Date
@@ -288,6 +411,10 @@ export interface SchedulerDeps {
   getLastRunAt: (projectId: string) => Promise<string | null | undefined> | string | null | undefined
   /** Run one consolidation. Errors are caught and logged, never thrown from tick(). */
   run: (projectId: string, slotAt: Date, trigger: 'scheduled' | 'catch-up') => Promise<void>
+  /** Optional 0-token realtime probe, invoked on the same tick loop at most every realtimeIntervalMs. */
+  realtimeProbe?: (projects: ProjectMeta[], config: GlobalConfig, now: Date) => Promise<void> | void
+  /** Minimum gap between realtime probes, default 120_000 (2 minutes). */
+  realtimeIntervalMs?: number
   /** Poll interval, default 60_000. */
   intervalMs?: number
   setIntervalImpl?: (fn: () => void, ms: number) => unknown
@@ -330,6 +457,7 @@ function errorText(error: unknown): string {
 export function createScheduler(deps: SchedulerDeps): SchedulerHandle {
   const nowFn = deps.now ?? (() => new Date())
   const intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS
+  const realtimeIntervalMs = deps.realtimeIntervalMs ?? DEFAULT_REALTIME_INTERVAL_MS
   const log = deps.log ?? (() => {})
   const setIntervalFn = deps.setIntervalImpl ?? defaultSetInterval
   const clearIntervalFn = deps.clearIntervalImpl ?? defaultClearInterval
@@ -337,6 +465,7 @@ export function createScheduler(deps: SchedulerDeps): SchedulerHandle {
   // Slots already attempted per project in this process, so an unchanged lastRunAt does not
   // trigger the same slot twice. A newer slot replaces the entry.
   const attemptedSlots = new Map<string, number>()
+  let lastRealtimeProbeMs: number | null = null
 
   let running = false
   let stopped = false
@@ -362,8 +491,9 @@ export function createScheduler(deps: SchedulerDeps): SchedulerHandle {
       writeLog(`[project-memory] scheduler: loadConfig failed: ${errorText(error)}`)
       return
     }
-    if (!config || !config.schedule || !config.schedule.enabled) return
-    const globalSchedule = config.schedule
+    if (!config) return
+    const scheduleEnabled = Boolean(config.schedule && config.schedule.enabled)
+    if (!scheduleEnabled && !deps.realtimeProbe) return
     if (stopped) return
 
     let projects: ProjectMeta[] = []
@@ -375,48 +505,75 @@ export function createScheduler(deps: SchedulerDeps): SchedulerHandle {
     }
     if (!Array.isArray(projects)) return
 
-    for (const project of projects) {
-      if (stopped) return
-      if (!project || project.enabled === false) continue
-      if (project.scheduleOverride?.enabled === false) continue
+    if (scheduleEnabled) {
+      const globalSchedule = config.schedule
+      for (const project of projects) {
+        if (stopped) return
+        if (!project || project.enabled === false) continue
+        if (project.scheduleOverride?.enabled === false) continue
 
-      const schedule = effectiveSchedule(globalSchedule, project.scheduleOverride)
-      if (!schedule.enabled) continue
+        const schedule = effectiveSchedule(globalSchedule, project.scheduleOverride)
+        if (!schedule.enabled) continue
 
-      let lastRunAt: string | number | Date | null | undefined
-      try {
-        lastRunAt = await deps.getLastRunAt(project.id)
-      } catch (error) {
-        writeLog(`[project-memory] scheduler: getLastRunAt failed for ${project.id}: ${errorText(error)}`)
-        lastRunAt = null
+        let lastRunAt: string | number | Date | null | undefined
+        try {
+          lastRunAt = await deps.getLastRunAt(project.id)
+        } catch (error) {
+          writeLog(`[project-memory] scheduler: getLastRunAt failed for ${project.id}: ${errorText(error)}`)
+          lastRunAt = null
+        }
+        if (lastRunAt === null || lastRunAt === undefined) {
+          lastRunAt = project.lastConsolidatedAt ?? null
+        }
+
+        let currentNow: Date | null = null
+        try {
+          currentNow = nowFn()
+        } catch (error) {
+          writeLog(`[project-memory] scheduler: now() failed: ${errorText(error)}`)
+          return
+        }
+        if (!currentNow) return
+
+        const { due, slotAt, missed, reason } = evaluateSchedule(currentNow, schedule, lastRunAt)
+        if (!due || !slotAt) continue
+
+        const slotMs = slotAt.getTime()
+        if (attemptedSlots.get(project.id) === slotMs) continue
+        // Record before awaiting so a failure is not retried for the same slot in this process.
+        attemptedSlots.set(project.id, slotMs)
+
+        if (stopped) return
+        const trigger: 'scheduled' | 'catch-up' = missed || reason === 'catch-up' ? 'catch-up' : 'scheduled'
+        try {
+          await deps.run(project.id, slotAt, trigger)
+        } catch (error) {
+          writeLog(`[project-memory] scheduler: consolidation failed for ${project.id}: ${errorText(error)}`)
+        }
       }
-      if (lastRunAt === null || lastRunAt === undefined) {
-        lastRunAt = project.lastConsolidatedAt ?? null
-      }
+    }
 
-      let currentNow: Date | null = null
+    if (deps.realtimeProbe && !stopped) {
+      let realtimeNow: Date | null = null
       try {
-        currentNow = nowFn()
+        realtimeNow = nowFn()
       } catch (error) {
         writeLog(`[project-memory] scheduler: now() failed: ${errorText(error)}`)
         return
       }
-      if (!currentNow) return
-
-      const { due, slotAt, missed, reason } = evaluateSchedule(currentNow, schedule, lastRunAt)
-      if (!due || !slotAt) continue
-
-      const slotMs = slotAt.getTime()
-      if (attemptedSlots.get(project.id) === slotMs) continue
-      // Record before awaiting so a failure is not retried for the same slot in this process.
-      attemptedSlots.set(project.id, slotMs)
-
-      if (stopped) return
-      const trigger: 'scheduled' | 'catch-up' = missed || reason === 'catch-up' ? 'catch-up' : 'scheduled'
-      try {
-        await deps.run(project.id, slotAt, trigger)
-      } catch (error) {
-        writeLog(`[project-memory] scheduler: consolidation failed for ${project.id}: ${errorText(error)}`)
+      if (realtimeNow) {
+        const nowMs = realtimeNow.getTime()
+        if (
+          lastRealtimeProbeMs === null ||
+          nowMs - lastRealtimeProbeMs >= realtimeIntervalMs
+        ) {
+          lastRealtimeProbeMs = nowMs
+          try {
+            await deps.realtimeProbe(projects, config, realtimeNow)
+          } catch (error) {
+            writeLog(`[project-memory] scheduler: realtime probe failed: ${errorText(error)}`)
+          }
+        }
       }
     }
   }

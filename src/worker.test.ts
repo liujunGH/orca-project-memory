@@ -17,6 +17,7 @@ import {
   saveConfig
 } from './store'
 import { DEFAULT_EXTRACTION_RULES } from './rules'
+import { DEFAULT_REALTIME_SCHEDULE } from './scheduler'
 
 interface TempEnv {
   root: string
@@ -388,6 +389,11 @@ test('manages projects, memories, keys, rules, git history and commands', async 
     assert.ok(
       prompt.block.includes(
         `  node ${path.join(env.root, 'bin', 'pmem.mjs')} save --project "${normalizedProject}" --title "<标题>"`
+      )
+    )
+    assert.ok(
+      prompt.block.includes(
+        `  node ${path.join(env.root, 'bin', 'pmem.mjs')} search --project "${normalizedProject}" --query "<关键词>"`
       )
     )
     assert.equal(prompt.block.includes('~/'), false)
@@ -1005,6 +1011,7 @@ test('pm.runs aggregates the shared runs.json and applies range, project and tri
       timeOfDay: '03:00',
       weekday: 1,
       missedRunPolicy: 'catch-up',
+      realtime: DEFAULT_REALTIME_SCHEDULE,
       enabledProjectCount: 0,
       nextRunAt: null
     })
@@ -1150,7 +1157,8 @@ test('pm.overview and pm.getProject expose effective summaries that inherit or o
           frequency: 'weekly',
           timeOfDay: '04:30',
           weekday: 5,
-          missedRunPolicy: 'skip'
+          missedRunPolicy: 'skip',
+          realtime: DEFAULT_REALTIME_SCHEDULE
         }
       },
       rules: { inherited: true, hasOverride: false }
@@ -1189,7 +1197,8 @@ test('pm.overview and pm.getProject expose effective summaries that inherit or o
           frequency: 'daily',
           timeOfDay: '06:00',
           weekday: 5,
-          missedRunPolicy: 'skip'
+          missedRunPolicy: 'skip',
+          realtime: DEFAULT_REALTIME_SCHEDULE
         }
       },
       rules: { inherited: false, hasOverride: true }
@@ -1487,6 +1496,218 @@ test('pm.consolidate collects linked Bot owner decisions from the session DB', a
   } finally {
     await worker.deactivate()
     await new Promise<void>((resolve) => server.close(() => resolve()))
+    env.cleanup()
+  }
+})
+
+function createRealtimeOrcaDb(dbPath: string, projectPath: string): void {
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, task_title TEXT, display_name TEXT, spec TEXT NOT NULL, status TEXT NOT NULL,
+      result TEXT, created_at TEXT, completed_at TEXT
+    );
+    CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT, completed_at TEXT);
+    CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, state TEXT, worktree_id TEXT);
+    CREATE TABLE messages (
+      id TEXT, from_handle TEXT, to_handle TEXT, subject TEXT, body TEXT, type TEXT, payload TEXT, created_at TEXT
+    );
+  `)
+  db.prepare('INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+    'task_realtime_1',
+    'Realtime probe task',
+    'Realtime probe task',
+    'Implement a deterministic realtime debounce probe for Project Memory.',
+    'completed',
+    'Completed the realtime probe task and verified its behavior.',
+    '2026-12-24 01:00:00',
+    '2026-12-24 01:30:00'
+  )
+  db.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?)').run(
+    'ctx_realtime_1',
+    'task_realtime_1',
+    'completed',
+    '2026-12-24 01:30:00'
+  )
+  db.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+    'ctx_realtime_1',
+    'succeeded',
+    projectPath
+  )
+  db.close()
+}
+
+test('realtime probe does not spam runs.json when idle and writes debounce runs when threshold is met', async () => {
+  // Idle project: the 0-token probe finds nothing and must not append a skipped run.
+  {
+    const env = makeTempEnv()
+    saveConfig(
+      {
+        execution: {
+          mode: 'openai-http',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          model: 'demo-model',
+          agent: 'kimi',
+          timeoutMs: 30_000
+        },
+        schedule: {
+          enabled: false,
+          frequency: 'daily',
+          timeOfDay: '03:00',
+          weekday: 1,
+          missedRunPolicy: 'catch-up',
+          realtime: { enabled: true, minItems: 1, idleMinutes: 20, cooldownMinutes: 30 }
+        }
+      },
+      env.root
+    )
+    ensureProject({ path: env.projectPath, name: 'Realtime Repo', enabled: true }, env.root)
+    const host = mockHost({ results: projectResults(env) })
+    const worker = await mountWorker(main, { host })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      assert.deepEqual(loadGlobalRuns(env.root), [])
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+      env.cleanup()
+    }
+  }
+
+  // One new item with threshold 1 triggers a debounce consolidation and records it.
+  {
+    const env = makeTempEnv()
+    const base = path.dirname(env.root)
+    const orcaDbPath = path.join(base, 'realtime-orchestration.db')
+    createRealtimeOrcaDb(orcaDbPath, env.projectPath)
+    process.env.ORCA_PROJECT_MEMORY_ORCA_DB = orcaDbPath
+
+    const requests: string[] = []
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (chunk) => {
+        body += chunk
+      })
+      req.on('end', () => {
+        if (req.url === '/v1/chat/completions') {
+          requests.push(body)
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              id: 'chatcmpl-realtime',
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: 'assistant',
+                    content: JSON.stringify({ actions: [], summary: 'Realtime debounce run.' })
+                  },
+                  finish_reason: 'stop'
+                }
+              ],
+              usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 }
+            })
+          )
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    const port = typeof address === 'object' && address ? address.port : 0
+    const baseUrl = `http://127.0.0.1:${port}/v1`
+
+    saveConfig(
+      {
+        execution: {
+          mode: 'openai-http',
+          baseUrl,
+          model: 'demo-model',
+          agent: 'kimi',
+          timeoutMs: 30_000
+        },
+        schedule: {
+          enabled: false,
+          frequency: 'daily',
+          timeOfDay: '03:00',
+          weekday: 1,
+          missedRunPolicy: 'catch-up',
+          realtime: { enabled: true, minItems: 1, idleMinutes: 20, cooldownMinutes: 30 }
+        }
+      },
+      env.root
+    )
+    const stored = ensureProject({ path: env.projectPath, name: 'Realtime Repo', enabled: true }, env.root)
+    const host = mockHost({ results: projectResults(env) })
+    const worker = await mountWorker(main, { host })
+    try {
+      let runs = loadGlobalRuns(env.root)
+      const deadline = Date.now() + 5000
+      while (runs.length === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25))
+        runs = loadGlobalRuns(env.root)
+      }
+      assert.equal(runs.length, 1)
+      assert.equal(runs[0].projectId, stored.id)
+      assert.equal(runs[0].projectName, 'Realtime Repo')
+      assert.equal(runs[0].trigger, 'debounce')
+      assert.equal(runs[0].status, 'completed')
+      assert.equal(runs[0].summary, 'Realtime debounce run.')
+      assert.equal(requests.length, 1)
+      assert.match(requests[0], /Realtime probe task/)
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      env.cleanup()
+    }
+  }
+})
+
+test('pm.saveGlobalSettings and project schedule overrides normalize realtime settings', async () => {
+  const env = makeTempEnv()
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const expectedId = projectIdFor(normalizeRepoPath(env.projectPath))
+    const overview = await worker.request('pm.saveGlobalSettings', {
+      schedule: {
+        realtime: { enabled: true, minItems: 99, idleMinutes: 1, cooldownMinutes: 999 }
+      }
+    })
+    assert.deepEqual(overview.config.schedule.realtime, {
+      enabled: true,
+      minItems: 20,
+      idleMinutes: 5,
+      cooldownMinutes: 360
+    })
+
+    const detail = await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: {
+        scheduleOverride: {
+          realtime: { enabled: false, minItems: 4 }
+        }
+      }
+    })
+    assert.deepEqual(detail.project.scheduleOverride?.realtime, {
+      enabled: false,
+      minItems: 4
+    })
+    assert.equal(detail.effective.schedule.inherited, false)
+    assert.deepEqual(detail.effective.schedule.schedule.realtime, {
+      enabled: false,
+      minItems: 4,
+      idleMinutes: 5,
+      cooldownMinutes: 360
+    })
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
     env.cleanup()
   }
 })

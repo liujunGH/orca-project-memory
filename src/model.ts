@@ -11,6 +11,13 @@ export type ScheduleFrequency = 'daily' | 'every-2-days' | 'weekly'
 
 export type MissedRunPolicy = 'catch-up' | 'skip'
 
+export interface RealtimeScheduleConfig {
+  enabled: boolean
+  minItems: number
+  idleMinutes: number
+  cooldownMinutes: number
+}
+
 export interface ScheduleConfig {
   enabled: boolean
   frequency: ScheduleFrequency
@@ -19,6 +26,7 @@ export interface ScheduleConfig {
   /** 0 (Sunday) through 6 (Saturday); used by `weekly`. */
   weekday: number
   missedRunPolicy: MissedRunPolicy
+  realtime?: RealtimeScheduleConfig
 }
 
 export interface ExecutionConfig {
@@ -59,6 +67,7 @@ export interface ProjectScheduleOverride {
   timeOfDay?: string
   weekday?: number
   missedRunPolicy?: MissedRunPolicy
+  realtime?: Partial<RealtimeScheduleConfig>
 }
 
 export interface ProjectMeta {
@@ -128,7 +137,9 @@ export interface TokenUsage {
 // ---------------------------------------------------------------------------
 // Global run history (cross-project runs.json) and effective project summaries
 
-export type GlobalRunTrigger = 'scheduled' | 'catch-up' | 'manual' | 'preview'
+export type GlobalRunTrigger = 'scheduled' | 'catch-up' | 'debounce' | 'manual' | 'preview'
+
+export type RunTrigger = GlobalRunTrigger
 
 export type GlobalRunStatus = 'completed' | 'skipped' | 'preview' | 'error'
 
@@ -277,7 +288,7 @@ export interface CommitDiffInfo {
 
 export interface CollectedItem {
   id: string
-  source: 'orca' | 'kimi' | 'bot-chat'
+  source: 'orca' | 'kimi' | 'bot-chat' | 'project-chat'
   kind: 'task' | 'session' | 'turn'
   title: string
   /** First 400 characters of the Orca task spec. */

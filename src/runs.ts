@@ -26,7 +26,13 @@ function isValidRange(value: unknown): value is RunsRange {
 }
 
 function isValidTrigger(value: unknown): value is GlobalRunTrigger {
-  return value === 'scheduled' || value === 'catch-up' || value === 'manual' || value === 'preview'
+  return (
+    value === 'scheduled' ||
+    value === 'catch-up' ||
+    value === 'debounce' ||
+    value === 'manual' ||
+    value === 'preview'
+  )
 }
 
 function runTimestamp(run: GlobalRunRecord): number | null {

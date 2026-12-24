@@ -11,13 +11,19 @@ export const CATEGORY_FILTERS = ['all', 'reference', 'convention', 'temp']
 export const TABS = ['memories', 'consolidate', 'project']
 export const VIEWS = ['project', 'runs', 'global-settings']
 export const RUN_RANGES = ['today', '7d', 'all']
-export const RUN_TRIGGERS = ['all', 'scheduled', 'catch-up', 'manual', 'preview']
+export const RUN_TRIGGERS = ['all', 'scheduled', 'catch-up', 'debounce', 'manual', 'preview']
 export const RUN_STATUSES = ['completed', 'skipped', 'preview', 'error']
 export const FREQUENCIES = ['daily', 'every-2-days', 'weekly']
 export const WEEKDAYS = [0, 1, 2, 3, 4, 5, 6]
 export const MISSED_POLICIES = ['catch-up', 'skip']
 export const EXECUTION_MODES = ['openai-http', 'agent-cli']
 export const LANGUAGE_SETTINGS = ['auto', 'zh-CN', 'en']
+export const DEFAULT_REALTIME_SCHEDULE = {
+  enabled: false,
+  minItems: 3,
+  idleMinutes: 20,
+  cooldownMinutes: 30
+}
 
 // ---------------------------------------------------------------------------------------------
 // Dictionaries
@@ -388,6 +394,15 @@ const EN = {
   'settings.weekdayLabel': 'Weekday',
   'settings.weekdayHelp': 'Weekday applies only when frequency is Weekly.',
   'settings.missedPolicyLabel': 'Missed run policy',
+  'settings.realtimeHeading': 'Realtime debounce',
+  'settings.realtimeDesc':
+    'A local 0-token probe checks for new work every 2 minutes and consolidates once the threshold or idle time is reached.',
+  'settings.realtimeEnable': 'Enable realtime debounce',
+  'settings.realtimeMinItemsLabel': 'New item threshold',
+  'settings.realtimeIdleMinutesLabel': 'Idle minutes',
+  'settings.realtimeCooldownMinutesLabel': 'Cooldown minutes',
+  'settings.realtimeHelp':
+    'Triggers when new items reach the threshold, or after the latest item has been idle long enough. Cooldown spaces automatic runs apart.',
   'settings.sweepButton': 'Sweep expired now',
   'settings.sweeping': 'Sweeping…',
   'settings.sweepHelp': 'Sweep removes expired temp memories immediately.',
@@ -430,6 +445,9 @@ const EN = {
   'schedule.shortWeekly': '{day} {time}',
   'schedule.describeOn': 'On · {short} · {policy}',
   'schedule.describeOff': 'Off — manual only',
+  'schedule.realtimeOn':
+    'Realtime on: triggers at {minItems} new items or after {idleMinutes} min idle (cooldown {cooldownMinutes} min)',
+  'schedule.realtimeOff': 'Realtime off',
 
   // Model probe & local agents
   'probe.issueTitle': 'Model probe issue',
@@ -460,8 +478,8 @@ const EN = {
   // Project tab (project-level overrides)
   'project.intro':
     'Applies only to the current project “{name}”. Anything not overridden inherits the global defaults.',
-  'project.sourcesNoBot': 'Collection sources: Orca tasks',
-  'project.sourcesBot': 'Collection sources: Orca tasks + linked Bot decisions ({bots})',
+  'project.sourcesNoBot': 'Collection sources: Orca tasks + project chats',
+  'project.sourcesBot': 'Collection sources: Orca tasks + project chats + linked Bot decisions ({bots})',
   'project.modelCard': 'Model override',
   'project.modelDesc':
     'Use a separate engine and model for this project; turn off to inherit the global default.',
@@ -520,6 +538,7 @@ const EN = {
   'runs.timelineHeading': 'Async run timeline',
   'runs.trigger.scheduled': 'Scheduled',
   'runs.trigger.catch-up': 'Catch-up',
+  'runs.trigger.debounce': 'Realtime',
   'runs.trigger.manual': 'Manual',
   'runs.trigger.preview': 'Preview',
   'runs.status.completed': 'Completed',
@@ -920,6 +939,15 @@ const ZH = {
   'settings.weekdayLabel': '星期',
   'settings.weekdayHelp': '星期仅在周期为「每周」时生效。',
   'settings.missedPolicyLabel': '休眠漏跑策略',
+  'settings.realtimeHeading': '准实时防抖整理',
+  'settings.realtimeDesc':
+    '每 2 分钟本地只读探测一次新增内容（0 Token）；达到阈值或空闲静默后自动触发整理。',
+  'settings.realtimeEnable': '启用准实时防抖整理',
+  'settings.realtimeMinItemsLabel': '新增条数阈值',
+  'settings.realtimeIdleMinutesLabel': '空闲静默（分钟）',
+  'settings.realtimeCooldownMinutesLabel': '冷却（分钟）',
+  'settings.realtimeHelp':
+    '新增内容达到阈值，或最新一条空闲满设定分钟后触发；两次自动整理之间至少间隔冷却时间。',
   'settings.sweepButton': '清理过期条目',
   'settings.sweeping': '清理中…',
   'settings.sweepHelp': '「清理过期条目」会立即删除已到期的临时记忆。',
@@ -961,6 +989,8 @@ const ZH = {
   'schedule.shortWeekly': '每{day} {time}',
   'schedule.describeOn': '已开启 · {short} 自动整理 · {policy}',
   'schedule.describeOff': '未开启，仅手动整理',
+  'schedule.realtimeOn': '准实时已开：满 {minItems} 条或空闲 {idleMinutes} 分钟触发（冷却 {cooldownMinutes} 分钟）',
+  'schedule.realtimeOff': '准实时未开启',
 
   // Model probe & local agents
   'probe.issueTitle': '模型探测提示',
@@ -990,8 +1020,8 @@ const ZH = {
 
   // Project tab (project-level overrides)
   'project.intro': '仅作用于当前项目「{name}」；未自定义项自动继承全局默认配置。',
-  'project.sourcesNoBot': '采集源：Orca 任务',
-  'project.sourcesBot': '采集源：Orca 任务 + 关联 Bot（{bots}）对话拍板',
+  'project.sourcesNoBot': '采集源：Orca 任务 + 项目对话',
+  'project.sourcesBot': '采集源：Orca 任务 + 项目对话 + 关联 Bot（{bots}）拍板',
   'project.modelCard': '模型覆写',
   'project.modelDesc': '为本项目单独指定执行引擎与模型；关闭即恢复继承全局。',
   'project.scheduleCard': '定时频率覆写',
@@ -1044,6 +1074,7 @@ const ZH = {
   'runs.timelineHeading': '异步执行流水',
   'runs.trigger.scheduled': '定时',
   'runs.trigger.catch-up': '补跑',
+  'runs.trigger.debounce': '准实时',
   'runs.trigger.manual': '手动',
   'runs.trigger.preview': '预览',
   'runs.status.completed': '完成',
@@ -1772,6 +1803,72 @@ function normalizeWeekdayValue(value, fallback) {
   return day === null ? fallback : day
 }
 
+function clampedRealtimeInt(value, min, max, fallback) {
+  const numeric =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value)
+        : Number.NaN
+  if (!Number.isFinite(numeric)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(numeric)))
+}
+
+export function normalizeRealtimeSchedule(value, base) {
+  const raw = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  const source =
+    raw.realtime && typeof raw.realtime === 'object' && !Array.isArray(raw.realtime)
+      ? raw.realtime
+      : raw
+  const fallbackSource = base && typeof base === 'object' && !Array.isArray(base) ? base : DEFAULT_REALTIME_SCHEDULE
+  const fallback = {
+    enabled: typeof fallbackSource.enabled === 'boolean' ? fallbackSource.enabled : false,
+    minItems: clampedRealtimeInt(fallbackSource.minItems, 1, 20, DEFAULT_REALTIME_SCHEDULE.minItems),
+    idleMinutes: clampedRealtimeInt(
+      fallbackSource.idleMinutes,
+      5,
+      180,
+      DEFAULT_REALTIME_SCHEDULE.idleMinutes
+    ),
+    cooldownMinutes: clampedRealtimeInt(
+      fallbackSource.cooldownMinutes,
+      5,
+      360,
+      DEFAULT_REALTIME_SCHEDULE.cooldownMinutes
+    )
+  }
+  return {
+    enabled:
+      source.enabled === undefined || source.enabled === null
+        ? fallback.enabled
+        : Boolean(source.enabled),
+    minItems: clampedRealtimeInt(source.minItems, 1, 20, fallback.minItems),
+    idleMinutes: clampedRealtimeInt(source.idleMinutes, 5, 180, fallback.idleMinutes),
+    cooldownMinutes: clampedRealtimeInt(source.cooldownMinutes, 5, 360, fallback.cooldownMinutes)
+  }
+}
+
+export function effectiveRealtimeSchedule(globalSchedule, override) {
+  const base = normalizeRealtimeSchedule(
+    globalSchedule && typeof globalSchedule === 'object' ? globalSchedule.realtime : globalSchedule
+  )
+  if (!override || typeof override !== 'object' || Array.isArray(override)) return base
+  if (!override.realtime || typeof override.realtime !== 'object' || Array.isArray(override.realtime)) {
+    return base
+  }
+  return normalizeRealtimeSchedule(override.realtime, base)
+}
+
+export function describeRealtimeSchedule(locale, config) {
+  const normalized = normalizeRealtimeSchedule(config)
+  if (!normalized.enabled) return translate(locale, 'schedule.realtimeOff')
+  return translate(locale, 'schedule.realtimeOn', {
+    minItems: normalized.minItems,
+    idleMinutes: normalized.idleMinutes,
+    cooldownMinutes: normalized.cooldownMinutes
+  })
+}
+
 function normalizeScheduleBase(schedule) {
   const source = schedule && typeof schedule === 'object' ? schedule : {}
   return {
@@ -2385,6 +2482,7 @@ export function settingsDraftFromConfig(config) {
   const timeOfDay = normalizeTimeOfDay(schedule.timeOfDay, '03:00')
   const frequency = normalizeFrequency(schedule.frequency, 'daily')
   const missedRunPolicy = normalizeMissedPolicy(schedule.missedRunPolicy, 'catch-up')
+  const realtime = normalizeRealtimeSchedule(schedule.realtime)
 
   return {
     mode,
@@ -2396,7 +2494,11 @@ export function settingsDraftFromConfig(config) {
     frequency,
     timeOfDay,
     weekday,
-    missedRunPolicy
+    missedRunPolicy,
+    realtimeEnabled: realtime.enabled,
+    realtimeMinItems: String(realtime.minItems),
+    realtimeIdleMinutes: String(realtime.idleMinutes),
+    realtimeCooldownMinutes: String(realtime.cooldownMinutes)
   }
 }
 
@@ -2424,6 +2526,28 @@ export function buildSettingsPayload(draft) {
     weekday = Number(weekdayRaw.trim())
   }
 
+  const schedule = {
+    enabled: source.scheduleEnabled === true,
+    frequency: normalizeFrequency(source.frequency, 'daily'),
+    timeOfDay,
+    weekday,
+    missedRunPolicy: normalizeMissedPolicy(source.missedRunPolicy, 'catch-up')
+  }
+  const realtimeKeys = [
+    'realtimeEnabled',
+    'realtimeMinItems',
+    'realtimeIdleMinutes',
+    'realtimeCooldownMinutes'
+  ]
+  if (realtimeKeys.some((key) => source[key] !== undefined)) {
+    schedule.realtime = normalizeRealtimeSchedule({
+      enabled: source.realtimeEnabled === true,
+      minItems: source.realtimeMinItems,
+      idleMinutes: source.realtimeIdleMinutes,
+      cooldownMinutes: source.realtimeCooldownMinutes
+    })
+  }
+
   return {
     execution: {
       mode,
@@ -2432,13 +2556,7 @@ export function buildSettingsPayload(draft) {
       agent: typeof source.agent === 'string' ? source.agent.trim() : '',
       timeoutMs
     },
-    schedule: {
-      enabled: source.scheduleEnabled === true,
-      frequency: normalizeFrequency(source.frequency, 'daily'),
-      timeOfDay,
-      weekday,
-      missedRunPolicy: normalizeMissedPolicy(source.missedRunPolicy, 'catch-up')
-    }
+    schedule
   }
 }
 
@@ -2452,7 +2570,13 @@ export function runStatusLabel(locale, status) {
 }
 
 export function runTriggerLabel(locale, trigger) {
-  if (trigger === 'scheduled' || trigger === 'catch-up' || trigger === 'manual' || trigger === 'preview') {
+  if (
+    trigger === 'scheduled' ||
+    trigger === 'catch-up' ||
+    trigger === 'debounce' ||
+    trigger === 'manual' ||
+    trigger === 'preview'
+  ) {
     return translate(locale, `runs.trigger.${trigger}`)
   }
   return typeof trigger === 'string' ? trigger : ''
@@ -2669,7 +2793,7 @@ export function projectSourcesText(locale, linkedBots) {
 
 export function scheduleOverrideHasValues(override) {
   if (!override || typeof override !== 'object' || Array.isArray(override)) return false
-  const fields = ['frequency', 'timeOfDay', 'weekday', 'missedRunPolicy', 'enabled']
+  const fields = ['frequency', 'timeOfDay', 'weekday', 'missedRunPolicy', 'enabled', 'realtime']
   return fields.some((key) => {
     const value = override[key]
     if (value === undefined || value === null) return false
@@ -2743,12 +2867,17 @@ export function createScheduleOverrideDraft(globalSchedule, override) {
     ? base.missedRunPolicy
     : 'catch-up'
   if (MISSED_POLICIES.includes(over.missedRunPolicy)) missedRunPolicy = over.missedRunPolicy
+  const realtime = effectiveRealtimeSchedule(base, over)
 
   return {
     frequency,
     timeOfDay,
     weekday: String(weekday),
-    missedRunPolicy
+    missedRunPolicy,
+    realtimeEnabled: realtime.enabled,
+    realtimeMinItems: String(realtime.minItems),
+    realtimeIdleMinutes: String(realtime.idleMinutes),
+    realtimeCooldownMinutes: String(realtime.cooldownMinutes)
   }
 }
 
@@ -2763,5 +2892,20 @@ export function buildScheduleOverridePatch(draft, enabled) {
   const missedRunPolicy = MISSED_POLICIES.includes(source.missedRunPolicy)
     ? source.missedRunPolicy
     : 'catch-up'
-  return { frequency, timeOfDay, weekday, missedRunPolicy }
+  const patch = { frequency, timeOfDay, weekday, missedRunPolicy }
+  const realtimeKeys = [
+    'realtimeEnabled',
+    'realtimeMinItems',
+    'realtimeIdleMinutes',
+    'realtimeCooldownMinutes'
+  ]
+  if (realtimeKeys.some((key) => source[key] !== undefined)) {
+    patch.realtime = normalizeRealtimeSchedule({
+      enabled: source.realtimeEnabled === true,
+      minItems: source.realtimeMinItems,
+      idleMinutes: source.realtimeIdleMinutes,
+      cooldownMinutes: source.realtimeCooldownMinutes
+    })
+  }
+  return patch
 }

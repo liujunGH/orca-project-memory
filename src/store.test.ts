@@ -61,6 +61,7 @@ import {
   LEGACY_DEFAULT_EXTRACTION_RULES,
   isLegacyDefaultRules
 } from './rules'
+import { DEFAULT_REALTIME_SCHEDULE } from './scheduler'
 import type {
   GlobalConfig,
   GlobalRunRecord,
@@ -155,7 +156,8 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
     frequency: 'daily',
     timeOfDay: '03:00',
     weekday: 1,
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtime: DEFAULT_REALTIME_SCHEDULE
   })
   assert.deepEqual(cfg.collector, {})
   assert.equal(Number.isNaN(Date.parse(cfg.updatedAt)), false)
@@ -216,7 +218,8 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
     frequency: 'weekly',
     timeOfDay: '03:00',
     weekday: 6,
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtime: DEFAULT_REALTIME_SCHEDULE
   })
   const saved3 = saveConfig({ schedule: { weekday: -4 } } as unknown as Partial<GlobalConfig>, root)
   assert.equal(saved3.extractionRules, customRules)
@@ -225,7 +228,8 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
     frequency: 'weekly',
     timeOfDay: '03:00',
     weekday: 0,
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtime: DEFAULT_REALTIME_SCHEDULE
   })
   const saved4 = saveConfig(
     { schedule: { frequency: 'hourly' } } as unknown as Partial<GlobalConfig>,
@@ -234,6 +238,21 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
   assert.equal(saved4.schedule.frequency, 'daily')
   assert.equal(saved4.schedule.enabled, true)
   assert.equal(saved4.extractionRules, customRules)
+  const savedRealtime = saveConfig(
+    {
+      schedule: {
+        ...saved4.schedule,
+        realtime: { enabled: true, minItems: 99, idleMinutes: 1, cooldownMinutes: 999 }
+      }
+    },
+    root
+  )
+  assert.deepEqual(savedRealtime.schedule.realtime, {
+    enabled: true,
+    minItems: 20,
+    idleMinutes: 5,
+    cooldownMinutes: 360
+  })
   const saved5 = saveConfig({ collector: { orcaDbPath: '/tmp/orca.db' } }, root)
   assert.equal(saved5.collector.orcaDbPath, '/tmp/orca.db')
   const saved6 = saveConfig({ collector: { kimiHome: '/tmp/kimi' } }, root)
@@ -287,7 +306,8 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
     frequency: 'daily',
     timeOfDay: '03:00',
     weekday: 6,
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtime: DEFAULT_REALTIME_SCHEDULE
   })
   assert.deepEqual(normalized.collector, { kimiHome: '/kimi' })
   assert.equal(normalized.updatedAt, '2026-01-01T00:00:00.000Z')
@@ -1629,6 +1649,7 @@ testWithTemp('buildPromptBlock renders index, active count, paths and escapes XM
   assert.ok(block.includes('## Check before starting'))
   assert.ok(block.includes(`  node ${cliPath} index --project "${normalizedRepo}"`))
   assert.ok(block.includes(`  node ${cliPath} read --project "${normalizedRepo}" --slug <slug>`))
+  assert.ok(block.includes(`  node ${cliPath} search --project "${normalizedRepo}" --query "<keywords>"`))
   assert.ok(
     block.includes(
       `  node ${cliPath} save --project "${normalizedRepo}" --title "<title>" --category <reference|convention|temp> --description "<one line>" --why "<why>" --how "<how>" [--expires <ISO>]`
@@ -1645,6 +1666,7 @@ testWithTemp('buildPromptBlock renders index, active count, paths and escapes XM
   assert.ok(zhBlock.includes('## 收口实时记'))
   assert.ok(zhBlock.includes(`  node ${cliPath} index --project "${normalizedRepo}"`))
   assert.ok(zhBlock.includes(`  node ${cliPath} read --project "${normalizedRepo}" --slug <slug>`))
+  assert.ok(zhBlock.includes(`  node ${cliPath} search --project "${normalizedRepo}" --query "<关键词>"`))
   assert.ok(
     zhBlock.includes(
       `  node ${cliPath} save --project "${normalizedRepo}" --title "<标题>" --category <reference|convention|temp> --description "<一句话摘要>" --why "<为什么>" --how "<怎么应用>" [--expires <ISO>]`
@@ -1982,6 +2004,7 @@ testWithTemp('normalizeGlobalRunRecord validates, defaults and copies without mu
   })
   assert.ok(weird)
   assert.equal(weird.trigger, 'manual')
+  assert.equal(normalizeGlobalRunRecord({ ...input, trigger: 'debounce' })?.trigger, 'debounce')
   assert.equal(weird.status, 'error')
   assert.equal(weird.mode, 'openai-http')
   assert.equal(weird.id, '')

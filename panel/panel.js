@@ -27,6 +27,7 @@ import {
   createModelOverrideDraft,
   createScheduleOverrideDraft,
   describeGlobalScheduleStatus,
+  describeRealtimeSchedule,
   describeScheduleWithNext,
   draftFromNote,
   effectiveSchedule,
@@ -54,6 +55,7 @@ import {
   missedPolicyLabel,
   modeLabel,
   modelsForAgent,
+  normalizeRealtimeSchedule,
   parseDiffLines,
   planStatusLabel,
   projectModelCurrentText,
@@ -3676,6 +3678,124 @@ function cancelModelOverrideEdit() {
   renderPreservingFocus()
 }
 
+function normalizeRealtimeDraftField(source, field, rawValue) {
+  const keyMap = {
+    realtimeMinItems: 'minItems',
+    realtimeIdleMinutes: 'idleMinutes',
+    realtimeCooldownMinutes: 'cooldownMinutes'
+  }
+  const key = keyMap[field]
+  if (!key) return null
+  const base = normalizeRealtimeSchedule({
+    enabled: source.realtimeEnabled === true,
+    minItems: source.realtimeMinItems,
+    idleMinutes: source.realtimeIdleMinutes,
+    cooldownMinutes: source.realtimeCooldownMinutes
+  })
+  const normalized = normalizeRealtimeSchedule({ [key]: rawValue }, base)
+  return normalized[key]
+}
+
+function buildRealtimeBlock(options) {
+  const idPrefix = options.idPrefix
+  const normalized = normalizeRealtimeSchedule({
+    enabled: options.enabled === true,
+    minItems: options.minItems,
+    idleMinutes: options.idleMinutes,
+    cooldownMinutes: options.cooldownMinutes
+  })
+  const disabled = Boolean(options.disabled)
+  const toggle = el(
+    'div',
+    { class: 'setting-row' },
+    el(
+      'div',
+      { class: 'setting-text' },
+      el('span', { class: 'setting-label' }, t('settings.realtimeEnable'))
+    ),
+    el(
+      'label',
+      { class: 'switch', title: t('settings.realtimeEnable') },
+      el('input', {
+        id: `${idPrefix}-enabled`,
+        type: 'checkbox',
+        checked: normalized.enabled,
+        'aria-label': t('settings.realtimeEnable'),
+        disabled,
+        onchange: (event) => options.onToggle(Boolean(event.currentTarget.checked))
+      }),
+      el('span', { class: 'switch-track', 'aria-hidden': 'true' })
+    )
+  )
+  const fieldDefs = [
+    ['realtimeMinItems', 'minItems', t('settings.realtimeMinItemsLabel'), 1, 20],
+    ['realtimeIdleMinutes', 'idleMinutes', t('settings.realtimeIdleMinutesLabel'), 5, 180],
+    ['realtimeCooldownMinutes', 'cooldownMinutes', t('settings.realtimeCooldownMinutesLabel'), 5, 360]
+  ]
+  const grid = el(
+    'div',
+    { class: 'realtime-grid' },
+    ...fieldDefs.map(([field, key, label, min, max]) =>
+      el(
+        'div',
+        { class: 'field' },
+        el('label', { class: 'field-label', for: `${idPrefix}-${key}` }, label),
+        el('input', {
+          id: `${idPrefix}-${key}`,
+          class: 'input',
+          type: 'number',
+          min: String(min),
+          max: String(max),
+          step: '1',
+          value: String(normalized[key]),
+          'aria-label': label,
+          disabled,
+          onchange: (event) => options.onNumberChange(field, event.currentTarget.value, event.currentTarget)
+        })
+      )
+    )
+  )
+  return el(
+    'div',
+    { class: 'realtime-block' },
+    el(
+      'div',
+      { class: 'realtime-head' },
+      el('span', { class: 'field-label' }, t('settings.realtimeHeading')),
+      el('span', { class: 'realtime-desc' }, t('settings.realtimeDesc'))
+    ),
+    toggle,
+    grid,
+    el(
+      'p',
+      { class: cx('realtime-summary', normalized.enabled && 'is-on') },
+      describeRealtimeSchedule(state.locale, normalized)
+    ),
+    el('p', { class: 'field-help' }, t('settings.realtimeHelp'))
+  )
+}
+
+function onProjectRealtimeToggle(checked) {
+  const detail = currentDetail()
+  const draft = ensureScheduleDraft(detail)
+  clearMessages()
+  state.scheduleEditing = true
+  state.scheduleDraft = { ...draft, realtimeEnabled: Boolean(checked) }
+  renderPreservingFocus()
+}
+
+function onProjectRealtimeFieldChange(field, rawValue, input) {
+  const detail = currentDetail()
+  const draft = ensureScheduleDraft(detail)
+  const value = normalizeRealtimeDraftField(draft, field, rawValue)
+  if (value === null) return
+  clearMessages()
+  state.scheduleEditing = true
+  state.scheduleDraft = { ...draft, [field]: String(value) }
+  if (input) input.value = String(value)
+  renderPreservingFocus()
+}
+
 function buildScheduleOverrideCard(detail) {
   const overrideActive = scheduleOverrideActive(detail)
   const checked = overrideActive || state.scheduleEditing
@@ -3839,10 +3959,22 @@ function buildScheduleOverrideBody(draft, saving) {
     )
   )
 
+  const realtimeBlock = buildRealtimeBlock({
+    idPrefix: 'project-realtime',
+    enabled: draft.realtimeEnabled === true,
+    minItems: draft.realtimeMinItems,
+    idleMinutes: draft.realtimeIdleMinutes,
+    cooldownMinutes: draft.realtimeCooldownMinutes,
+    disabled: saving,
+    onToggle: onProjectRealtimeToggle,
+    onNumberChange: onProjectRealtimeFieldChange
+  })
+
   return el(
     'div',
     { class: 'override-body' },
     el('div', { class: 'schedule-grid' }, ...fields),
+    realtimeBlock,
     el(
       'div',
       { class: 'override-actions' },
@@ -5202,13 +5334,25 @@ function buildScheduleCard() {
     )
   )
 
+  const realtimeBlock = buildRealtimeBlock({
+    idPrefix: 'settings-realtime',
+    enabled: settings.realtimeEnabled === true,
+    minItems: settings.realtimeMinItems,
+    idleMinutes: settings.realtimeIdleMinutes,
+    cooldownMinutes: settings.realtimeCooldownMinutes,
+    disabled: Boolean(state.savingSettings),
+    onToggle: onRealtimeToggle,
+    onNumberChange: onRealtimeFieldChange
+  })
+
   return el(
     'section',
     { class: 'card settings-group', 'aria-label': t('global.scheduleHeading') },
     el('h2', { class: 'group-title' }, t('global.scheduleHeading')),
     summary,
     enableRow,
-    el('div', { class: 'schedule-grid' }, ...gridChildren)
+    el('div', { class: 'schedule-grid' }, ...gridChildren),
+    realtimeBlock
   )
 }
 
@@ -5331,6 +5475,27 @@ function onSettingsTextChange(field, value) {
   clearMessages()
   state.settings[field] = value
   state.settingsDirty = true
+  void persistSettings()
+}
+
+function onRealtimeToggle(checked) {
+  if (!state.settings) return
+  clearMessages()
+  state.settings.realtimeEnabled = Boolean(checked)
+  state.settingsDirty = true
+  renderPreservingFocus()
+  void persistSettings()
+}
+
+function onRealtimeFieldChange(field, rawValue, input) {
+  if (!state.settings) return
+  const value = normalizeRealtimeDraftField(state.settings, field, rawValue)
+  if (value === null) return
+  clearMessages()
+  state.settings[field] = String(value)
+  state.settingsDirty = true
+  if (input) input.value = String(value)
+  renderPreservingFocus()
   void persistSettings()
 }
 

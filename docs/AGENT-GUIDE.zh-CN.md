@@ -46,7 +46,10 @@ node ~/.orca/project-memory/bin/pmem.mjs index --project '<repo-path>'
 # 2) 按需读取单条主题详情
 node ~/.orca/project-memory/bin/pmem.mjs read --project '<repo-path>' --slug '<slug>'
 
-# 3) 实时写入或原地更新一条高价值记忆（自动校验脱敏、重建索引并 git commit）
+# 3) 按关键词检索记忆（多词、大小写不敏感，标题/slug/摘要/Why/How/正文加权打分）
+node ~/.orca/project-memory/bin/pmem.mjs search --project '<repo-path>' --query '<关键词>' [--limit 10] [--json]
+
+# 4) 实时写入或原地更新一条高价值记忆（自动校验脱敏、重建索引并 git commit）
 node ~/.orca/project-memory/bin/pmem.mjs save \
   --project '<repo-path>' \
   --title '<简短明确标题>' \
@@ -57,10 +60,10 @@ node ~/.orca/project-memory/bin/pmem.mjs save \
   [--slug '<semantic-kebab-slug>'] \
   [--expires '<ISO-8601，仅 temp 必填>']
 
-# 4) 生成带索引与门槛指引的提示词块（支持 --lang zh-CN|en|auto）
+# 5) 生成带索引与门槛指引的提示词块（支持 --lang zh-CN|en|auto）
 node ~/.orca/project-memory/bin/pmem.mjs prompt-block --project '<repo-path>' --lang zh-CN
 
-# 5) 清理已到期的 temp 临时记忆
+# 6) 清理已到期的 temp 临时记忆
 node ~/.orca/project-memory/bin/pmem.mjs sweep --project '<repo-path>' --json
 ```
 
@@ -75,6 +78,8 @@ node ~/.orca/project-memory/bin/pmem.mjs sweep --project '<repo-path>' --json
   - 单次验收战报与统计数字、`/tmp/` 临时报告路径、一次性项目管理待办清单；
   - 瞬时环境运行状态快照（如“某服务当前停用”“某环境目前无表”）；
   - 一次性探针/调试实验，或随手在代码里能搜到的易变实现细节。
+
+> 提示：`prompt-block` 生成的「开工先查」指引同时包含 `read --slug` 与 `search --query` 示例，Worker 可先用关键词检索快速定位相关主题，再按需读取完整内容。
 
 ---
 
@@ -101,9 +106,9 @@ orca plugin dev request local.project-memory pm.probeModels \
 # 探测本机兼容的 Agent CLI（如 kimi / codex / opencode）
 orca plugin dev request local.project-memory pm.discoverAgents --json
 
-# 配置全局默认执行引擎与定时调度（示例：每天 03:30，休眠漏跑后补跑）
+# 配置全局默认执行引擎与定时调度（示例：每天 03:30，休眠漏跑后补跑；可选 schedule.realtime 准实时防抖）
 orca plugin dev request local.project-memory pm.saveGlobalSettings \
-  --data '{"execution":{"mode":"openai-http","baseUrl":"http://127.0.0.1:<port>/v1","model":"<model-id>"},"schedule":{"enabled":true,"frequency":"daily","timeOfDay":"03:30","missedRunPolicy":"catch-up"}}' --json
+  --data '{"execution":{"mode":"openai-http","baseUrl":"http://127.0.0.1:<port>/v1","model":"<model-id>"},"schedule":{"enabled":true,"frequency":"daily","timeOfDay":"03:30","missedRunPolicy":"catch-up","realtime":{"enabled":true,"minItems":3,"idleMinutes":20,"cooldownMinutes":30}}}' --json
 ```
 
 ### 4.3 开启单项目定时与项目级覆写（项目视角）
@@ -123,7 +128,7 @@ orca plugin dev request local.project-memory pm.saveProjectSettings \
 orca plugin dev request local.project-memory pm.runs \
   --data '{"range":"7d"}' --json
 
-# 按指定项目与触发源筛选（trigger: all | scheduled | catch-up | manual | preview）
+# 按指定项目与触发源筛选（trigger: all | scheduled | catch-up | debounce | manual | preview）
 orca plugin dev request local.project-memory pm.runs \
   --data '{"range":"all","projectId":"<project-id>","trigger":"scheduled"}' --json
 ```
@@ -183,7 +188,7 @@ orca plugin logs local.project-memory
 ## 6. 推荐运维 SOP 与安全红线
 
 1. **首次开通 SOP**：配置全局执行引擎 → 用 `pm.probeModels` 验证模型可用 → 对目标项目先跑 1 次 `dryRun: true` 检查提炼质量 → 满意后再开启全局定时总开关与具体项目开关（活跃开发项目建议 `daily`，低频维护项目建议覆写 `weekly`）。
-2. **定期体检 SOP**：调用 `pm.runs` 核对定时是否按期触发、0-Token 跳过是否正常、Token 消耗有无异常暴涨；抽查最近新增笔记的 Git Diff，发现低价值条目及时「删除并加入拒绝名单」并收紧规则提示词。
+2. **定期体检 SOP**：调用 `pm.runs` 核对定时是否按期触发、0-Token 跳过是否正常、准实时 `debounce` 探针是否安静（无新增时不刷 `skipped`）、Token 消耗有无异常暴涨；抽查最近新增笔记的 Git Diff，发现低价值条目及时「删除并加入拒绝名单」并收紧规则提示词。
 3. **安全红线**：
    - 绝不向用户或日志输出 `secrets.json`、API Key、Token 或任何个人隐私；
    - 修改配置或执行非预览落盘前，涉及批量变更先征得用户确认；

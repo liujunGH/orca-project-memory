@@ -43,6 +43,8 @@ Commands:
       Print the MEMORY.md index for a project (generated from topics when missing).
   read --project <path> --slug <slug> [--json]
       Print one topic markdown file.
+  search --project <path> --query <keywords> [--limit 10] [--json]
+      Search memories by keywords across title, slug, category, description, Why, How and body.
   save --project <path> --title <title> --category <reference|convention|temp>
        --description <description> --why <why> --how <how>
        [--expires <ISO>] [--slug <slug>] [--source manual|auto] [--json]
@@ -205,7 +207,9 @@ const VALUE_FLAGS = new Set([
   'source',
   'now',
   'root',
-  'lang'
+  'lang',
+  'query',
+  'limit'
 ])
 const BOOLEAN_FLAGS = new Set(['json'])
 
@@ -689,6 +693,128 @@ function cmdRead(flags) {
   }
 }
 
+function stripTopicFrontmatter(raw) {
+  const text = String(raw).replace(/\r\n?/g, '\n')
+  if (!text.startsWith('---\n')) return text
+  const end = text.indexOf('\n---', 4)
+  if (end === -1) return text
+  return text.slice(end + 4).replace(/^\s+/, '')
+}
+
+function searchSnippet(note, body, terms) {
+  const candidates = [note.description, note.why, note.how, body, note.title]
+  for (const raw of candidates) {
+    const text = cleanSingleLine(raw || '')
+    if (!text) continue
+    const lower = text.toLowerCase()
+    let index = -1
+    for (const term of terms) {
+      const pos = lower.indexOf(term)
+      if (pos !== -1 && (index === -1 || pos < index)) index = pos
+    }
+    if (index === -1) continue
+    const windowSize = 120
+    let start = Math.max(0, index - 40)
+    let end = Math.min(text.length, start + windowSize)
+    if (end - start < windowSize && start > 0) start = Math.max(0, end - windowSize)
+    let snippet = text.slice(start, end).trim()
+    if (start > 0) snippet = `…${snippet}`
+    if (end < text.length) snippet = `${snippet}…`
+    return snippet
+  }
+  return cleanSingleLine(note.description || note.title || '')
+}
+
+function scoreNote(note, body, terms) {
+  const fields = [
+    ['title', note.title, 12],
+    ['slug', note.slug, 10],
+    ['description', note.description, 6],
+    ['category', note.category, 4],
+    ['why', note.why, 3],
+    ['how', note.how, 3],
+    ['body', body, 1]
+  ]
+  let score = 0
+  let matchedTerms = 0
+  for (const term of terms) {
+    let matched = false
+    for (const [, value, weight] of fields) {
+      const text = String(value || '').toLowerCase()
+      if (text && text.includes(term)) {
+        score += weight
+        matched = true
+      }
+    }
+    if (matched) matchedTerms += 1
+  }
+  if (matchedTerms === 0) return 0
+  return score + matchedTerms * 2
+}
+
+function cmdSearch(flags) {
+  const project = resolveProject(flags)
+  const query = requireOption(flags, 'query').trim()
+  const terms = query
+    .split(/\s+/)
+    .map((term) => term.toLowerCase())
+    .filter(Boolean)
+  if (terms.length === 0) fail('--query must not be empty')
+
+  let limit = 10
+  if (flags.limit !== undefined) {
+    const rawLimit = String(flags.limit).trim()
+    if (!/^\d+$/.test(rawLimit)) fail(`invalid --limit value: "${flags.limit}"`)
+    limit = Number(rawLimit)
+    if (!Number.isInteger(limit) || limit < 1) fail(`invalid --limit value: "${flags.limit}"`)
+  }
+
+  const notes = listTopics(project.dir)
+  const scored = []
+  for (const note of notes) {
+    let raw = ''
+    try {
+      raw = fs.readFileSync(path.join(project.dir, 'topics', `${note.slug}.md`), 'utf8')
+    } catch {
+      raw = ''
+    }
+    const body = stripTopicFrontmatter(raw)
+    const score = scoreNote(note, body, terms)
+    if (score <= 0) continue
+    scored.push({
+      slug: note.slug,
+      title: note.title,
+      category: note.category,
+      score,
+      snippet: searchSnippet(note, body, terms),
+      expiresAt: note.expiresAt,
+      updated: note.updated
+    })
+  }
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score
+    const ta = Date.parse(a.updated)
+    const tb = Date.parse(b.updated)
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
+    if (a.slug !== b.slug) return a.slug < b.slug ? -1 : 1
+    return 0
+  })
+  const results = scored.slice(0, limit).map(({ updated: _updated, ...entry }) => entry)
+
+  if (flags.json) {
+    printJson(results)
+    return
+  }
+  const lines = [
+    `Found ${results.length} ${results.length === 1 ? 'memory' : 'memories'} for "${query}".`
+  ]
+  for (const result of results) {
+    lines.push(`- ${result.slug} [${result.category}] ${result.title}`)
+    if (result.snippet) lines.push(`  ${result.snippet}`)
+  }
+  process.stdout.write(`${lines.join('\n')}\n`)
+}
+
 function cmdSave(flags) {
   const project = resolveProject(flags)
 
@@ -855,6 +981,8 @@ function promptBlockGuidance(language, cliPath, projectPath) {
       `  node ${cliPath} index --project "${projectPath}"`,
       '- 遇到相关主题，用以下命令读取详情（slug 取自上方的 `slug`）：',
       `  node ${cliPath} read --project "${projectPath}" --slug <slug>`,
+      '- 记不清主题或想按关键词查找时，运行：',
+      `  node ${cliPath} search --project "${projectPath}" --query "<关键词>"`,
       '- 历史记忆与最新代码冲突时，以代码为准。',
       '',
       '## 收口实时记',
@@ -871,6 +999,8 @@ function promptBlockGuidance(language, cliPath, projectPath) {
     `  node ${cliPath} index --project "${projectPath}"`,
     '- When a topic looks relevant, read it with:',
     `  node ${cliPath} read --project "${projectPath}" --slug <slug>`,
+    '- To look up memories by keyword when the topic is unclear, run:',
+    `  node ${cliPath} search --project "${projectPath}" --query "<keywords>"`,
     '- If stored memories conflict with the latest code, follow the code.',
     '',
     '## Record before finishing',
@@ -990,6 +1120,9 @@ function main(argv) {
       break
     case 'read':
       cmdRead(flags)
+      break
+    case 'search':
+      cmdSearch(flags)
       break
     case 'save':
       cmdSave(flags)

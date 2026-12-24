@@ -607,6 +607,7 @@ test('read, index and prompt-block work for saved and unknown projects', (t) => 
   assert.ok(prompt.stdout.includes('## Record before finishing'))
   assert.ok(prompt.stdout.includes(`  node ${cliPath} index --project "${real}"`))
   assert.ok(prompt.stdout.includes(`  node ${cliPath} read --project "${real}" --slug <slug>`))
+  assert.ok(prompt.stdout.includes(`  node ${cliPath} search --project "${real}" --query "<keywords>"`))
   assert.ok(
     prompt.stdout.includes(
       `  node ${cliPath} save --project "${real}" --title "<title>" --category <reference|convention|temp> --description "<one line>" --why "<why>" --how "<how>" [--expires <ISO>]`
@@ -725,6 +726,7 @@ test('prompt-block outputs Simplified Chinese or English via --lang and LANG aut
   assert.ok(zh.stdout.includes('## 开工先查'))
   assert.ok(zh.stdout.includes(`  node ${cliPath} index --project "${real}"`))
   assert.ok(zh.stdout.includes(`  node ${cliPath} read --project "${real}" --slug <slug>`))
+  assert.ok(zh.stdout.includes(`  node ${cliPath} search --project "${real}" --query "<关键词>"`))
   assert.ok(zh.stdout.includes('- 历史记忆与最新代码冲突时，以代码为准。'))
   assert.ok(zh.stdout.includes('## 收口实时记'))
   assert.ok(zh.stdout.includes('发 worker_done 前自查一次'))
@@ -894,12 +896,116 @@ Direct how ${n}
   assert.ok(entries.length <= 50, `index must have at most 50 entries, got ${entries.length}`)
 })
 
+test('search supports bilingual multi-word queries, weighting, --json and no-hit boundaries', (t) => {
+  const env = createEnv(t)
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'SQL 执行边界与跨库查询限制',
+      slug: 'sql-execution-boundary',
+      category: 'convention',
+      description: 'Mapper 禁止跨库查询，统一走 execution 层。',
+      why: '跨库查询会绕过租户隔离并拖慢连接池',
+      how: '在 execution 层组合查询，Mapper 仅做单表映射'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      title: '退款统计归属原支付时间',
+      slug: 'refund-payment-time',
+      category: 'convention',
+      description: '报表按原支付订单时间归属退款，不按退款成功时间统计。',
+      why: '避免跨期退款记到错误账期',
+      how: '所有退款聚合使用 paid_at 作为归属时间'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'pnpm 构建入口',
+      slug: 'pnpm-build-entry',
+      category: 'reference',
+      description: '构建前必须执行 pnpm install --frozen-lockfile。',
+      why: 'npm install 会破坏 workspace 锁文件',
+      how: '在根目录运行 pnpm --filter demo-app build'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      title: '部署与发布注意事项',
+      slug: 'deploy-notes',
+      category: 'reference',
+      description: '通用部署说明',
+      why: 'SQL 查询需要在 execution 层执行并经过审批',
+      how: '遵循部署流程并记录变更'
+    })
+  )
+
+  // Title/slug hits outrank Why/body hits.
+  const weighted = env.run(['search', '--project', env.project, '--query', 'sql', '--json'])
+  assertOk(weighted)
+  const weightedResults = JSON.parse(weighted.stdout)
+  assert.ok(Array.isArray(weightedResults))
+  assert.equal(weightedResults[0].slug, 'sql-execution-boundary')
+  assert.equal(weightedResults[1].slug, 'deploy-notes')
+  assert.ok(weightedResults[0].score > weightedResults[1].score)
+  assert.deepEqual(Object.keys(weightedResults[0]).sort(), [
+    'category',
+    'expiresAt',
+    'score',
+    'slug',
+    'snippet',
+    'title'
+  ])
+  assert.equal(weightedResults[0].category, 'convention')
+  assert.equal(weightedResults[0].expiresAt, null)
+  assert.match(weightedResults[0].snippet, /SQL|sql/i)
+
+  // Multi-word English and Chinese queries are case-insensitive and ranked by total score.
+  const multi = env.run(['search', '--project', env.project, '--query', 'SQL 执行', '--json'])
+  assertOk(multi)
+  const multiResults = JSON.parse(multi.stdout)
+  assert.equal(multiResults[0].slug, 'sql-execution-boundary')
+
+  const chinese = env.run(['search', '--project', env.project, '--query', '退款 跨期', '--json'])
+  assertOk(chinese)
+  const chineseResults = JSON.parse(chinese.stdout)
+  assert.equal(chineseResults.length, 1)
+  assert.equal(chineseResults[0].slug, 'refund-payment-time')
+  assert.match(chineseResults[0].snippet, /退款|跨期/)
+
+  // Human-readable output includes hit count, slug, category, title and a snippet.
+  const human = env.run(['search', '--project', env.project, '--query', 'pnpm', '--limit', '1'])
+  assertOk(human)
+  assert.match(human.stdout, /^Found 1 memory for "pnpm"\./)
+  assert.match(human.stdout, /- pnpm-build-entry \[reference\] pnpm 构建入口/)
+  assert.match(human.stdout, /pnpm/)
+
+  // No-hit boundaries stay successful and return an empty JSON array.
+  const none = env.run(['search', '--project', env.project, '--query', 'zzz-no-such-term'])
+  assertOk(none)
+  assert.match(none.stdout, /^Found 0 memories for "zzz-no-such-term"\./)
+  const noneJson = env.run(['search', '--project', env.project, '--query', 'zzz-no-such-term', '--json'])
+  assertOk(noneJson)
+  assert.deepEqual(JSON.parse(noneJson.stdout), [])
+
+  // Unknown project yields zero hits and creates nothing.
+  const unknownProject = path.join(env.base, 'unknown-search-project')
+  fs.mkdirSync(unknownProject, { recursive: true })
+  const unknown = env.run(['search', '--project', unknownProject, '--query', 'sql', '--json'])
+  assertOk(unknown)
+  assert.deepEqual(JSON.parse(unknown.stdout), [])
+
+  assertFail(env.run(['search', '--project', env.project]))
+  assertFail(env.run(['search', '--project', env.project, '--query', 'sql', '--limit', '0']))
+  assertFail(env.run(['search', '--project', env.project, '--query', 'sql', '--limit', 'abc']))
+})
+
 test('help and error handling', (t) => {
   const env = createEnv(t)
   for (const flag of ['--help', '-h', 'help']) {
     const res = env.run([flag])
     assertOk(res)
     assert.match(res.stdout, /Usage: pmem/)
+    assert.match(res.stdout, /search --project <path> --query <keywords>/)
   }
   assertFail(env.run(['frobnicate']))
   assertFail(env.run([]))

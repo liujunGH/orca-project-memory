@@ -1918,14 +1918,18 @@ test('bot-chat collection degrades cleanly when the session DB is missing or unr
       'orca-session-db-error'
     ])
 
-    // No linked bots: the session DB is not even probed.
+    // With no linked bots an explicit session DB path is still checked for project chats.
     const unlinked = await collectIncremental({
       ...baseInput,
       botsRoot: path.join(dir, 'empty-bots'),
       sessionDbPath: path.join(dir, 'missing-session.db')
     })
     assert.deepEqual(unlinked.items, [])
-    assert.deepEqual(unlinked.skipped, ['orca-db-missing', 'kimi-missing'])
+    assert.deepEqual(unlinked.skipped, [
+      'orca-db-missing',
+      'kimi-missing',
+      'orca-session-db-missing'
+    ])
 
     assert.equal(
       resolveOrDefaultSessionDbPath({
@@ -2066,5 +2070,316 @@ test('includes Windows LOCALAPPDATA candidates for Orca and session databases', 
       resolveOrDefaultSessionDbPath({ homeDir, env: { LOCALAPPDATA: localRoot } }),
       localSessionDb
     )
+  })
+})
+
+test('collects owner decisions from project and worktree chats while filtering noise and Agent Mail', async () => {
+  await withTempDir(async (dir) => {
+    const projectPath = path.join(dir, 'demo-app')
+    const worktreePath = path.join(dir, 'demo-app-feature')
+    fs.mkdirSync(projectPath, { recursive: true })
+    fs.mkdirSync(worktreePath, { recursive: true })
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const baseMs = Date.UTC(2026, 6, 1, 8, 0, 0)
+    const workspaces = [
+      { id: 'ws-main', kind: 'worktree', projectId: DEMO_REPO_ID, path: projectPath },
+      { id: 'ws-worktree', kind: 'worktree', projectId: DEMO_REPO_ID, path: worktreePath }
+    ]
+    createSessionDb(dbPath, {
+      sessions: [
+        { sessionId: 'project-chat-1', workspaceId: 'ws-main', lastActivityAt: baseMs + 60_000 },
+        {
+          sessionId: 'project-chat-2',
+          workspaceId: `${DEMO_REPO_ID}::${worktreePath}`,
+          lastActivityAt: baseMs + 120_000
+        },
+        {
+          sessionId: 'project-chat-3',
+          workspaceId: worktreePath,
+          lastActivityAt: baseMs + 180_000
+        },
+        { sessionId: 'unrelated-chat', workspaceId: 'folder:unrelated', lastActivityAt: baseMs + 240_000 }
+      ],
+      items: [
+        {
+          sessionId: 'project-chat-1',
+          sequence: 2,
+          prompt: true,
+          text: '项目报表口径统一按原支付订单时间归属退款，不按退款成功时间统计。',
+          observedAt: baseMs
+        },
+        {
+          sessionId: 'project-chat-1',
+          sequence: 5,
+          assistantProse: true,
+          text: '中间草稿：稍后确认最终口径。',
+          observedAt: baseMs + 1000
+        },
+        {
+          sessionId: 'project-chat-1',
+          sequence: 7,
+          assistantProse: true,
+          text: '最终结论：退款统计归属原支付订单时间。',
+          observedAt: baseMs + 2000
+        },
+        { sessionId: 'project-chat-1', sequence: 10, prompt: true, text: '好的', observedAt: baseMs + 3000 },
+        {
+          sessionId: 'project-chat-1',
+          sequence: 12,
+          prompt: true,
+          text: 'You are working inside Orca, a multi-agent IDE. You are a dispatched worker. === TASK === fix things',
+          observedAt: baseMs + 4000
+        },
+        {
+          sessionId: 'project-chat-1',
+          sequence: 14,
+          prompt: true,
+          text: '来自 Agent Mail 的消息，不应被当作项目对话采集。',
+          from: 'agent-mail',
+          observedAt: baseMs + 5000
+        },
+        {
+          sessionId: 'project-chat-1',
+          sequence: 15,
+          assistantProse: true,
+          text: '不应配对到 owner prompt 2 的回复',
+          observedAt: baseMs + 6000
+        },
+        {
+          sessionId: 'project-chat-1',
+          sequence: 20,
+          prompt: true,
+          text: '所有 SQL 只允许在 execution 层执行，Mapper 严禁跨库查询。',
+          observedAt: baseMs + 10_000
+        },
+        {
+          sessionId: 'project-chat-1',
+          sequence: 22,
+          assistantProse: true,
+          text: '已确认 execution 层边界。',
+          observedAt: baseMs + 11_000
+        },
+        {
+          sessionId: 'project-chat-1',
+          sequence: 25,
+          prompt: true,
+          text: 'Agent Mail 边界消息，用于验证配对范围。',
+          from: 'agent-mail',
+          observedAt: baseMs + 12_000
+        },
+        {
+          sessionId: 'project-chat-1',
+          sequence: 26,
+          assistantProse: true,
+          text: 'Agent Mail 之后的回复不应配对。',
+          observedAt: baseMs + 13_000
+        },
+        {
+          sessionId: 'project-chat-1',
+          sequence: 30,
+          prompt: true,
+          hidden: true,
+          text: '隐藏消息不应被采集到项目对话中。',
+          observedAt: baseMs + 14_000
+        },
+        {
+          sessionId: 'project-chat-2',
+          sequence: 2,
+          prompt: true,
+          text: 'worktree 对话：发版前必须先执行 DDL 补列脚本。',
+          observedAt: baseMs + 20_000
+        },
+        {
+          sessionId: 'project-chat-2',
+          sequence: 5,
+          assistantProse: true,
+          text: '已记录发版门禁。',
+          observedAt: baseMs + 21_000
+        },
+        {
+          sessionId: 'project-chat-3',
+          sequence: 2,
+          prompt: true,
+          text: '第三个对话：构建入口统一走 pnpm install --frozen-lockfile。',
+          observedAt: baseMs + 30_000
+        },
+        {
+          sessionId: 'project-chat-3',
+          sequence: 4,
+          assistantProse: true,
+          text: '已记录 pnpm 构建入口。',
+          observedAt: baseMs + 31_000
+        },
+        {
+          sessionId: 'unrelated-chat',
+          sequence: 2,
+          prompt: true,
+          text: '其他项目会话中的拍板内容，不应出现在本项目中。',
+          observedAt: baseMs + 40_000
+        }
+      ]
+    })
+
+    const input = {
+      projectPath,
+      worktreePaths: [worktreePath],
+      orcaRepoId: DEMO_REPO_ID,
+      workspaces,
+      botsRoot: path.join(dir, 'empty-bots'),
+      sessionDbPath: dbPath,
+      orcaDbPath: path.join(dir, 'missing-orca.db'),
+      kimiHome: path.join(dir, 'missing-kimi'),
+      homeDir: dir,
+      env: {}
+    }
+    const result = await collectIncremental(input)
+    assert.deepEqual(result.skipped, ['orca-db-missing', 'kimi-missing'])
+    assert.deepEqual(
+      result.items.map((item) => item.id).sort(),
+      [
+        'orca:project-chat:project-chat-1:2',
+        'orca:project-chat:project-chat-1:20',
+        'orca:project-chat:project-chat-2:2',
+        'orca:project-chat:project-chat-3:2'
+      ]
+    )
+    const byId = new Map(result.items.map((item) => [item.id, item]))
+    const first = byId.get('orca:project-chat:project-chat-1:2')!
+    assert.equal(first.source, 'project-chat')
+    assert.equal(first.kind, 'turn')
+    assert.ok(first.title.startsWith('[项目对话 · demo-app] '))
+    assert.ok(first.title.includes('项目报表口径统一按原支付订单时间归属退款'))
+    assert.ok(first.summary.startsWith('Owner: 项目报表口径统一按原支付订单时间归属退款'))
+    assert.ok(first.summary.includes('Bot结论: 最终结论：退款统计归属原支付订单时间。'))
+    assert.equal(first.summary.includes('中间草稿'), false)
+    assert.equal(first.summary.includes('You are working inside Orca'), false)
+    assert.equal(first.summary.includes('来自 Agent Mail'), false)
+    assert.equal(first.text, first.summary)
+
+    const second = byId.get('orca:project-chat:project-chat-1:20')!
+    assert.ok(second.summary.includes('Bot结论: 已确认 execution 层边界。'))
+    assert.equal(second.summary.includes('Agent Mail 之后的回复'), false)
+    assert.equal(second.summary.includes('隐藏消息'), false)
+
+    const realWorktree = fs.realpathSync.native(worktreePath)
+    const worktreeItem = byId.get('orca:project-chat:project-chat-2:2')!
+    assert.equal(worktreeItem.worktreePath, realWorktree)
+    assert.ok(worktreeItem.summary.includes('Bot结论: 已记录发版门禁。'))
+    const pathItem = byId.get('orca:project-chat:project-chat-3:2')!
+    assert.equal(pathItem.worktreePath, realWorktree)
+
+    const remaining = await collectIncremental({
+      ...input,
+      processedIds: ['orca:project-chat:project-chat-1:2']
+    })
+    assert.equal(
+      remaining.items.some((item) => item.id === 'orca:project-chat:project-chat-1:2'),
+      false
+    )
+    assert.equal(remaining.items.length, 3)
+  })
+})
+
+test('shares the chat budget pool between project chats and linked Bot turns', async () => {
+  await withTempDir(async (dir) => {
+    const projectPath = path.join(dir, 'demo-app')
+    fs.mkdirSync(projectPath, { recursive: true })
+    const botsRoot = path.join(dir, 'bots')
+    const botDir = writeBotFixture(botsRoot, 'demo-bot', {
+      name: 'Demo Bot',
+      skillProjects: [DEMO_REPO_ID]
+    })
+    const workspaces = [
+      { id: DEMO_BOT_WORKSPACE_ID, kind: 'folder', path: botDir },
+      { id: 'ws-main', kind: 'worktree', projectId: DEMO_REPO_ID, path: projectPath }
+    ]
+    const dbPath = path.join(dir, 'session.db')
+    const oldBase = Date.UTC(2025, 0, 1, 0, 0, 0)
+    const items: FakeJournalRow[] = []
+    for (let index = 0; index < 6; index += 1) {
+      const botSeq = index * 10 + 2
+      items.push({
+        sessionId: 'bot-session',
+        sequence: botSeq,
+        prompt: true,
+        text: `Bot 所有者拍板 ${index}：所有跨层查询必须经由 execution 服务执行。${'细节'.repeat(8)}`,
+        observedAt: oldBase + index * 120_000
+      })
+      items.push({
+        sessionId: 'bot-session',
+        sequence: botSeq + 2,
+        assistantProse: true,
+        text: `已确认 Bot 规则 ${index}。`,
+        observedAt: oldBase + index * 120_000 + 10_000
+      })
+      const projectSeq = index * 10 + 2
+      items.push({
+        sessionId: 'project-session',
+        sequence: projectSeq,
+        prompt: true,
+        text: `项目对话拍板 ${index}：报表口径统一按原支付订单时间归属退款。${'说明'.repeat(8)}`,
+        observedAt: oldBase + index * 120_000 + 60_000
+      })
+      items.push({
+        sessionId: 'project-session',
+        sequence: projectSeq + 2,
+        assistantProse: true,
+        text: `已确认项目规则 ${index}。`,
+        observedAt: oldBase + index * 120_000 + 70_000
+      })
+    }
+    createSessionDb(dbPath, {
+      sessions: [
+        {
+          sessionId: 'bot-session',
+          workspaceId: `folder:${DEMO_BOT_WORKSPACE_ID}`,
+          lastActivityAt: oldBase + 12 * 60_000
+        },
+        {
+          sessionId: 'project-session',
+          workspaceId: 'ws-main',
+          lastActivityAt: oldBase + 12 * 60_000 + 30_000
+        }
+      ],
+      items
+    })
+
+    const orcaDbPath = path.join(dir, 'orca', 'orchestration.db')
+    const tasks: FakeTask[] = []
+    for (let index = 0; index < 30; index += 1) {
+      tasks.push({
+        id: `task_${String(index).padStart(2, '0')}`,
+        taskTitle: `Task ${index}`,
+        spec: `Spec ${index} ${'背景'.repeat(8)}`,
+        result: `Result ${index} ${'结论'.repeat(12)}`,
+        status: 'completed',
+        createdAt: '2026-02-01 10:00:00',
+        completedAt: `2026-02-01 10:${String(index).padStart(2, '0')}:00`,
+        dispatches: [{ dispatchId: `ctx_${index}`, worktreeId: projectPath }]
+      })
+    }
+    createOrcaDb(orcaDbPath, { tasks })
+
+    const result = await collectIncremental({
+      projectPath,
+      orcaRepoId: DEMO_REPO_ID,
+      workspaces,
+      botsRoot,
+      sessionDbPath: dbPath,
+      orcaDbPath,
+      kimiHome: path.join(dir, 'missing-kimi'),
+      homeDir: dir,
+      env: {}
+    })
+    assert.equal(result.items.length, 30)
+    assert.ok(result.totalBytes <= 32 * 1024)
+    const botItems = result.items.filter((item) => item.source === 'bot-chat')
+    const projectItems = result.items.filter((item) => item.source === 'project-chat')
+    const orcaItems = result.items.filter((item) => item.source === 'orca')
+    assert.equal(botItems.length, 5)
+    assert.equal(projectItems.length, 5)
+    assert.equal(orcaItems.length, 20)
+    assert.equal(result.items[0].id, 'orca:task:task_29')
+    assert.equal(result.totalBytes, result.items.reduce((sum, item) => sum + itemBytes(item), 0))
   })
 })

@@ -66,9 +66,18 @@ import {
   isConsolidating,
   resolveExecution
 } from './consolidator'
-import { effectiveSchedule, parseTimeOfDay, startScheduler, type SchedulerHandle } from './scheduler'
+import {
+  DEFAULT_REALTIME_SCHEDULE,
+  effectiveSchedule,
+  evaluateRealtimeTrigger,
+  normalizeRealtimeOverride,
+  normalizeRealtimeSchedule,
+  parseTimeOfDay,
+  startScheduler,
+  type SchedulerHandle
+} from './scheduler'
 import { buildRunsOverview } from './runs'
-import { discoverProjectBots } from './collector'
+import { collectIncremental, discoverProjectBots } from './collector'
 
 const CLI_AGENTS = ['kimi', 'codex', 'opencode'] as const
 const HOST_ERROR_CODES = new Set([
@@ -777,6 +786,8 @@ function sanitizeScheduleOverride(input: unknown): ProjectScheduleOverride | nul
   if (raw.missedRunPolicy === 'catch-up' || raw.missedRunPolicy === 'skip') {
     out.missedRunPolicy = raw.missedRunPolicy
   }
+  const realtime = normalizeRealtimeOverride(raw.realtime)
+  if (realtime) out.realtime = realtime
   return Object.keys(out).length > 0 ? out : null
 }
 
@@ -801,6 +812,81 @@ function rulesResponse(meta: ProjectMeta | null, root: string): RulesResponse {
     globalRules: config.extractionRules,
     projectRules: meta?.rulesOverride ?? null,
     defaultRules: DEFAULT_EXTRACTION_RULES
+  }
+}
+
+async function runRealtimeProbe(
+  orca: OrcaWorkerApi,
+  root: string,
+  projects: ProjectMeta[],
+  config: GlobalConfig,
+  now: Date
+): Promise<void> {
+  if (!Array.isArray(projects) || projects.length === 0) return
+  const snapshot = await refreshOrcaSnapshot(orca)
+  for (const project of projects) {
+    if (!project || project.enabled !== true) continue
+    if (isConsolidating(project.id)) continue
+    const schedule = effectiveSchedule(config.schedule, project.scheduleOverride)
+    const realtime = normalizeRealtimeSchedule(schedule.realtime, DEFAULT_REALTIME_SCHEDULE)
+    if (!realtime.enabled) continue
+
+    const watermark = loadWatermark(project.id, root)
+    const processedIds = Array.isArray(watermark.processedIds) ? watermark.processedIds : []
+    const context = collectorContextFor(project, snapshot)
+    let collected: Awaited<ReturnType<typeof collectIncremental>> | null = null
+    try {
+      collected = await collectIncremental({
+        projectPath: project.path,
+        worktreePaths: Array.isArray(project.worktreePaths) ? project.worktreePaths : [],
+        processedIds,
+        orcaDbPath: config.collector?.orcaDbPath,
+        kimiHome: config.collector?.kimiHome,
+        sessionDbPath: config.collector?.sessionDbPath,
+        botsRoot: config.collector?.botsRoot,
+        orcaRepoId: context.orcaRepoId,
+        workspaces: context.workspaces,
+        projectName: project.name
+      })
+    } catch (error) {
+      orca.log(
+        `[realtime] collector failed for ${project.id}: ${error instanceof Error ? error.message : String(error)}`
+      )
+      continue
+    }
+    const items = collected && Array.isArray(collected.items) ? collected.items : []
+    if (items.length === 0) continue
+
+    let latestMs: number | null = null
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      const ms = typeof item.occurredAt === 'string' ? Date.parse(item.occurredAt) : Number.NaN
+      if (Number.isFinite(ms) && (latestMs === null || ms > latestMs)) latestMs = ms
+    }
+    const decision = evaluateRealtimeTrigger({
+      config: realtime,
+      newItemCount: items.length,
+      latestItemAt: latestMs,
+      lastAutoRunAt: watermark.lastConsolidatedAt ?? project.lastConsolidatedAt ?? null,
+      now
+    })
+    if (!decision.due) continue
+    if (isConsolidating(project.id)) continue
+
+    try {
+      const result = await consolidate({
+        root,
+        projectId: project.id,
+        trigger: 'debounce',
+        now,
+        collectorContext: context
+      })
+      if (result.status === 'completed') orca.panels.post('pm.changed', { projectId: project.id })
+    } catch (error) {
+      orca.log(
+        `[realtime] consolidation failed for ${project.id}: ${error instanceof Error ? error.message : String(error)}`
+      )
+    }
   }
 }
 
@@ -869,6 +955,14 @@ export default function activate(orca: OrcaWorkerApi): void {
             : {}),
           ...(input.schedule.missedRunPolicy === 'catch-up' || input.schedule.missedRunPolicy === 'skip'
             ? { missedRunPolicy: input.schedule.missedRunPolicy }
+            : {}),
+          ...(input.schedule.realtime !== undefined
+            ? {
+                realtime: normalizeRealtimeSchedule(
+                  input.schedule.realtime,
+                  config.schedule.realtime ?? DEFAULT_REALTIME_SCHEDULE
+                )
+              }
             : {})
         }
       }
@@ -1081,6 +1175,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const trigger: GlobalRunTrigger =
           rawTrigger === 'scheduled' ||
           rawTrigger === 'catch-up' ||
+          rawTrigger === 'debounce' ||
           rawTrigger === 'manual' ||
           rawTrigger === 'preview'
             ? rawTrigger
@@ -1323,6 +1418,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       if (result.status === 'completed') orca.panels.post('pm.changed', { projectId })
     },
+    realtimeProbe: (projects, config, now) => runRealtimeProbe(orca, root, projects, config, now),
     log: (message: string) => orca.log(`[scheduler] ${message}`)
   })
   schedulerHandle.start()

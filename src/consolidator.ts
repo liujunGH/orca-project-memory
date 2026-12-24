@@ -2309,7 +2309,10 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
   const dryRun = Boolean(input.dryRun)
   const runTrigger: GlobalRunTrigger = dryRun
     ? 'preview'
-    : input.trigger === 'scheduled' || input.trigger === 'catch-up' || input.trigger === 'manual'
+    : input.trigger === 'scheduled' ||
+        input.trigger === 'catch-up' ||
+        input.trigger === 'debounce' ||
+        input.trigger === 'manual'
       ? input.trigger
       : 'manual'
   const elapsedMs = (): number => Math.max(0, Math.round(Date.now() - startedAt))
@@ -2384,7 +2387,8 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       orcaRepoId: input.collectorContext?.orcaRepoId,
       workspaces: input.collectorContext?.workspaces,
       sessionDbPath: input.collectorContext?.sessionDbPath ?? config?.collector?.sessionDbPath,
-      botsRoot: input.collectorContext?.botsRoot ?? config?.collector?.botsRoot
+      botsRoot: input.collectorContext?.botsRoot ?? config?.collector?.botsRoot,
+      projectName: meta.name
     })
     const items: CollectedItem[] = (Array.isArray(collectResult?.items) ? collectResult.items : []).filter(
       (item): item is CollectedItem => Boolean(item) && typeof item === 'object'

@@ -37,9 +37,11 @@ const {
   createModelOverrideDraft,
   createScheduleOverrideDraft,
   describeGlobalScheduleStatus,
+  describeRealtimeSchedule,
   describeSchedule,
   describeScheduleWithNext,
   draftFromNote,
+  effectiveRealtimeSchedule,
   effectiveSchedule,
   emptyNoteDraft,
   filterAgentDiscovery,
@@ -72,6 +74,7 @@ const {
   missingTranslations,
   modeLabel,
   modelsForAgent,
+  normalizeRealtimeSchedule,
   parseDiffLines,
   planStatusLabel,
   projectModelCurrentText,
@@ -185,7 +188,7 @@ test('panel view model constants match the supported UI domains', () => {
 test('panel view model constants cover the runs and global views', () => {
   assert.deepEqual(VIEWS, ['project', 'runs', 'global-settings'])
   assert.deepEqual(RUN_RANGES, ['today', '7d', 'all'])
-  assert.deepEqual(RUN_TRIGGERS, ['all', 'scheduled', 'catch-up', 'manual', 'preview'])
+  assert.deepEqual(RUN_TRIGGERS, ['all', 'scheduled', 'catch-up', 'debounce', 'manual', 'preview'])
   assert.deepEqual(RUN_STATUSES, ['completed', 'skipped', 'preview', 'error'])
 })
 
@@ -2807,7 +2810,11 @@ test('settingsDraftFromConfig maps execution and schedule fields from a complete
     frequency: 'weekly',
     timeOfDay: '05:30',
     weekday: '3',
-    missedRunPolicy: 'skip'
+    missedRunPolicy: 'skip',
+    realtimeEnabled: false,
+    realtimeMinItems: '3',
+    realtimeIdleMinutes: '20',
+    realtimeCooldownMinutes: '30'
   })
   assert.equal(settingsDraftFromConfig({ execution: { mode: 'openai-http' } }).mode, 'openai-http')
   assert.equal(settingsDraftFromConfig({ execution: { mode: 'bogus' } }).mode, 'openai-http')
@@ -2824,7 +2831,11 @@ test('settingsDraftFromConfig returns the documented defaults for missing or mal
     frequency: 'daily',
     timeOfDay: '03:00',
     weekday: '0',
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtimeEnabled: false,
+    realtimeMinItems: '3',
+    realtimeIdleMinutes: '20',
+    realtimeCooldownMinutes: '30'
   }
   assert.deepEqual(settingsDraftFromConfig(), defaults)
   assert.deepEqual(settingsDraftFromConfig(null), defaults)
@@ -3096,7 +3107,8 @@ test('settings draft and payload round-trip a valid config', () => {
       frequency: 'every-2-days',
       timeOfDay: '04:30',
       weekday: 5,
-      missedRunPolicy: 'skip'
+      missedRunPolicy: 'skip',
+      realtime: { enabled: false, minItems: 3, idleMinutes: 20, cooldownMinutes: 30 }
     }
   })
 })
@@ -4394,17 +4406,17 @@ test('projectModelCurrentText switches between inherited and project override co
   assert.equal(projectModelCurrentText('en', null), 'Current: Project override (Not set)')
 })
 
-test('projectSourcesText lists linked Bots in both languages and dedupes names', () => {
-  assert.equal(projectSourcesText('zh-CN', []), '采集源：Orca 任务')
-  assert.equal(projectSourcesText('zh-CN', undefined), '采集源：Orca 任务')
-  assert.equal(projectSourcesText('en', []), 'Collection sources: Orca tasks')
+test('projectSourcesText lists project chats and linked Bots in both languages', () => {
+  assert.equal(projectSourcesText('zh-CN', []), '采集源：Orca 任务 + 项目对话')
+  assert.equal(projectSourcesText('zh-CN', undefined), '采集源：Orca 任务 + 项目对话')
+  assert.equal(projectSourcesText('en', []), 'Collection sources: Orca tasks + project chats')
   assert.equal(
     projectSourcesText('zh-CN', [{ name: 'demo-bot', folderPath: '/tmp/a' }]),
-    '采集源：Orca 任务 + 关联 Bot（demo-bot）对话拍板'
+    '采集源：Orca 任务 + 项目对话 + 关联 Bot（demo-bot）拍板'
   )
   assert.equal(
     projectSourcesText('en', [{ name: 'demo-bot', folderPath: '/tmp/a' }]),
-    'Collection sources: Orca tasks + linked Bot decisions (demo-bot)'
+    'Collection sources: Orca tasks + project chats + linked Bot decisions (demo-bot)'
   )
   assert.equal(
     projectSourcesText('zh-CN', [
@@ -4415,7 +4427,7 @@ test('projectSourcesText lists linked Bots in both languages and dedupes names',
       { folderPath: '/tmp/missing-name' },
       null
     ]),
-    '采集源：Orca 任务 + 关联 Bot（demo-bot、demo-ops）对话拍板'
+    '采集源：Orca 任务 + 项目对话 + 关联 Bot（demo-bot、demo-ops）拍板'
   )
   assert.equal(
     projectSourcesText('en', [
@@ -4423,7 +4435,114 @@ test('projectSourcesText lists linked Bots in both languages and dedupes names',
       { name: 'demo-bot' },
       { name: 'demo-ops' }
     ]),
-    'Collection sources: Orca tasks + linked Bot decisions (demo-bot, demo-ops)'
+    'Collection sources: Orca tasks + project chats + linked Bot decisions (demo-bot, demo-ops)'
+  )
+})
+
+test('realtime schedule helpers normalize, merge overrides and describe both languages', () => {
+  assert.deepEqual(normalizeRealtimeSchedule(undefined), {
+    enabled: false,
+    minItems: 3,
+    idleMinutes: 20,
+    cooldownMinutes: 30
+  })
+  assert.deepEqual(
+    normalizeRealtimeSchedule({
+      enabled: true,
+      minItems: 0,
+      idleMinutes: 999,
+      cooldownMinutes: 1
+    }),
+    { enabled: true, minItems: 1, idleMinutes: 180, cooldownMinutes: 5 }
+  )
+  assert.deepEqual(
+    normalizeRealtimeSchedule({ minItems: '12', idleMinutes: 'abc', cooldownMinutes: '45' }),
+    { enabled: false, minItems: 12, idleMinutes: 20, cooldownMinutes: 45 }
+  )
+
+  const global = { realtime: { enabled: true, minItems: 4, idleMinutes: 25, cooldownMinutes: 40 } }
+  assert.deepEqual(effectiveRealtimeSchedule(global, null), global.realtime)
+  assert.deepEqual(effectiveRealtimeSchedule(global, { realtime: { minItems: 7 } }), {
+    enabled: true,
+    minItems: 7,
+    idleMinutes: 25,
+    cooldownMinutes: 40
+  })
+  assert.deepEqual(effectiveRealtimeSchedule(global, { realtime: { enabled: false } }), {
+    enabled: false,
+    minItems: 4,
+    idleMinutes: 25,
+    cooldownMinutes: 40
+  })
+
+  assert.equal(
+    describeRealtimeSchedule('zh-CN', { enabled: true, minItems: 3, idleMinutes: 20, cooldownMinutes: 30 }),
+    '准实时已开：满 3 条或空闲 20 分钟触发（冷却 30 分钟）'
+  )
+  assert.equal(
+    describeRealtimeSchedule('en', { enabled: true, minItems: 3, idleMinutes: 20, cooldownMinutes: 30 }),
+    'Realtime on: triggers at 3 new items or after 20 min idle (cooldown 30 min)'
+  )
+  assert.equal(describeRealtimeSchedule('zh-CN', { enabled: false }), '准实时未开启')
+  assert.equal(describeRealtimeSchedule('en', null), 'Realtime off')
+
+  const draft = createScheduleOverrideDraft(global, { realtime: { enabled: false, minItems: 7 } })
+  assert.equal(draft.realtimeEnabled, false)
+  assert.equal(draft.realtimeMinItems, '7')
+  assert.equal(draft.realtimeIdleMinutes, '25')
+  assert.equal(draft.realtimeCooldownMinutes, '40')
+  assert.deepEqual(buildScheduleOverridePatch(draft, true).realtime, {
+    enabled: false,
+    minItems: 7,
+    idleMinutes: 25,
+    cooldownMinutes: 40
+  })
+
+  const payload = buildSettingsPayload({
+    realtimeEnabled: true,
+    realtimeMinItems: '99',
+    realtimeIdleMinutes: '1',
+    realtimeCooldownMinutes: '999'
+  })
+  assert.deepEqual(payload.schedule.realtime, {
+    enabled: true,
+    minItems: 20,
+    idleMinutes: 5,
+    cooldownMinutes: 360
+  })
+  assert.equal(scheduleOverrideHasValues({ realtime: { enabled: true } }), true)
+})
+
+test('debounce trigger labels, filters and bilingual copy are supported', () => {
+  assert.equal(runTriggerLabel('zh-CN', 'debounce'), '准实时')
+  assert.equal(runTriggerLabel('en', 'debounce'), 'Realtime')
+  assert.equal(runTriggerFilterLabel('zh-CN', 'debounce'), '准实时')
+  assert.equal(runTriggerFilterLabel('en', 'debounce'), 'Realtime')
+  assert.deepEqual(buildRunsQuery({ range: '7d', trigger: 'debounce' }), {
+    range: '7d',
+    trigger: 'debounce'
+  })
+  assert.equal(
+    filterRunsForDisplay(
+      [
+        { id: 'a', trigger: 'debounce' },
+        { id: 'b', trigger: 'manual' }
+      ],
+      { trigger: 'debounce' }
+    ).length,
+    1
+  )
+  assert.equal(EN['runs.trigger.debounce'], 'Realtime')
+  assert.equal(ZH['runs.trigger.debounce'], '准实时')
+  assert.equal(EN['settings.realtimeHeading'], 'Realtime debounce')
+  assert.equal(ZH['settings.realtimeHeading'], '准实时防抖整理')
+  assert.equal(
+    ZH['schedule.realtimeOn'],
+    '准实时已开：满 {minItems} 条或空闲 {idleMinutes} 分钟触发（冷却 {cooldownMinutes} 分钟）'
+  )
+  assert.equal(
+    EN['schedule.realtimeOn'],
+    'Realtime on: triggers at {minItems} new items or after {idleMinutes} min idle (cooldown {cooldownMinutes} min)'
   )
 })
 
@@ -4642,20 +4761,37 @@ test('createScheduleOverrideDraft merges global schedule with valid overrides', 
     frequency: 'daily',
     timeOfDay: '03:00',
     weekday: '0',
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtimeEnabled: false,
+    realtimeMinItems: '3',
+    realtimeIdleMinutes: '20',
+    realtimeCooldownMinutes: '30'
   })
   assert.deepEqual(createScheduleOverrideDraft(null, null), {
     frequency: 'daily',
     timeOfDay: '03:00',
     weekday: '0',
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtimeEnabled: false,
+    realtimeMinItems: '3',
+    realtimeIdleMinutes: '20',
+    realtimeCooldownMinutes: '30'
   })
   assert.deepEqual(
     createScheduleOverrideDraft(
       { frequency: 'monthly', timeOfDay: '25:00', weekday: 9, missedRunPolicy: 'sometimes' },
       { frequency: 'bogus', timeOfDay: '24:00', weekday: 9, missedRunPolicy: 'never' }
     ),
-    { frequency: 'daily', timeOfDay: '03:00', weekday: '0', missedRunPolicy: 'catch-up' }
+    {
+      frequency: 'daily',
+      timeOfDay: '03:00',
+      weekday: '0',
+      missedRunPolicy: 'catch-up',
+      realtimeEnabled: false,
+      realtimeMinItems: '3',
+      realtimeIdleMinutes: '20',
+      realtimeCooldownMinutes: '30'
+    }
   )
 
   const globalSchedule = {
@@ -4668,7 +4804,11 @@ test('createScheduleOverrideDraft merges global schedule with valid overrides', 
     frequency: 'weekly',
     timeOfDay: '05:30',
     weekday: '3',
-    missedRunPolicy: 'skip'
+    missedRunPolicy: 'skip',
+    realtimeEnabled: false,
+    realtimeMinItems: '3',
+    realtimeIdleMinutes: '20',
+    realtimeCooldownMinutes: '30'
   })
   assert.deepEqual(
     createScheduleOverrideDraft(globalSchedule, {
@@ -4681,7 +4821,11 @@ test('createScheduleOverrideDraft merges global schedule with valid overrides', 
       frequency: 'every-2-days',
       timeOfDay: '04:15',
       weekday: '5',
-      missedRunPolicy: 'catch-up'
+      missedRunPolicy: 'catch-up',
+      realtimeEnabled: false,
+      realtimeMinItems: '3',
+      realtimeIdleMinutes: '20',
+      realtimeCooldownMinutes: '30'
     }
   )
 
@@ -4697,7 +4841,11 @@ test('createScheduleOverrideDraft merges global schedule with valid overrides', 
       frequency: 'weekly',
       timeOfDay: '05:30',
       weekday: '3',
-      missedRunPolicy: 'skip'
+      missedRunPolicy: 'skip',
+      realtimeEnabled: false,
+      realtimeMinItems: '3',
+      realtimeIdleMinutes: '20',
+      realtimeCooldownMinutes: '30'
     }
   )
 
@@ -4844,7 +4992,8 @@ test('model and schedule override helpers are independent and never mutate input
     frequency: 'daily',
     timeOfDay: '04:00',
     weekday: 4,
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtime: { enabled: false, minItems: 3, idleMinutes: 20, cooldownMinutes: 30 }
   })
   assert.equal(Object.prototype.hasOwnProperty.call(modelDraft, 'frequency'), false)
   assert.equal(Object.prototype.hasOwnProperty.call(scheduleDraft, 'mode'), false)
@@ -4876,7 +5025,11 @@ test('model and schedule override helpers are independent and never mutate input
     frequency: 'daily',
     timeOfDay: '03:00',
     weekday: '0',
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtimeEnabled: false,
+    realtimeMinItems: '3',
+    realtimeIdleMinutes: '20',
+    realtimeCooldownMinutes: '30'
   })
 })
 
@@ -4891,11 +5044,15 @@ test('project override tab copy exposes the full bilingual contract', () => {
       'Applies only to the current project “{name}”. Anything not overridden inherits the global defaults.',
       '仅作用于当前项目「{name}」；未自定义项自动继承全局默认配置。'
     ],
-    ['project.sourcesNoBot', 'Collection sources: Orca tasks', '采集源：Orca 任务'],
+    [
+      'project.sourcesNoBot',
+      'Collection sources: Orca tasks + project chats',
+      '采集源：Orca 任务 + 项目对话'
+    ],
     [
       'project.sourcesBot',
-      'Collection sources: Orca tasks + linked Bot decisions ({bots})',
-      '采集源：Orca 任务 + 关联 Bot（{bots}）对话拍板'
+      'Collection sources: Orca tasks + project chats + linked Bot decisions ({bots})',
+      '采集源：Orca 任务 + 项目对话 + 关联 Bot（{bots}）拍板'
     ],
     ['project.modelCard', 'Model override', '模型覆写'],
     [

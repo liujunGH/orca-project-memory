@@ -8,6 +8,11 @@ import { execFileSync } from 'node:child_process'
 import { CATEGORIES } from './model'
 import { DEFAULT_EXTRACTION_RULES, isLegacyDefaultRules } from './rules'
 import { resolveLocale } from './i18n'
+import {
+  DEFAULT_REALTIME_SCHEDULE,
+  normalizeRealtimeOverride,
+  normalizeRealtimeSchedule
+} from './scheduler'
 import type { LanguageSetting, LocaleHints, ResolvedLocale } from './i18n'
 import type {
   Category,
@@ -359,7 +364,8 @@ export function defaultConfig(): GlobalConfig {
       frequency: 'daily',
       timeOfDay: '03:00',
       weekday: 1,
-      missedRunPolicy: 'catch-up'
+      missedRunPolicy: 'catch-up',
+      realtime: { ...DEFAULT_REALTIME_SCHEDULE }
     },
     collector: {},
     updatedAt: new Date().toISOString()
@@ -396,7 +402,11 @@ function normalizeScheduleConfig(input: unknown): ScheduleConfig {
     frequency: normalizeFrequency(record.frequency),
     timeOfDay: normalizeTimeOfDay(record.timeOfDay),
     weekday: normalizeWeekday(record.weekday),
-    missedRunPolicy: normalizeMissedRunPolicy(record.missedRunPolicy)
+    missedRunPolicy: normalizeMissedRunPolicy(record.missedRunPolicy),
+    realtime: normalizeRealtimeSchedule(
+      isRecord(record.realtime) ? record.realtime : undefined,
+      DEFAULT_REALTIME_SCHEDULE
+    )
   }
 }
 
@@ -607,6 +617,8 @@ function normalizeProjectScheduleOverride(input: unknown): ProjectScheduleOverri
   if (typeof input.missedRunPolicy === 'string') {
     out.missedRunPolicy = normalizeMissedRunPolicy(input.missedRunPolicy)
   }
+  const realtime = normalizeRealtimeOverride(input.realtime)
+  if (realtime) out.realtime = realtime
   return out
 }
 
@@ -1672,7 +1684,11 @@ function normalizeGlobalCounts(value: unknown): GlobalRunCounts {
 }
 
 function normalizeGlobalRunTrigger(value: unknown): GlobalRunTrigger {
-  return value === 'scheduled' || value === 'catch-up' || value === 'manual' || value === 'preview'
+  return value === 'scheduled' ||
+    value === 'catch-up' ||
+    value === 'debounce' ||
+    value === 'manual' ||
+    value === 'preview'
     ? value
     : 'manual'
 }
@@ -2124,6 +2140,8 @@ function promptBlockGuidance(locale: ResolvedLocale, cliPath: string, projectPat
       `  node ${cliPath} index --project "${projectPath}"`,
       '- 遇到相关主题，用以下命令读取详情（slug 取自上方的 `slug`）：',
       `  node ${cliPath} read --project "${projectPath}" --slug <slug>`,
+      '- 记不清主题或想按关键词查找时，运行：',
+      `  node ${cliPath} search --project "${projectPath}" --query "<关键词>"`,
       '- 历史记忆与最新代码冲突时，以代码为准。',
       '',
       '## 收口实时记',
@@ -2138,6 +2156,8 @@ function promptBlockGuidance(locale: ResolvedLocale, cliPath: string, projectPat
     `  node ${cliPath} index --project "${projectPath}"`,
     '- When a topic looks relevant, read it with:',
     `  node ${cliPath} read --project "${projectPath}" --slug <slug>`,
+    '- To look up memories by keyword when the topic is unclear, run:',
+    `  node ${cliPath} search --project "${projectPath}" --query "<keywords>"`,
     '- If stored memories conflict with the latest code, follow the code.',
     '',
     '## Record before finishing',

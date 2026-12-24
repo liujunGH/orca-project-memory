@@ -18,6 +18,7 @@ export interface CollectInput {
   botsRoot?: string
   orcaRepoId?: string
   workspaces?: unknown
+  projectName?: string
   /** Inject for tests; defaults to os.homedir(). */
   homeDir?: string
   now?: Date
@@ -57,9 +58,9 @@ const KIMI_PROMPT_MAX_CHARS = 200
 const BOT_OWNER_MAX_CHARS = 400
 const BOT_CONCLUSION_MAX_CHARS = 500
 const BOT_TITLE_SNIPPET_CHARS = 48
-const BOT_SESSION_LIMIT = 200
-const BOT_QUERY_LIMIT = 5000
-const BOT_ITEM_LIMIT = 200
+const CHAT_SESSION_LIMIT = 500
+const CHAT_QUERY_LIMIT = 8000
+const CHAT_ITEM_LIMIT = 200
 const BOT_RESERVED_ITEMS = 10
 const BOT_RESERVED_BYTES = 8 * 1024
 
@@ -1419,8 +1420,16 @@ function isNoiseOwnerMessage(text: string): boolean {
   if (!trimmed) return true
   if (trimmed.replace(/\s+/g, '').length < 6) return true
   if (/^\/[A-Za-z][\w-]*(?:\s+[\s\S]*)?$/.test(trimmed) && !trimmed.includes('\n')) return true
-  const normalized = trimmed
-    .toLowerCase()
+  const lower = trimmed.toLowerCase()
+  if (WORKER_PROMPT_MARKERS.some((marker) => lower.includes(marker))) return true
+  if (
+    lower.includes('=== cli commands ===') ||
+    lower.includes('=== task ===') ||
+    lower.includes('=== sub-dispatch ===')
+  ) {
+    return true
+  }
+  const normalized = lower
     .replace(/^[\s"'`“”‘’]+/, '')
     .replace(/[\s"'`“”‘’]+$/, '')
     .replace(/[。.!！?？~～,，、;；:：]+$/g, '')
@@ -1433,6 +1442,139 @@ function isNoiseOwnerMessage(text: string): boolean {
 
 function oneLineSnippet(value: string): string {
   return value.replace(/\s+/g, ' ').trim()
+}
+
+interface ProjectChatContext {
+  projectName: string
+  defaultPath: string
+  repoIds: Set<string>
+  paths: Map<string, string>
+  workspaceIds: Map<string, string>
+}
+
+function uuidFromValue(value: unknown): string {
+  const raw = asString(value).trim().toLowerCase()
+  if (!raw) return ''
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+  for (const candidate of [raw, ...raw.split(/::|:/)]) {
+    if (uuidRe.test(candidate)) return candidate
+  }
+  return ''
+}
+
+function buildProjectChatContext(input: CollectInput): ProjectChatContext {
+  const defaultPath = normalizeAnyPath(input.projectPath)
+  const projectName = firstNonEmpty([
+    input.projectName,
+    defaultPath ? path.basename(defaultPath) : path.basename(input.projectPath || ''),
+    'project'
+  ])
+  const repoIds = new Set<string>()
+  const paths = new Map<string, string>()
+  const workspaceIds = new Map<string, string>()
+  const addPath = (value: unknown): string => {
+    const raw = asString(value).trim()
+    if (!raw) return ''
+    const normalized = normalizeAnyPath(raw)
+    if (!normalized) return ''
+    if (!paths.has(normalized.toLowerCase())) paths.set(normalized.toLowerCase(), normalized)
+    return normalized
+  }
+  const addRepo = (value: unknown): void => {
+    const id = uuidFromValue(value)
+    if (id) repoIds.add(id)
+  }
+  addPath(input.projectPath)
+  for (const worktree of Array.isArray(input.worktreePaths) ? input.worktreePaths : []) {
+    addPath(worktree)
+  }
+  addRepo(input.orcaRepoId)
+
+  const rows = asWorkspaceRows(input.workspaces)
+  const workspacePathMatches = (rowPath: string): boolean => {
+    const normalized = normalizeAnyPath(rowPath)
+    return Boolean(normalized && paths.has(normalized.toLowerCase()))
+  }
+  const rowRepoValue = (row: DbRow): string =>
+    firstNonEmpty([
+      asString(row.projectId),
+      asString(row.repoId),
+      asString(row.repo_id),
+      asString(row.id)
+    ])
+
+  // First pass: workspaces whose path is the project or one of its worktrees.
+  for (const row of rows) {
+    const rowPath = asString(row.path).trim()
+    const rowId = asString(row.id).trim()
+    if (!rowPath) continue
+    if (workspacePathMatches(rowPath)) {
+      const canonical = normalizeAnyPath(rowPath)
+      addRepo(rowRepoValue(row))
+      if (rowId && canonical) workspaceIds.set(rowId.toLowerCase(), canonical)
+    }
+  }
+  // Second pass: workspaces sharing the project's repo UUID (child worktrees etc.).
+  for (const row of rows) {
+    const rowPath = asString(row.path).trim()
+    const rowId = asString(row.id).trim()
+    const repoId = uuidFromValue(rowRepoValue(row))
+    if (!repoId || !repoIds.has(repoId)) continue
+    const canonical = addPath(rowPath)
+    if (rowId && canonical) workspaceIds.set(rowId.toLowerCase(), canonical)
+  }
+
+  return { projectName, defaultPath, repoIds, paths, workspaceIds }
+}
+
+function matchProjectWorkspacePath(candidate: string, context: ProjectChatContext): string | null {
+  const raw = candidate.trim()
+  if (!raw) return null
+  const normalized = normalizeAnyPath(raw)
+  if (!normalized) return null
+  const hit = context.paths.get(normalized.toLowerCase())
+  if (hit) return hit
+  const repoName = path.basename(context.defaultPath).toLowerCase()
+  if (repoName && normalized.toLowerCase().includes(`/workspaces/${repoName}/`)) {
+    return normalized
+  }
+  return null
+}
+
+function matchProjectChatWorkspace(
+  workspaceId: string,
+  context: ProjectChatContext
+): string | null {
+  const raw = workspaceId.trim()
+  if (!raw) return null
+  const lower = raw.toLowerCase()
+  const direct = context.workspaceIds.get(lower)
+  if (direct) return direct
+  for (const repoId of context.repoIds) {
+    if (lower === repoId) return context.defaultPath
+    if (lower.startsWith(`${repoId}:`)) {
+      let suffix = raw.slice(repoId.length + 1)
+      if (suffix.startsWith(':')) suffix = suffix.slice(1)
+      if (/^path:/i.test(suffix)) suffix = suffix.slice(5)
+      const matched = matchProjectWorkspacePath(suffix, context)
+      return matched || context.defaultPath
+    }
+  }
+  const candidates: string[] = [raw]
+  if (/^path:/i.test(raw)) candidates.push(raw.slice(5))
+  for (const separator of ['::', ':']) {
+    const index = raw.indexOf(separator)
+    if (index > 0) {
+      let suffix = raw.slice(index + separator.length)
+      if (/^path:/i.test(suffix)) suffix = suffix.slice(5)
+      if (suffix) candidates.push(suffix)
+    }
+  }
+  for (const candidate of candidates) {
+    const matched = matchProjectWorkspacePath(candidate, context)
+    if (matched) return matched
+  }
+  return null
 }
 
 interface BotChatCollection {
@@ -1466,28 +1608,33 @@ async function collectBotChat(
     env: input.env,
     workspaces: input.workspaces
   })
-  if (bots.length === 0) return { items: [], bots, dbPath: null }
+  const projectContext = buildProjectChatContext(input)
 
   const workspaceToBot = new Map<string, LinkedBot>()
   for (const bot of bots) {
     const workspaceId = bot.workspaceId.trim()
     if (!workspaceId) continue
-    if (!workspaceToBot.has(workspaceId)) workspaceToBot.set(workspaceId, bot)
+    const lower = workspaceId.toLowerCase()
+    if (!workspaceToBot.has(lower)) workspaceToBot.set(lower, bot)
     if (/^folder:/i.test(workspaceId)) {
-      const plain = workspaceId.slice(workspaceId.indexOf(':') + 1)
+      const plain = workspaceId.slice(workspaceId.indexOf(':') + 1).toLowerCase()
       if (plain && !workspaceToBot.has(plain)) workspaceToBot.set(plain, bot)
     }
   }
-  const workspaceKeys = [...workspaceToBot.keys()]
-  if (workspaceKeys.length === 0) return { items: [], bots, dbPath: null }
 
+  const env = input.env ?? process.env
+  const explicitSessionDb =
+    (typeof input.sessionDbPath === 'string' && input.sessionDbPath.trim()) ||
+    envValue(env, 'ORCA_PROJECT_MEMORY_SESSION_DB')
   const dbPath = resolveOrDefaultSessionDbPath({
     sessionDbPath: input.sessionDbPath,
     homeDir: input.homeDir,
-    env: input.env
+    env
   })
   if (!dbPath || !fs.existsSync(dbPath)) {
-    addSkipped(skipped, 'orca-session-db-missing')
+    if (bots.length > 0 || explicitSessionDb) {
+      addSkipped(skipped, 'orca-session-db-missing')
+    }
     return { items: [], bots, dbPath: dbPath || null }
   }
 
@@ -1507,45 +1654,60 @@ async function collectBotChat(
   let db: SqliteDatabase | null = null
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
-    const workspacePlaceholders = workspaceKeys.map(() => '?').join(', ')
     let sessionRows: unknown[]
     try {
       sessionRows = db
         .prepare(
           `SELECT session_id, workspace_id, last_activity_at
            FROM journal_chat_state
-           WHERE workspace_id IN (${workspacePlaceholders})
            ORDER BY COALESCE(last_activity_at, 0) DESC
-           LIMIT ${BOT_SESSION_LIMIT}`
+           LIMIT ${CHAT_SESSION_LIMIT}`
         )
-        .all(...workspaceKeys)
+        .all()
     } catch {
       // Tolerate a minimal journal_chat_state schema without last_activity_at.
       sessionRows = db
         .prepare(
           `SELECT session_id, workspace_id, NULL AS last_activity_at
            FROM journal_chat_state
-           WHERE workspace_id IN (${workspacePlaceholders})
-           LIMIT ${BOT_SESSION_LIMIT}`
+           LIMIT ${CHAT_SESSION_LIMIT}`
         )
-        .all(...workspaceKeys)
+        .all()
     }
 
-    interface SessionInfo {
+    interface ChatSessionInfo {
       sessionId: string
       workspaceId: string
       lastActivityAt: unknown
+      kind: 'bot' | 'project'
+      bot?: LinkedBot
+      matchedPath?: string
     }
-    const sessions = new Map<string, SessionInfo>()
+    const sessions = new Map<string, ChatSessionInfo>()
     for (const rawRow of sessionRows) {
       const row = asRow(rawRow)
       const sessionId = asString(row.session_id).trim()
       const workspaceId = asString(row.workspace_id).trim()
-      if (!sessionId || !workspaceId || !workspaceToBot.has(workspaceId)) continue
+      if (!sessionId || !workspaceId) continue
+      const bot = workspaceToBot.get(workspaceId.toLowerCase())
+      if (bot) {
+        sessions.set(sessionId, {
+          sessionId,
+          workspaceId,
+          lastActivityAt: row.last_activity_at,
+          kind: 'bot',
+          bot
+        })
+        continue
+      }
+      const matchedPath = matchProjectChatWorkspace(workspaceId, projectContext)
+      if (!matchedPath) continue
       sessions.set(sessionId, {
         sessionId,
         workspaceId,
-        lastActivityAt: row.last_activity_at
+        lastActivityAt: row.last_activity_at,
+        kind: 'project',
+        matchedPath
       })
     }
     if (sessions.size === 0) return { items: [], bots, dbPath }
@@ -1564,7 +1726,7 @@ async function collectBotChat(
            AND hidden = 0
            AND (prompt = 1 OR assistant_prose = 1)
          ORDER BY session_id ASC, sequence ASC
-         LIMIT ${BOT_QUERY_LIMIT}`
+         LIMIT ${CHAT_QUERY_LIMIT}`
       )
       .all(...sessionIds)
 
@@ -1604,15 +1766,20 @@ async function collectBotChat(
         .map((row) => row.sequence)
         .sort((a, b) => a - b)
       const assistantRows = rows.filter((row) => row.assistant && !row.prompt)
-      const bot = workspaceToBot.get(session.workspaceId)
-      if (!bot) continue
+      if (session.kind === 'bot' && !session.bot) continue
 
       for (const row of rows) {
         if (!row.owner) continue
         const ownerText = cleanConversationText(payloadText(row.payloadJson))
         if (!ownerText || isNoiseOwnerMessage(ownerText)) continue
-        const id = botChatItemId(session.sessionId, row.sequence)
-        if (isProcessed(processedIds, [id, `bot-chat:${id}`])) continue
+        const isBot = session.kind === 'bot'
+        const id = isBot
+          ? botChatItemId(session.sessionId, row.sequence)
+          : `orca:project-chat:${session.sessionId}:${row.sequence}`
+        const processedCandidates = isBot
+          ? [id, `bot-chat:${id}`]
+          : [id, `project-chat:${id}`]
+        if (isProcessed(processedIds, processedCandidates)) continue
 
         const nextPromptSequence = promptSequences.find((sequence) => sequence > row.sequence)
         let paired = ''
@@ -1628,7 +1795,9 @@ async function collectBotChat(
         const ownerExcerpt = clampChars(ownerText, BOT_OWNER_MAX_CHARS)
         const conclusion = paired ? clampChars(paired, BOT_CONCLUSION_MAX_CHARS) : ''
         const snippet = clampChars(oneLineSnippet(ownerText), BOT_TITLE_SNIPPET_CHARS)
-        const title = `[所有者拍板 · ${bot.name}] ${snippet}`
+        const title = isBot
+          ? `[所有者拍板 · ${session.bot ? session.bot.name : ''}] ${snippet}`
+          : `[项目对话 · ${projectContext.projectName}] ${snippet}`
         const text = `Owner: ${ownerExcerpt}\nBot结论: ${conclusion || '（无配对回复）'}`
         const occurredAt =
           payloadObservedAt(row.payloadJson) ||
@@ -1636,18 +1805,22 @@ async function collectBotChat(
           fallbackOccurredAt
         items.push({
           id,
-          source: 'bot-chat',
+          source: isBot ? 'bot-chat' : 'project-chat',
           kind: 'turn',
           title,
           summary: text,
           text,
           occurredAt,
-          worktreePath: bot.folderPath
+          worktreePath: isBot
+            ? session.bot
+              ? session.bot.folderPath
+              : projectContext.defaultPath
+            : session.matchedPath || projectContext.defaultPath
         })
       }
     }
     items.sort(compareCollectedItems)
-    return { items: items.slice(0, BOT_ITEM_LIMIT), bots, dbPath }
+    return { items: items.slice(0, CHAT_ITEM_LIMIT), bots, dbPath }
   } catch {
     addSkipped(skipped, 'orca-session-db-error')
     return { items: [], bots, dbPath }
@@ -1671,9 +1844,9 @@ function compareCollectedItems(a: CollectedItem, b: CollectedItem): number {
   if (aMs !== null && bMs !== null && aMs !== bMs) return bMs - aMs
   if (aMs === null && bMs !== null) return 1
   if (aMs !== null && bMs === null) return -1
-  // Deterministic tie-break: Orca, Bot chat, then Kimi; then id ascending.
+  // Deterministic tie-break: Orca, chat turns, then Kimi; then id ascending.
   const sourceRank = (source: CollectedItem['source']): number =>
-    source === 'orca' ? 0 : source === 'bot-chat' ? 1 : 2
+    source === 'orca' ? 0 : source === 'bot-chat' || source === 'project-chat' ? 1 : 2
   const aSource = sourceRank(a.source)
   const bSource = sourceRank(b.source)
   if (aSource !== bSource) return aSource - bSource

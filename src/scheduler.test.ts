@@ -2,12 +2,15 @@
 import { assert, test } from 'orca/testing'
 import type { GlobalConfig, ProjectMeta, ProjectScheduleOverride, ScheduleConfig } from './model'
 import {
+  DEFAULT_REALTIME_SCHEDULE,
   DEFAULT_SCHEDULE,
   SCHEDULE_GRACE_MS,
   computeNextRunAt,
   createScheduler,
   effectiveSchedule,
+  evaluateRealtimeTrigger,
   evaluateSchedule,
+  normalizeRealtimeSchedule,
   normalizeSchedule,
   parseTimeOfDay,
   scheduledSlotAt,
@@ -76,7 +79,14 @@ test('DEFAULT_SCHEDULE and SCHEDULE_GRACE_MS expose the documented defaults', ()
     frequency: 'daily',
     timeOfDay: '03:00',
     weekday: 1,
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtime: DEFAULT_REALTIME_SCHEDULE
+  })
+  assert.deepEqual(DEFAULT_REALTIME_SCHEDULE, {
+    enabled: false,
+    minItems: 3,
+    idleMinutes: 20,
+    cooldownMinutes: 30
   })
   assert.equal(SCHEDULE_GRACE_MS, 15 * 60 * 1000)
 })
@@ -91,7 +101,8 @@ test('normalizeSchedule fills in defaults and copies the base', () => {
     frequency: 'weekly',
     timeOfDay: '05:30',
     weekday: 0,
-    missedRunPolicy: 'skip'
+    missedRunPolicy: 'skip',
+    realtime: { ...DEFAULT_REALTIME_SCHEDULE }
   }
   assert.deepEqual(normalizeSchedule({ enabled: false }, base), { ...base, enabled: false })
   assert.deepEqual(normalizeSchedule({}, base), base)
@@ -110,7 +121,8 @@ test('normalizeSchedule rejects invalid values in favor of base or defaults', ()
     frequency: 'weekly',
     timeOfDay: '05:30',
     weekday: 0,
-    missedRunPolicy: 'skip'
+    missedRunPolicy: 'skip',
+    realtime: { ...DEFAULT_REALTIME_SCHEDULE }
   }
   const invalid = loose({
     frequency: 'monthly',
@@ -145,7 +157,8 @@ test('normalizeSchedule rejects invalid values in favor of base or defaults', ()
       frequency: 'every-2-days',
       timeOfDay: '00:00',
       weekday: 6,
-      missedRunPolicy: 'catch-up'
+      missedRunPolicy: 'catch-up',
+      realtime: { ...DEFAULT_REALTIME_SCHEDULE }
     }
   )
   assert.deepEqual(normalizeSchedule({ timeOfDay: '23:59', weekday: 0 }, base), {
@@ -160,7 +173,8 @@ test('effectiveSchedule merges only defined project override fields over the glo
     frequency: 'daily',
     timeOfDay: '03:00',
     weekday: 1,
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtime: { ...DEFAULT_REALTIME_SCHEDULE }
   }
   assert.deepEqual(effectiveSchedule(global, null), global)
   assert.deepEqual(effectiveSchedule(global, undefined), global)
@@ -172,7 +186,8 @@ test('effectiveSchedule merges only defined project override fields over the glo
     frequency: 'weekly',
     timeOfDay: '22:15',
     weekday: 0,
-    missedRunPolicy: 'catch-up'
+    missedRunPolicy: 'catch-up',
+    realtime: { ...DEFAULT_REALTIME_SCHEDULE }
   })
 
   const invalidOverride = {
@@ -502,6 +517,154 @@ test('evaluateSchedule weekly uses weekday 0 for Sunday and wraps to the previou
   // Same-day Saturday with a late evening time.
   const saturday = schedule({ frequency: 'weekly', timeOfDay: '23:30', weekday: 6 })
   assert.equal(scheduledSlotAt(at(2026, 11, 26, 23, 30), saturday)?.getTime(), at(2026, 11, 26, 23, 30).getTime())
+})
+
+test('normalizeRealtimeSchedule clamps bounds and merges project overrides', () => {
+  assert.deepEqual(normalizeRealtimeSchedule(undefined), DEFAULT_REALTIME_SCHEDULE)
+  assert.deepEqual(normalizeRealtimeSchedule(null), DEFAULT_REALTIME_SCHEDULE)
+  assert.deepEqual(
+    normalizeRealtimeSchedule({
+      enabled: true,
+      minItems: 0,
+      idleMinutes: 999,
+      cooldownMinutes: 1
+    }),
+    { enabled: true, minItems: 1, idleMinutes: 180, cooldownMinutes: 5 }
+  )
+  assert.deepEqual(
+    normalizeRealtimeSchedule({ minItems: 99, idleMinutes: -5, cooldownMinutes: 999 }),
+    { enabled: false, minItems: 20, idleMinutes: 5, cooldownMinutes: 360 }
+  )
+  assert.deepEqual(
+    normalizeRealtimeSchedule({ minItems: '12', idleMinutes: 'abc', cooldownMinutes: '45' }),
+    { enabled: false, minItems: 12, idleMinutes: 20, cooldownMinutes: 45 }
+  )
+  const base = schedule()
+  const merged = effectiveSchedule(base, { realtime: { enabled: true, minItems: 5 } })
+  assert.deepEqual(merged.realtime, {
+    enabled: true,
+    minItems: 5,
+    idleMinutes: 20,
+    cooldownMinutes: 30
+  })
+  // An unrelated override keeps the global realtime config untouched.
+  assert.deepEqual(effectiveSchedule(base, { missedRunPolicy: 'skip' }).realtime, base.realtime)
+})
+
+test('evaluateRealtimeTrigger covers disabled, no-items, cooldown, threshold, idle and waiting', () => {
+  const now = at(2026, 11, 24, 12, 0)
+  const base = { enabled: true, minItems: 3, idleMinutes: 20, cooldownMinutes: 30 }
+  const minutesAgo = (n: number): Date => new Date(now.getTime() - n * 60_000)
+
+  assert.deepEqual(
+    evaluateRealtimeTrigger({ config: { ...base, enabled: false }, newItemCount: 5, now }),
+    { due: false, reason: 'disabled' }
+  )
+  assert.deepEqual(evaluateRealtimeTrigger({ config: base, newItemCount: 0, now }), {
+    due: false,
+    reason: 'no-items'
+  })
+  assert.deepEqual(evaluateRealtimeTrigger({ config: base, newItemCount: -2, now }), {
+    due: false,
+    reason: 'no-items'
+  })
+  assert.deepEqual(
+    evaluateRealtimeTrigger({
+      config: base,
+      newItemCount: 5,
+      latestItemAt: minutesAgo(120),
+      lastAutoRunAt: minutesAgo(29),
+      now
+    }),
+    { due: false, reason: 'cooldown' }
+  )
+  assert.deepEqual(
+    evaluateRealtimeTrigger({
+      config: base,
+      newItemCount: 3,
+      latestItemAt: minutesAgo(1),
+      lastAutoRunAt: minutesAgo(30),
+      now
+    }),
+    { due: true, reason: 'threshold' }
+  )
+  assert.deepEqual(
+    evaluateRealtimeTrigger({
+      config: base,
+      newItemCount: 1,
+      latestItemAt: minutesAgo(20),
+      lastAutoRunAt: null,
+      now
+    }),
+    { due: true, reason: 'idle' }
+  )
+  assert.deepEqual(
+    evaluateRealtimeTrigger({
+      config: base,
+      newItemCount: 1,
+      latestItemAt: minutesAgo(19),
+      now
+    }),
+    { due: false, reason: 'waiting' }
+  )
+  assert.deepEqual(
+    evaluateRealtimeTrigger({
+      config: base,
+      newItemCount: 2,
+      latestItemAt: 'not-a-date',
+      now
+    }),
+    { due: false, reason: 'waiting' }
+  )
+  // Also accepts a full ScheduleConfig with nested realtime settings.
+  assert.deepEqual(
+    evaluateRealtimeTrigger({
+      config: daily({ realtime: { ...base, minItems: 2 } }),
+      newItemCount: 2,
+      now
+    }),
+    { due: true, reason: 'threshold' }
+  )
+})
+
+test('createScheduler runs realtimeProbe on the shared tick every two minutes even when schedule is off', async () => {
+  let current = at(2026, 11, 24, 12, 0)
+  const probes: number[] = []
+  const handle = createScheduler({
+    now: () => current,
+    loadConfig: () => config({ enabled: false }),
+    loadProjects: () => [project('a')],
+    getLastRunAt: () => null,
+    run: async () => {},
+    realtimeProbe: (_projects, _cfg, now) => {
+      probes.push(now.getTime())
+    }
+  })
+
+  await handle.tick()
+  assert.deepEqual(probes, [current.getTime()])
+  current = at(2026, 11, 24, 12, 1)
+  await handle.tick()
+  assert.equal(probes.length, 1)
+  current = at(2026, 11, 24, 12, 2)
+  await handle.tick()
+  assert.deepEqual(probes, [at(2026, 11, 24, 12, 0).getTime(), current.getTime()])
+
+  const logs: string[] = []
+  const failing = createScheduler({
+    now: () => current,
+    loadConfig: () => config({ enabled: false }),
+    loadProjects: () => [project('a')],
+    getLastRunAt: () => null,
+    run: async () => {},
+    realtimeProbe: () => {
+      throw new Error('probe boom')
+    },
+    log: (message) => logs.push(message)
+  })
+  await failing.tick()
+  assert.equal(logs.length, 1)
+  assert.match(logs[0] ?? '', /probe boom/)
 })
 
 test('createScheduler tick runs due projects sequentially in order', async () => {

@@ -46,7 +46,10 @@ node ~/.orca/project-memory/bin/pmem.mjs index --project '<repo-path>'
 # 2) Read a specific topic on demand
 node ~/.orca/project-memory/bin/pmem.mjs read --project '<repo-path>' --slug '<slug>'
 
-# 3) Save or update a durable memory in real time (validates secrets/limits, rebuilds index, commits to local Git)
+# 3) Search memories by keywords (multi-term, case-insensitive, weighted title/slug/summary/Why/How/body)
+node ~/.orca/project-memory/bin/pmem.mjs search --project '<repo-path>' --query '<keywords>' [--limit 10] [--json]
+
+# 4) Save or update a durable memory in real time (validates secrets/limits, rebuilds index, commits to local Git)
 node ~/.orca/project-memory/bin/pmem.mjs save \
   --project '<repo-path>' \
   --title '<concise title>' \
@@ -57,16 +60,17 @@ node ~/.orca/project-memory/bin/pmem.mjs save \
   [--slug '<semantic-kebab-slug>'] \
   [--expires '<ISO-8601, required for temp>']
 
-# 4) Emit a compact prompt block (--lang auto|en|zh-CN)
+# 5) Emit a compact prompt block (--lang auto|en|zh-CN)
 node ~/.orca/project-memory/bin/pmem.mjs prompt-block --project '<repo-path>' --lang en
 
-# 5) Sweep expired temp notes
+# 6) Sweep expired temp notes
 node ~/.orca/project-memory/bin/pmem.mjs sweep --project '<repo-path>' --json
 ```
 
 ### Admission Gate (Pitfall-Prevention Standard)
 - **Allow**: `reference` (authoritative architecture/files/commands/contracts), `convention` (branch rules, approved non-bug boundaries, recurring environment pitfalls), `temp` (short-term release/code gates with mandatory `expiresAt`).
 - **Forbid**: credentials/tokens, one-off acceptance metrics/reports, `/tmp/` scratch todo lists, transient runtime snapshots, probe experiments, and volatile code details easily found via `grep`.
+- **Check before starting**: the generated `prompt-block` includes both `read --slug` and `search --query` examples, so workers can jump straight to relevant notes without loading the whole index.
 
 ---
 
@@ -82,9 +86,9 @@ orca plugin dev request local.project-memory pm.overview --json
 orca plugin dev request local.project-memory pm.probeModels \
   --data '{"baseUrl":"http://127.0.0.1:<port>/v1"}' --json
 
-# Save global defaults (engine + daily schedule with catch-up after sleep)
+# Save global defaults (engine + daily schedule with catch-up after sleep; optional schedule.realtime debounce)
 orca plugin dev request local.project-memory pm.saveGlobalSettings \
-  --data '{"execution":{"mode":"openai-http","baseUrl":"http://127.0.0.1:<port>/v1","model":"<model-id>"},"schedule":{"enabled":true,"frequency":"daily","timeOfDay":"03:30","missedRunPolicy":"catch-up"}}' --json
+  --data '{"execution":{"mode":"openai-http","baseUrl":"http://127.0.0.1:<port>/v1","model":"<model-id>"},"schedule":{"enabled":true,"frequency":"daily","timeOfDay":"03:30","missedRunPolicy":"catch-up","realtime":{"enabled":true,"minItems":3,"idleMinutes":20,"cooldownMinutes":30}}}' --json
 
 # Enable scheduled consolidation for a project (with optional scheduleOverride/modelOverride/rulesOverride)
 orca plugin dev request local.project-memory pm.saveProjectSettings \
@@ -128,5 +132,5 @@ orca plugin dev request local.project-memory pm.deleteNote \
 ## 6. Operational SOP & Safety Guardrails
 
 1. **Onboarding**: Configure the global engine → verify models with `pm.probeModels` → run one `dryRun: true` preview on a target project to verify quality → enable global schedule and opt-in active projects (`daily` for active repos, `weekly` override for low-frequency repos).
-2. **Routine Audit**: Check `pm.runs` to confirm scheduled runs fire on time, idle projects record `skipped` (0 tokens), and token usage stays bounded; review recent Git diffs and reject noisy notes while tightening extraction rules.
+2. **Routine Audit**: Check `pm.runs` to confirm scheduled runs fire on time, idle projects record `skipped` (0 tokens), realtime `debounce` probes stay quiet (no `skipped` noise when nothing is new), and token usage stays bounded; review recent Git diffs and reject noisy notes while tightening extraction rules.
 3. **Safety**: Never log or print `secrets.json` or API keys; always preview (`dryRun: true`) before bulk changes; never disable unrelated running plugins; never push or tag the plugin repository without explicit user approval.
