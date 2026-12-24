@@ -8,6 +8,7 @@ import {
   CATEGORY_FILTERS,
   FREQUENCIES,
   LANGUAGE_SETTINGS,
+  MAX_RPC_TIMEOUT_MS,
   MISSED_POLICIES,
   RUN_RANGES,
   RUN_TRIGGERS,
@@ -722,7 +723,7 @@ function currentEffectiveTimeoutMs() {
 }
 
 function consolidateRpcTimeoutMs() {
-  return rpcTimeoutMsForModel(currentEffectiveTimeoutMs())
+  return Math.min(MAX_RPC_TIMEOUT_MS, rpcTimeoutMsForModel(currentEffectiveTimeoutMs()))
 }
 
 function currentDetail() {

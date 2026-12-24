@@ -15,6 +15,7 @@ const {
   MESSAGES,
   MESSAGE_KEYS,
   MISSED_POLICIES,
+  MAX_RPC_TIMEOUT_MS,
   RUN_RANGES,
   RUN_STATUSES,
   RUN_TRIGGERS,
@@ -3034,11 +3035,12 @@ test('timeout helpers normalize seconds, legacy default and RPC margin', () => {
     assert.equal(timeoutSecondsToMs(bad), null, `invalid seconds ${String(bad)}`)
   }
 
-  assert.equal(rpcTimeoutMsForModel(120000), 150000)
-  assert.equal(rpcTimeoutMsForModel(150000), 180000)
-  assert.equal(rpcTimeoutMsForModel(300000), 330000)
-  assert.equal(rpcTimeoutMsForModel(undefined), 150000)
-  assert.equal(rpcTimeoutMsForModel('bad'), 150000)
+  assert.equal(MAX_RPC_TIMEOUT_MS, 120000)
+  for (const effective of [120000, 150000, 300000, 30000, undefined, 'bad', -1]) {
+    const timeout = rpcTimeoutMsForModel(effective)
+    assert.equal(timeout, 120000, `RPC timeout for ${String(effective)}`)
+    assert.ok(timeout <= 120000, 'RPC timeout must never exceed the Orca Host limit')
+  }
 
   assert.equal(translate('en', 'settings.timeoutLabel'), 'Model timeout (seconds)')
   assert.equal(translate('zh-CN', 'settings.timeoutLabel'), '模型超时（秒）')

@@ -28,6 +28,7 @@ export const DEFAULT_TIMEOUT_MS = 120000
 export const MIN_TIMEOUT_MS = 10000
 export const MAX_TIMEOUT_MS = 300000
 export const LEGACY_DEFAULT_TIMEOUT_MS = 60000
+export const MAX_RPC_TIMEOUT_MS = 120000
 export const SETTINGS_TIMEOUT_MIN_SECONDS = 30
 export const SETTINGS_TIMEOUT_MAX_SECONDS = 300
 export const SETTINGS_TIMEOUT_DEFAULT_SECONDS = 120
@@ -378,7 +379,7 @@ const EN = {
   'settings.executionModeLabel': 'Execution mode',
   'settings.timeoutLabel': 'Model timeout (seconds)',
   'settings.timeoutPlaceholder': '120',
-  'settings.timeoutHelp': 'Model request timeout, 30–300 seconds (default 120). Applies to HTTP requests and Agent CLI runs.',
+  'settings.timeoutHelp': 'Model request timeout, 30–300 seconds (default 120). Applies to HTTP requests and Agent CLI runs. Background runs support up to 300s; manual panel sync waits at most 120s per RPC.',
   'settings.timeoutError': 'Timeout must be a whole number between 30 and 300 seconds.',
   'settings.openaiCard': 'OpenAI-compatible API',
   'settings.baseUrlLabel': 'Base URL',
@@ -928,7 +929,7 @@ const ZH = {
   'settings.executionModeLabel': '执行方式',
   'settings.timeoutLabel': '模型超时（秒）',
   'settings.timeoutPlaceholder': '120',
-  'settings.timeoutHelp': '模型请求超时时间，范围 30–300 秒（默认 120 秒），适用于 HTTP 请求与 Agent CLI。',
+  'settings.timeoutHelp': '模型请求超时时间，范围 30–300 秒（默认 120 秒），适用于 HTTP 请求与 Agent CLI；后台整理支持最长 300 秒，手动面板同步单次 RPC 最多等待 120 秒。',
   'settings.timeoutError': '模型超时必须是 30 到 300 之间的整数（秒）。',
   'settings.openaiCard': 'OpenAI 兼容接口',
   'settings.baseUrlLabel': '接口地址（Base URL）',
@@ -2524,7 +2525,9 @@ export function rpcTimeoutMsForModel(effectiveTimeoutMs) {
     effectiveTimeoutMs > 0
       ? Math.round(effectiveTimeoutMs)
       : DEFAULT_TIMEOUT_MS
-  return Math.max(base + 30_000, 150_000)
+  // The Orca Host rejects plugin.request timeoutMs > 120000; background runs keep their own
+  // longer model timeout inside the worker, while manual panel RPCs cap at 120 seconds.
+  return Math.min(MAX_RPC_TIMEOUT_MS, Math.max(base + 15_000, MAX_RPC_TIMEOUT_MS))
 }
 
 export function settingsDraftFromConfig(config) {
