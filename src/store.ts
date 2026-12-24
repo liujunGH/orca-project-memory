@@ -18,6 +18,8 @@ import type {
   Category,
   CollectorConfig,
   CommitDiffInfo,
+  ConsolidateJobRequest,
+  ConsolidateJobView,
   ExecutionConfig,
   GitCommitInfo,
   GlobalConfig,
@@ -394,6 +396,7 @@ export function defaultConfig(): GlobalConfig {
       realtime: { ...DEFAULT_REALTIME_SCHEDULE }
     },
     collector: {},
+    auditAutoDelete: false,
     updatedAt: new Date().toISOString()
   }
 }
@@ -460,11 +463,14 @@ function normalizeExecutionConfig(
   }
   const model = typeof input.model === 'string' ? input.model.trim() : base.model
   const agent = typeof input.agent === 'string' ? input.agent.trim() : base.agent
+  const explicit = input.timeoutExplicit === true
   const timeoutMs =
     typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
-      ? normalizeTimeoutMs(input.timeoutMs)
+      ? normalizeTimeoutMs(input.timeoutMs, { explicit })
       : base.timeoutMs
-  return { mode, baseUrl, model, agent, timeoutMs }
+  const out: ExecutionConfig = { mode, baseUrl, model, agent, timeoutMs }
+  if (explicit) out.timeoutExplicit = true
+  return out
 }
 
 function normalizeCollectorConfig(input: unknown): CollectorConfig {
@@ -501,8 +507,15 @@ function normalizeConfig(raw: unknown): GlobalConfig {
     execution: normalizeExecutionConfig(executionInput),
     schedule: normalizeScheduleConfig(scheduleInput),
     collector: normalizeCollectorConfig(collectorInput),
+    auditAutoDelete: raw.auditAutoDelete === true,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : base.updatedAt
   }
+}
+
+function needsLegacyTimeoutMigration(raw: unknown): boolean {
+  if (!isRecord(raw) || !isRecord(raw.execution)) return false
+  if (raw.execution.timeoutExplicit === true) return false
+  return raw.execution.timeoutMs === 60000
 }
 
 export function loadConfig(root?: string): GlobalConfig {
@@ -511,11 +524,13 @@ export function loadConfig(root?: string): GlobalConfig {
   const raw = readJsonFile(file)
   if (raw === null) return defaultConfig()
   const normalized = normalizeConfig(raw)
-  if (isRecord(raw) && isLegacyDefaultRules(raw.extractionRules)) {
+  const legacyRules = isRecord(raw) && isLegacyDefaultRules(raw.extractionRules)
+  const legacyTimeout = needsLegacyTimeoutMigration(raw)
+  if (legacyRules || legacyTimeout) {
     try {
       const upgraded: GlobalConfig = {
         ...normalized,
-        extractionRules: DEFAULT_EXTRACTION_RULES,
+        ...(legacyRules ? { extractionRules: DEFAULT_EXTRACTION_RULES } : {}),
         updatedAt: new Date().toISOString()
       }
       atomicWrite(file, `${JSON.stringify(upgraded, null, 2)}\n`, 0o600)
@@ -534,13 +549,21 @@ export function saveConfig(patch: Partial<GlobalConfig>, root?: string): GlobalC
   const executionPatch = isRecord(record.execution) ? pickDefined(record.execution) : {}
   const schedulePatch = isRecord(record.schedule) ? pickDefined(record.schedule) : {}
   const collectorPatch = isRecord(record.collector) ? pickDefined(record.collector) : {}
+  const mergedExecution: Record<string, unknown> = { ...existing.execution, ...executionPatch }
+  if (executionPatch.timeoutMs !== undefined && executionPatch.timeoutExplicit === undefined) {
+    delete mergedExecution.timeoutExplicit
+  }
   const config: GlobalConfig = {
     version: 1,
     extractionRules:
       typeof record.extractionRules === 'string' ? record.extractionRules : existing.extractionRules,
-    execution: normalizeExecutionConfig({ ...existing.execution, ...executionPatch }, { strictBaseUrl: true }),
+    execution: normalizeExecutionConfig(mergedExecution, { strictBaseUrl: true }),
     schedule: normalizeScheduleConfig({ ...existing.schedule, ...schedulePatch }),
     collector: normalizeCollectorConfig({ ...existing.collector, ...collectorPatch }),
+    auditAutoDelete:
+      typeof record.auditAutoDelete === 'boolean'
+        ? record.auditAutoDelete
+        : existing.auditAutoDelete === true,
     updatedAt: new Date().toISOString()
   }
   atomicWrite(path.join(rootDir, 'config.json'), `${JSON.stringify(config, null, 2)}\n`, 0o600)
@@ -676,7 +699,7 @@ function normalizeProjectModelOverride(
   if (typeof input.model === 'string') out.model = input.model.trim()
   if (typeof input.agent === 'string') out.agent = input.agent.trim()
   if (typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
-    out.timeoutMs = normalizeTimeoutMs(input.timeoutMs)
+    out.timeoutMs = normalizeTimeoutMs(input.timeoutMs, { explicit: true })
   }
   return out
 }
@@ -1167,6 +1190,9 @@ export function saveNote(
   }
   const category = input.category
   const expiresAt = normalizeExpiresAt(input.expiresAt)
+  if (category === 'temp' && !expiresAt) {
+    throw new MemoryError('INVALID_INPUT', 'temp memories require expiresAt (ISO 8601).')
+  }
   let explicitSlug: string | undefined
   if (input.slug !== undefined && input.slug !== null) {
     if (!isSafeSlug(input.slug)) {
@@ -1284,8 +1310,17 @@ export function deleteNote(
   const note = getNote(projectId, slugOrId, rootDir)
   if (!note) throw new MemoryError('INVALID_INPUT', `Note not found: ${slugOrId}`)
   const projectDir = getProjectDir(projectId, rootDir)
+  const topicPath = path.join(projectDir, 'topics', `${note.slug}.md`)
+  let original = note.content ?? ''
   try {
-    fs.rmSync(path.join(projectDir, 'topics', `${note.slug}.md`), { force: true })
+    original = fs.readFileSync(topicPath, 'utf8')
+  } catch {
+    // fall back to the parsed note content
+  }
+  const stamp = now.toISOString().replace(/[:.]/g, '-')
+  atomicWrite(path.join(projectDir, 'trash', `${stamp}-${note.slug}.md`), original, 0o600)
+  try {
+    fs.rmSync(topicPath, { force: true })
   } catch {
     // treat as already removed
   }
@@ -1848,6 +1883,82 @@ export function appendGlobalRun(
 // ---------------------------------------------------------------------------
 // Git
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Persisted consolidation jobs / pending previews
+
+function consolidateJobFilePath(projectId: string, root?: string): string {
+  if (typeof projectId !== 'string' || !PROJECT_ID_RE.test(projectId)) {
+    throw new MemoryError('INVALID_INPUT', 'Invalid project id.')
+  }
+  return path.join(resolveRoot(root), 'jobs', `${projectId}.json`)
+}
+
+function normalizeConsolidateJobRequest(input: unknown): ConsolidateJobRequest | undefined {
+  if (!isRecord(input)) return undefined
+  const out: ConsolidateJobRequest = {}
+  if (typeof input.dryRun === 'boolean') out.dryRun = input.dryRun
+  if (
+    input.trigger === 'scheduled' ||
+    input.trigger === 'catch-up' ||
+    input.trigger === 'debounce' ||
+    input.trigger === 'manual' ||
+    input.trigger === 'preview'
+  ) {
+    out.trigger = input.trigger
+  }
+  if (typeof input.auditExisting === 'boolean') out.auditExisting = input.auditExisting
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function normalizeConsolidateJobView(
+  raw: unknown,
+  fallbackProjectId?: string
+): ConsolidateJobView | null {
+  if (!isRecord(raw)) return null
+  const jobId = typeof raw.jobId === 'string' && raw.jobId ? raw.jobId : ''
+  const projectId =
+    typeof raw.projectId === 'string' && raw.projectId
+      ? raw.projectId
+      : typeof fallbackProjectId === 'string'
+        ? fallbackProjectId
+        : ''
+  if (!jobId || !projectId) return null
+  const status =
+    raw.status === 'running' || raw.status === 'completed' || raw.status === 'failed'
+      ? raw.status
+      : 'failed'
+  const startedAt =
+    typeof raw.startedAt === 'string' && raw.startedAt ? raw.startedAt : new Date(0).toISOString()
+  const job: ConsolidateJobView = { jobId, projectId, status, startedAt }
+  if (typeof raw.finishedAt === 'string' && raw.finishedAt) job.finishedAt = raw.finishedAt
+  const request = normalizeConsolidateJobRequest(raw.request)
+  if (request) job.request = request
+  if (isRecord(raw.result)) job.result = raw.result as unknown as ConsolidateJobView['result']
+  if (typeof raw.error === 'string' && raw.error) job.error = raw.error
+  if (typeof raw.previewId === 'string' && raw.previewId) job.previewId = raw.previewId
+  return job
+}
+
+export function loadConsolidateJob(projectId: string, root?: string): ConsolidateJobView | null {
+  const raw = readJsonFile(consolidateJobFilePath(projectId, root))
+  return normalizeConsolidateJobView(raw, projectId)
+}
+
+export function saveConsolidateJob(job: ConsolidateJobView, root?: string): ConsolidateJobView {
+  const normalized = normalizeConsolidateJobView(job, job?.projectId)
+  if (!normalized) throw new MemoryError('INVALID_INPUT', 'Invalid consolidation job.')
+  writeJsonAtomic(consolidateJobFilePath(normalized.projectId, root), normalized)
+  return normalized
+}
+
+export function clearConsolidateJob(projectId: string, root?: string): void {
+  try {
+    fs.rmSync(consolidateJobFilePath(projectId, root), { force: true })
+  } catch {
+    // best effort
+  }
+}
 
 function gitText(dir: string, args: string[]): string {
   return execFileSync('git', ['-C', dir, ...args], {

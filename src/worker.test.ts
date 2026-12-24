@@ -8,7 +8,9 @@ import * as main from './worker'
 import {
   appendGlobalRun,
   ensureProject,
+  getProjectMeta,
   loadConfig,
+  loadConsolidateJob,
   loadGlobalRuns,
   loadWatermark,
   normalizeRepoPath,
@@ -1815,10 +1817,11 @@ test('pm.saveGlobalSettings and project model overrides normalize model timeouts
   const worker = await mountWorker(main, { host })
   try {
     const expectedId = projectIdFor(normalizeRepoPath(env.projectPath))
-    const legacy = await worker.request('pm.saveGlobalSettings', {
+    const explicitSixty = await worker.request('pm.saveGlobalSettings', {
       execution: { timeoutMs: 60_000 }
     })
-    assert.equal(legacy.config.execution.timeoutMs, 120_000)
+    assert.equal(explicitSixty.config.execution.timeoutMs, 60_000)
+    assert.equal(explicitSixty.config.execution.timeoutExplicit, true)
     const low = await worker.request('pm.saveGlobalSettings', {
       execution: { timeoutMs: 1000 }
     })
@@ -1838,8 +1841,8 @@ test('pm.saveGlobalSettings and project model overrides normalize model timeouts
       name: 'Demo Repo',
       patch: { modelOverride: { timeoutMs: 60_000 } }
     })
-    assert.equal(detail.project.modelOverride?.timeoutMs, 120_000)
-    assert.equal(detail.effective.model.timeoutMs, 120_000)
+    assert.equal(detail.project.modelOverride?.timeoutMs, 60_000)
+    assert.equal(detail.effective.model.timeoutMs, 60_000)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -1909,7 +1912,7 @@ test('pm.consolidate forwards auditExisting for existing-memory preview and appl
       why: '一次性验收战报',
       how: '应被巡检删除'
     },
-    { root: env.root, commit: false }
+    { root: env.root, now: new Date('2026-12-01T00:00:00.000Z'), commit: false }
   )
   const host = mockHost({ results: projectResults(env) })
   const worker = await mountWorker(main, { host })
@@ -1954,6 +1957,7 @@ test('pm.consolidate forwards auditExisting for existing-memory preview and appl
     assert.equal(applied.result.auditExisting, true)
     assert.equal(applied.result.counts.deleted, 1)
     assert.equal(applied.detail.notes.length, 0)
+    assert.equal(applied.detail.rejected.length, 1)
     const watermark = loadWatermark(stored.id, env.root)
     assert.equal(watermark.runs[0].auditExisting, true)
     assert.deepEqual(worker.refusals, [])
@@ -1963,6 +1967,363 @@ test('pm.consolidate forwards auditExisting for existing-memory preview and appl
       server.close(() => resolve())
       server.closeAllConnections?.()
     })
+    env.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Async consolidation jobs, scheduled audit previews, worktree writeback and timeout migration
+
+function closeServer(server: http.Server): Promise<void> {
+  return new Promise<void>((resolve) => {
+    server.close(() => resolve())
+    server.closeAllConnections?.()
+  })
+}
+
+test('pm.startConsolidate returns a jobId quickly and pm.getConsolidateJob persists and clears previews', async () => {
+  const env = makeTempEnv()
+  let requestCount = 0
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += String(chunk)
+    })
+    req.on('end', () => {
+      requestCount++
+      const reply = {
+        summary: 'Preview from async job.',
+        actions: [
+          {
+            action: 'add',
+            title: 'Job Note',
+            category: 'reference',
+            description: 'Created by an async job preview',
+            why: 'Async job test',
+            how: 'Poll the job endpoint'
+          }
+        ]
+      }
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-job',
+            choices: [
+              {
+                index: 0,
+                message: { role: 'assistant', content: JSON.stringify(reply) },
+                finish_reason: 'stop'
+              }
+            ],
+            usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 }
+          })
+        )
+      }, 150)
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  const baseUrl = `http://127.0.0.1:${port}/v1`
+  saveConfig(
+    {
+      execution: {
+        mode: 'openai-http',
+        baseUrl,
+        model: 'demo-model',
+        agent: 'kimi',
+        timeoutMs: 120_000
+      }
+    },
+    env.root
+  )
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Demo Repo', enabled: true },
+    env.root
+  )
+  saveNote(
+    stored.id,
+    {
+      slug: 'old-note',
+      title: 'Old Note',
+      category: 'reference',
+      description: 'Old note for audit',
+      why: 'Old why',
+      how: 'Old how'
+    },
+    { root: env.root, now: new Date('2026-12-01T00:00:00.000Z'), commit: false }
+  )
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const startedAt = Date.now()
+    const job = await worker.request('pm.startConsolidate', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      dryRun: true,
+      auditExisting: true
+    })
+    const elapsed = Date.now() - startedAt
+    assert.equal(job.status, 'running')
+    assert.match(job.jobId, /^job_/)
+    assert.ok(elapsed < 500, `start should return quickly, took ${elapsed}ms`)
+
+    const duplicate = await worker.request('pm.startConsolidate', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      dryRun: true,
+      auditExisting: true
+    })
+    assert.equal(duplicate.jobId, job.jobId)
+
+    let latest: any = null
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+      latest = await worker.request('pm.getConsolidateJob', {
+        projectId: stored.id,
+        jobId: job.jobId
+      })
+      if (latest && latest.status === 'completed') break
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    assert.equal(latest?.status, 'completed')
+    assert.equal(latest?.result?.status, 'preview')
+    assert.equal(latest?.result?.actions[0]?.action, 'add')
+    assert.ok(latest?.previewId)
+    const persisted = loadConsolidateJob(stored.id, env.root)
+    assert.equal(persisted?.jobId, job.jobId)
+    assert.equal(persisted?.result?.actions[0]?.slug, 'job-note')
+    assert.equal(requestCount, 1)
+
+    const next = await worker.request('pm.startConsolidate', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      dryRun: true
+    })
+    assert.notEqual(next.jobId, job.jobId)
+    const oldLookup = await worker.request('pm.getConsolidateJob', {
+      projectId: stored.id,
+      jobId: job.jobId
+    })
+    assert.equal(oldLookup, null)
+    let nextJob: any = null
+    while (Date.now() < deadline) {
+      nextJob = await worker.request('pm.getConsolidateJob', {
+        projectId: stored.id,
+        jobId: next.jobId
+      })
+      if (nextJob && nextJob.status === 'completed') break
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    assert.equal(nextJob?.status, 'completed')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await closeServer(server)
+    env.cleanup()
+  }
+})
+
+test('scheduled audit safe mode persists a pending preview that pm.applyPlan confirms', async () => {
+  const env = makeTempEnv()
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += String(chunk)
+    })
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl-audit-safe',
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  summary: 'Found a polluted note.',
+                  actions: [{ action: 'delete', slug: 'polluted-note', reason: 'polluted' }]
+                })
+              },
+              finish_reason: 'stop'
+            }
+          ],
+          usage: { prompt_tokens: 60, completion_tokens: 10, total_tokens: 70 }
+        })
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  saveConfig(
+    {
+      execution: {
+        mode: 'openai-http',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        model: 'demo-model',
+        agent: 'kimi',
+        timeoutMs: 120_000
+      }
+    },
+    env.root
+  )
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Demo Repo', enabled: true },
+    env.root
+  )
+  saveNote(
+    stored.id,
+    {
+      slug: 'polluted-note',
+      title: 'Polluted note',
+      category: 'reference',
+      description: 'Polluted description',
+      why: 'Polluted why',
+      how: 'Polluted how'
+    },
+    { root: env.root, now: new Date('2026-12-01T00:00:00.000Z'), commit: false }
+  )
+  saveNote(
+    stored.id,
+    {
+      slug: 'healthy-note',
+      title: 'Healthy note',
+      category: 'reference',
+      description: 'Healthy description',
+      why: 'Healthy why',
+      how: 'Healthy how'
+    },
+    { root: env.root, now: new Date('2026-12-01T00:00:00.000Z'), commit: false }
+  )
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const preview = await worker.request('pm.consolidate', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      trigger: 'scheduled'
+    })
+    assert.equal(preview.status, 'preview')
+    assert.equal(preview.dryRun, true)
+    assert.equal(preview.auditExisting, true)
+    assert.equal(preview.actions[0].action, 'delete')
+    assert.equal(preview.actions[0].status, 'apply')
+    assert.ok(preview.previewId)
+    const job = await worker.request('pm.getConsolidateJob', { projectId: stored.id })
+    assert.equal(job?.result?.previewId, preview.previewId)
+    assert.equal(job?.request?.trigger, 'scheduled')
+    assert.equal(loadConsolidateJob(stored.id, env.root)?.previewId, preview.previewId)
+
+    const applied = await worker.request('pm.applyPlan', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      plan: [preview.actions[0]],
+      context: {
+        ranAt: preview.ranAt,
+        model: preview.model,
+        mode: preview.mode,
+        tokens: preview.tokens,
+        summary: preview.summary,
+        collected: preview.collected,
+        collectedIds: preview.collectedIds,
+        auditExisting: preview.auditExisting
+      }
+    })
+    assert.equal(applied.result.status, 'completed')
+    assert.equal(applied.result.counts.deleted, 1)
+    assert.equal(applied.detail.notes.length, 1)
+    assert.equal(applied.detail.notes[0].slug, 'healthy-note')
+    assert.equal(applied.detail.rejected.length, 1)
+    assert.equal(await worker.request('pm.getConsolidateJob', { projectId: stored.id }), null)
+    const runs = loadGlobalRuns(env.root)
+    assert.equal(runs[0].trigger, 'scheduled')
+    assert.equal(runs[0].status, 'preview')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await closeServer(server)
+    env.cleanup()
+  }
+})
+
+test('existing projects write back newly discovered worktreePaths to project.json', async () => {
+  const env = makeTempEnv()
+  const normalizedProject = normalizeRepoPath(env.projectPath)
+  const normalizedWorktree = normalizeRepoPath(env.worktreePath)
+  const expectedId = projectIdFor(normalizedProject)
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Demo Repo', enabled: true },
+    env.root
+  )
+  assert.equal(stored.worktreePaths.includes(normalizedWorktree), false)
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const detail = await worker.request('pm.getProject', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.ok(detail.project.worktreePaths.includes(normalizedWorktree))
+    assert.ok(getProjectMeta(expectedId, env.root)?.worktreePaths.includes(normalizedWorktree))
+
+    const metaPath = path.join(env.root, expectedId, 'project.json')
+    const rawMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+    rawMeta.worktreePaths = []
+    fs.writeFileSync(metaPath, JSON.stringify(rawMeta, null, 2))
+    await worker.request('pm.overview')
+    assert.ok(getProjectMeta(expectedId, env.root)?.worktreePaths.includes(normalizedWorktree))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('legacy 60s config migrates once while explicit 60s saves are preserved', async () => {
+  const env = makeTempEnv()
+  fs.mkdirSync(env.root, { recursive: true })
+  fs.writeFileSync(
+    path.join(env.root, 'config.json'),
+    JSON.stringify({
+      version: 1,
+      execution: {
+        mode: 'openai-http',
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        model: 'demo-model',
+        agent: 'kimi',
+        timeoutMs: 60_000
+      },
+      schedule: { enabled: false },
+      collector: {},
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    })
+  )
+  const migrated = loadConfig(env.root)
+  assert.equal(migrated.execution.timeoutMs, 120_000)
+  const disk = JSON.parse(fs.readFileSync(path.join(env.root, 'config.json'), 'utf8'))
+  assert.equal(disk.execution.timeoutMs, 120_000)
+
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = await worker.request('pm.saveGlobalSettings', {
+      execution: { timeoutMs: 60_000 }
+    })
+    assert.equal(saved.config.execution.timeoutMs, 60_000)
+    assert.equal(saved.config.execution.timeoutExplicit, true)
+    assert.equal(loadConfig(env.root).execution.timeoutMs, 60_000)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
     env.cleanup()
   }
 })

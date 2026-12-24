@@ -35,6 +35,8 @@ export interface ExecutionConfig {
   model: string
   agent: string
   timeoutMs: number
+  /** True when the user explicitly saved timeoutMs (allows 60s instead of legacy migration). */
+  timeoutExplicit?: boolean
 }
 
 export const MIN_TIMEOUT_MS = 10_000
@@ -42,12 +44,20 @@ export const MAX_TIMEOUT_MS = 300_000
 export const DEFAULT_TIMEOUT_MS = 120_000
 export const LEGACY_DEFAULT_TIMEOUT_MS = 60_000
 
-/** Clamp a model/CLI timeout to the supported range and migrate the legacy 60s default to 120s. */
-export function normalizeTimeoutMs(value: unknown): number {
+export function clampTimeoutMs(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return DEFAULT_TIMEOUT_MS
-  const rounded = Math.round(value)
+  return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.round(value)))
+}
+
+/**
+ * Clamp a model/CLI timeout to the supported range. Unless `explicit` is set, the legacy 60s
+ * default migrates to 120s; an explicit user-saved 60s is preserved.
+ */
+export function normalizeTimeoutMs(value: unknown, options?: { explicit?: boolean }): number {
+  const rounded = clampTimeoutMs(value)
+  if (options?.explicit === true) return rounded
   if (rounded === LEGACY_DEFAULT_TIMEOUT_MS) return DEFAULT_TIMEOUT_MS
-  return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, rounded))
+  return rounded
 }
 
 export interface CollectorConfig {
@@ -63,6 +73,8 @@ export interface GlobalConfig {
   execution: ExecutionConfig
   schedule: ScheduleConfig
   collector: CollectorConfig
+  /** Explicit opt-in for automatic hard deletes during scheduled/catch-up audits (default false). */
+  auditAutoDelete?: boolean
   updatedAt: string
 }
 
@@ -373,6 +385,28 @@ export interface ConsolidateResult {
   collectedIds?: string[]
   /** True when the model was asked to audit/tidy existing memories. */
   auditExisting?: boolean
+  /** Stable preview identifier persisted for pending-review previews. */
+  previewId?: string
+}
+
+export type ConsolidateJobStatus = 'running' | 'completed' | 'failed'
+
+export interface ConsolidateJobRequest {
+  dryRun?: boolean
+  trigger?: GlobalRunTrigger
+  auditExisting?: boolean
+}
+
+export interface ConsolidateJobView {
+  jobId: string
+  projectId: string
+  status: ConsolidateJobStatus
+  startedAt: string
+  finishedAt?: string
+  request?: ConsolidateJobRequest
+  result?: ConsolidateResult
+  error?: string
+  previewId?: string
 }
 
 export interface ApplyPlanContext {
@@ -492,6 +526,7 @@ export interface GlobalSettingsInput {
   execution?: Partial<ExecutionConfig>
   schedule?: Partial<ScheduleConfig>
   apiKey?: string | null
+  auditAutoDelete?: boolean
 }
 
 export interface ProjectSettingsInput {

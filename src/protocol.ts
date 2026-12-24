@@ -5,6 +5,7 @@ import type {
   ApplyPlanResponse,
   ClientConfig,
   CommitDiffInfo,
+  ConsolidateJobView,
   ConsolidateResult,
   ConsolidationActionPlan,
   DeleteNoteResponse,
@@ -97,8 +98,24 @@ declare module 'orca' {
         name?: string
         dryRun?: boolean
         trigger?: GlobalRunTrigger
+        auditExisting?: boolean
       }
       output: ConsolidateResult
+    }
+    'pm.startConsolidate': {
+      input: {
+        projectId: string
+        path?: string
+        name?: string
+        dryRun?: boolean
+        trigger?: GlobalRunTrigger
+        auditExisting?: boolean
+      }
+      output: ConsolidateJobView
+    }
+    'pm.getConsolidateJob': {
+      input: { projectId: string; path?: string; name?: string; jobId?: string }
+      output: ConsolidateJobView | null
     }
     'pm.runs': { input: RunsOverviewInput | undefined; output: RunsOverviewResponse }
     'pm.applyPlan': {

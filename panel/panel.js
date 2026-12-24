@@ -8,7 +8,6 @@ import {
   CATEGORY_FILTERS,
   FREQUENCIES,
   LANGUAGE_SETTINGS,
-  MAX_RPC_TIMEOUT_MS,
   MISSED_POLICIES,
   RUN_RANGES,
   RUN_TRIGGERS,
@@ -25,6 +24,9 @@ import {
   categoryLabel,
   categoryShortLabel,
   computePlanStats,
+  consolidationJobError,
+  consolidationJobResult,
+  consolidationPollDelayMs,
   createModelOverrideDraft,
   createScheduleOverrideDraft,
   describeGlobalScheduleStatus,
@@ -45,6 +47,7 @@ import {
   frequencyLabel,
   headerStatusText,
   initialPlanSelection,
+  isConsolidationJobTerminal,
   isSelectablePlanAction,
   isValidTimeOfDay,
   localizeCommitSubject,
@@ -73,7 +76,6 @@ import {
   runTokenText,
   runTriggerFilterLabel,
   runTriggerLabel,
-  rpcTimeoutMsForModel,
   scheduleOverrideHasValues,
   selectedPlanActions,
   settingsDraftFromConfig,
@@ -118,8 +120,11 @@ const state = {
   confirmDeleteSlug: null,
   deletingSlug: null,
   promptBusy: false,
-  consolidating: null, // null | 'dry' | 'run'
+  consolidating: null, // null | 'dry' | 'audit' | 'run'
   consolidateResult: null,
+  consolidationJobId: null,
+  consolidationPollTimer: null,
+  consolidationPollAttempt: 0,
   planSelected: {},
   planIgnored: {},
   expandedPlans: new Set(),
@@ -695,37 +700,6 @@ function projectRef(projectId) {
   return ref
 }
 
-function currentEffectiveTimeoutMs() {
-  const detail = currentDetail()
-  const fromDetail =
-    detail && detail.effective && detail.effective.model
-      ? detail.effective.model.timeoutMs
-      : undefined
-  if (typeof fromDetail === 'number' && Number.isFinite(fromDetail) && fromDetail > 0) {
-    return fromDetail
-  }
-  const project = projectsList().find((entry) => entry && entry.id === state.selectedProjectId)
-  const fromSummary =
-    project && project.effective && project.effective.model
-      ? project.effective.model.timeoutMs
-      : undefined
-  if (typeof fromSummary === 'number' && Number.isFinite(fromSummary) && fromSummary > 0) {
-    return fromSummary
-  }
-  const configTimeout =
-    state.overview && state.overview.config && state.overview.config.execution
-      ? state.overview.config.execution.timeoutMs
-      : undefined
-  if (typeof configTimeout === 'number' && Number.isFinite(configTimeout) && configTimeout > 0) {
-    return configTimeout
-  }
-  return 120000
-}
-
-function consolidateRpcTimeoutMs() {
-  return Math.min(MAX_RPC_TIMEOUT_MS, rpcTimeoutMsForModel(currentEffectiveTimeoutMs()))
-}
-
 function currentDetail() {
   const detail = state.detail
   if (!detail || typeof detail !== 'object') return null
@@ -841,7 +815,18 @@ function resetOverrideEditingState() {
   state.rulesProjectId = null
 }
 
+function stopConsolidationPolling() {
+  if (state.consolidationPollTimer) {
+    clearTimeout(state.consolidationPollTimer)
+    state.consolidationPollTimer = null
+  }
+  state.consolidationJobId = null
+  state.consolidationPollAttempt = 0
+  state.consolidating = null
+}
+
 function resetProjectScopedState() {
+  stopConsolidationPolling()
   state.expandedNote = null
   state.editor = null
   state.editorError = ''
@@ -1060,6 +1045,7 @@ async function adoptOverview(overview, seq, options = {}) {
       : null
   if (detailFromOverview) {
     absorbDetail(detailFromOverview, { forceRules: forceDrafts })
+    void hydrateConsolidationJob(next)
     return
   }
   // First screen is one hop; pm.getProject is only used when the overview lacks detail.
@@ -1070,6 +1056,7 @@ async function adoptOverview(overview, seq, options = {}) {
     const detail = await req('pm.getProject', projectRef(next))
     if (seq !== state.refreshSeq || state.selectedProjectId !== next) return
     absorbDetail(detail, { forceRules: forceDrafts })
+    void hydrateConsolidationJob(next)
   } catch (error) {
     if (seq === state.refreshSeq && state.selectedProjectId === next) {
       state.detailLoading = false
@@ -3089,28 +3076,30 @@ function clearPlanState() {
   state.rejectingPlanKey = null
 }
 
-async function runConsolidate(dryRun, auditExisting = false) {
-  const projectId = state.selectedProjectId
-  if (!projectId || state.consolidating || state.applyingPlan) return
-  clearMessages()
-  state.consolidating = dryRun ? (auditExisting ? 'audit' : 'dry') : 'run'
-  renderPreservingFocus()
+async function finishConsolidationJob(projectId, job) {
+  if (state.selectedProjectId !== projectId) {
+    if (state.consolidationJobId === job.jobId) stopConsolidationPolling()
+    return
+  }
+  if (state.consolidationPollTimer) {
+    clearTimeout(state.consolidationPollTimer)
+    state.consolidationPollTimer = null
+  }
+  state.consolidationJobId = null
+  state.consolidationPollAttempt = 0
+  const result = consolidationJobResult(job)
+  if (job.status === 'failed' || !result) {
+    state.consolidating = null
+    const message = consolidationJobError(job)
+    if (message) showError(localizeErrorMessage(state.locale, message))
+    renderPreservingFocus()
+    return
+  }
+  const dryRun = Boolean(result.dryRun) || job.request?.dryRun === true
+  const auditExisting = Boolean(result.auditExisting) || job.request?.auditExisting === true
   try {
-    const result = await withMutation(() =>
-      req(
-        'pm.consolidate',
-        {
-          ...projectRef(projectId),
-          dryRun: Boolean(dryRun),
-          trigger: dryRun ? 'preview' : 'manual',
-          ...(auditExisting ? { auditExisting: true } : {})
-        },
-        { timeoutMs: consolidateRpcTimeoutMs() }
-      )
-    )
-    if (state.selectedProjectId !== projectId) return
-    state.consolidateResult = result || null
-    if (result && result.status === 'preview') {
+    state.consolidateResult = result
+    if (result.status === 'preview') {
       state.planSelected = initialPlanSelection(result)
       state.planIgnored = {}
       state.expandedPlans = new Set()
@@ -3118,9 +3107,9 @@ async function runConsolidate(dryRun, auditExisting = false) {
     } else {
       clearPlanState()
     }
-    const counts = normalizeCounts(result && result.counts)
+    const counts = normalizeCounts(result.counts)
     if (dryRun) {
-      if (result && result.status === 'skipped') showToast(t('notice.consolidateSkipped'))
+      if (result.status === 'skipped') showToast(t('notice.consolidateSkipped'))
       else {
         showToast(
           t(auditExisting ? 'notice.auditDryRunComplete' : 'notice.dryRunComplete', {
@@ -3130,7 +3119,7 @@ async function runConsolidate(dryRun, auditExisting = false) {
           })
         )
       }
-    } else if (result && result.status === 'completed') {
+    } else if (result.status === 'completed') {
       showToast(
         t('notice.consolidateComplete', {
           added: counts.added,
@@ -3140,22 +3129,177 @@ async function runConsolidate(dryRun, auditExisting = false) {
         })
       )
       await refreshOverviewForProject(projectId, { silent: false })
-    } else if (result && result.status === 'skipped') {
+    } else if (result.status === 'skipped') {
       showToast(t('notice.consolidateSkipped'))
       await refreshOverviewForProject(projectId, { silent: true })
     } else {
-      const errorText = result && result.error ? `: ${localizeErrorMessage(state.locale, result.error)}` : ''
+      const errorText = result.error ? `: ${localizeErrorMessage(state.locale, result.error)}` : ''
       showToast(
         t('notice.consolidateStatus', {
-          status: resultStatusLabel(state.locale, result && result.status),
+          status: resultStatusLabel(state.locale, result.status),
           error: errorText
         })
       )
       await refreshOverviewForProject(projectId, { silent: true })
     }
-  } catch {
-    // req already displayed the error banner; keep the last detail.
   } finally {
+    state.consolidating = null
+    renderPreservingFocus()
+  }
+}
+
+function scheduleConsolidationPoll(projectId, jobId, attempt) {
+  if (state.consolidationPollTimer) clearTimeout(state.consolidationPollTimer)
+  const delay = consolidationPollDelayMs(attempt)
+  state.consolidationPollTimer = setTimeout(() => {
+    state.consolidationPollTimer = null
+    void pollConsolidationJob(projectId, jobId, attempt)
+  }, delay)
+}
+
+async function pollConsolidationJob(projectId, jobId, attempt) {
+  if (state.selectedProjectId !== projectId) {
+    if (state.consolidationJobId === jobId) stopConsolidationPolling()
+    return
+  }
+  let job = null
+  try {
+    job = await req(
+      'pm.getConsolidateJob',
+      { ...projectRef(projectId), jobId },
+      { silent: true }
+    )
+  } catch {
+    // Timeout or disconnect: keep the buttons disabled and retry polling instead of losing the job.
+    if (state.selectedProjectId === projectId && state.consolidationJobId === jobId) {
+      scheduleConsolidationPoll(projectId, jobId, attempt + 1)
+    }
+    return
+  }
+  if (state.selectedProjectId !== projectId) return
+  if (!job) {
+    try {
+      job = await req('pm.getConsolidateJob', projectRef(projectId), { silent: true })
+    } catch {
+      if (state.consolidationJobId === jobId) scheduleConsolidationPoll(projectId, jobId, attempt + 1)
+      return
+    }
+  }
+  if (!job) {
+    stopConsolidationPolling()
+    renderPreservingFocus()
+    return
+  }
+  if (!isConsolidationJobTerminal(job)) {
+    state.consolidationJobId = job.jobId
+    state.consolidationPollAttempt = attempt + 1
+    scheduleConsolidationPoll(projectId, job.jobId, attempt + 1)
+    return
+  }
+  await finishConsolidationJob(projectId, job)
+}
+
+async function hydrateConsolidationJob(projectId) {
+  if (!hostApi() || !projectId) return
+  if (state.consolidating || state.consolidationJobId) return
+  try {
+    const job = await req('pm.getConsolidateJob', projectRef(projectId), { silent: true })
+    if (!job || state.selectedProjectId !== projectId) return
+    if (job.status === 'running') {
+      state.consolidating = job.request?.dryRun
+        ? job.request?.auditExisting
+          ? 'audit'
+          : 'dry'
+        : 'run'
+      state.consolidationJobId = job.jobId
+      state.consolidationPollAttempt = 1
+      renderPreservingFocus()
+      scheduleConsolidationPoll(projectId, job.jobId, 1)
+      return
+    }
+    const result = consolidationJobResult(job)
+    if (result && result.status === 'preview') {
+      if (state.consolidateResult && state.consolidateResult.previewId === result.previewId) return
+      state.consolidateResult = result
+      state.planSelected = initialPlanSelection(result)
+      state.planIgnored = {}
+      state.expandedPlans = new Set()
+      state.rejectingPlanKey = null
+      renderPreservingFocus()
+    } else if (result && !state.consolidateResult) {
+      state.consolidateResult = result
+      renderPreservingFocus()
+    }
+  } catch {
+    // Hydration is best effort; no pending job simply means nothing to restore.
+  }
+}
+
+async function runConsolidate(dryRun, auditExisting = false) {
+  const projectId = state.selectedProjectId
+  if (!projectId || state.consolidating || state.applyingPlan) return
+  clearMessages()
+  stopConsolidationPolling()
+  state.consolidating = dryRun ? (auditExisting ? 'audit' : 'dry') : 'run'
+  state.consolidateResult = null
+  clearPlanState()
+  renderPreservingFocus()
+  const startedAtMs = Date.now()
+  try {
+    const job = await withMutation(() =>
+      req(
+        'pm.startConsolidate',
+        {
+          ...projectRef(projectId),
+          dryRun: Boolean(dryRun),
+          trigger: dryRun ? 'preview' : 'manual',
+          ...(auditExisting ? { auditExisting: true } : {})
+        },
+        { timeoutMs: 30000 }
+      )
+    )
+    if (state.selectedProjectId !== projectId) {
+      stopConsolidationPolling()
+      return
+    }
+    if (!job || typeof job !== 'object' || typeof job.jobId !== 'string') {
+      throw new Error(t('common.error'))
+    }
+    if (!isConsolidationJobTerminal(job)) {
+      state.consolidationJobId = job.jobId
+      state.consolidationPollAttempt = 1
+      scheduleConsolidationPoll(projectId, job.jobId, 1)
+      return
+    }
+    await finishConsolidationJob(projectId, job)
+  } catch {
+    // The start RPC may time out or disconnect after the worker accepted the job: recover it
+    // from the persisted worker state instead of releasing the buttons for a duplicate click.
+    if (state.selectedProjectId === projectId) {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const job = await req('pm.getConsolidateJob', projectRef(projectId), { silent: true })
+          const startedMs = job && typeof job.startedAt === 'string' ? Date.parse(job.startedAt) : Number.NaN
+          const fresh = Number.isFinite(startedMs) && startedMs >= startedAtMs - 2000
+          if (job && fresh && job.status === 'running') {
+            state.consolidationJobId = job.jobId
+            state.consolidationPollAttempt = 1
+            renderPreservingFocus()
+            scheduleConsolidationPoll(projectId, job.jobId, 1)
+            return
+          }
+          if (job && fresh && isConsolidationJobTerminal(job)) {
+            await finishConsolidationJob(projectId, job)
+            return
+          }
+          break
+        } catch {
+          if (attempt < 3) {
+            await new Promise((resolve) => setTimeout(resolve, attempt * 800))
+          }
+        }
+      }
+    }
     state.consolidating = null
     renderPreservingFocus()
   }
@@ -3232,15 +3376,11 @@ async function applySelectedPlan() {
   renderPreservingFocus()
   try {
     const response = await withMutation(() =>
-      req(
-        'pm.applyPlan',
-        {
-          ...projectRef(projectId),
-          plan: selected,
-          context: buildApplyContext(result)
-        },
-        { timeoutMs: consolidateRpcTimeoutMs() }
-      )
+      req('pm.applyPlan', {
+        ...projectRef(projectId),
+        plan: selected,
+        context: buildApplyContext(result)
+      })
     )
     if (state.selectedProjectId !== projectId) return
     if (response && response.detail) absorbDetail(response.detail)

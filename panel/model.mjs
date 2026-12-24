@@ -28,7 +28,6 @@ export const DEFAULT_TIMEOUT_MS = 120000
 export const MIN_TIMEOUT_MS = 10000
 export const MAX_TIMEOUT_MS = 300000
 export const LEGACY_DEFAULT_TIMEOUT_MS = 60000
-export const MAX_RPC_TIMEOUT_MS = 120000
 export const SETTINGS_TIMEOUT_MIN_SECONDS = 30
 export const SETTINGS_TIMEOUT_MAX_SECONDS = 300
 export const SETTINGS_TIMEOUT_DEFAULT_SECONDS = 120
@@ -2484,7 +2483,7 @@ export function modelsForAgent(discovery, agentId) {
   return uniqueModels(group.models)
 }
 
-export function normalizeSettingsTimeoutMs(value) {
+export function normalizeSettingsTimeoutMs(value, options) {
   const parsed =
     typeof value === 'number'
       ? value
@@ -2493,12 +2492,15 @@ export function normalizeSettingsTimeoutMs(value) {
         : Number.NaN
   if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_TIMEOUT_MS
   const rounded = Math.round(parsed)
+  if (options && options.explicit === true) {
+    return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, rounded))
+  }
   if (rounded === LEGACY_DEFAULT_TIMEOUT_MS) return DEFAULT_TIMEOUT_MS
   return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, rounded))
 }
 
 export function timeoutMsToSeconds(value) {
-  return Math.round(normalizeSettingsTimeoutMs(value) / 1000)
+  return Math.round(normalizeSettingsTimeoutMs(value, { explicit: true }) / 1000)
 }
 
 export function timeoutSecondsToMs(value) {
@@ -2518,18 +2520,6 @@ export function timeoutSecondsToMs(value) {
   return parsed * 1000
 }
 
-export function rpcTimeoutMsForModel(effectiveTimeoutMs) {
-  const base =
-    typeof effectiveTimeoutMs === 'number' &&
-    Number.isFinite(effectiveTimeoutMs) &&
-    effectiveTimeoutMs > 0
-      ? Math.round(effectiveTimeoutMs)
-      : DEFAULT_TIMEOUT_MS
-  // The Orca Host rejects plugin.request timeoutMs > 120000; background runs keep their own
-  // longer model timeout inside the worker, while manual panel RPCs cap at 120 seconds.
-  return Math.min(MAX_RPC_TIMEOUT_MS, Math.max(base + 15_000, MAX_RPC_TIMEOUT_MS))
-}
-
 export function settingsDraftFromConfig(config) {
   const source = config && typeof config === 'object' ? config : {}
   const execution = source.execution && typeof source.execution === 'object' ? source.execution : {}
@@ -2537,7 +2527,8 @@ export function settingsDraftFromConfig(config) {
 
   const mode =
     execution.mode === 'openai-http' || execution.mode === 'agent-cli' ? execution.mode : 'openai-http'
-  const timeoutMs = String(normalizeSettingsTimeoutMs(execution.timeoutMs))
+  const timeoutExplicit = execution.timeoutExplicit === true
+  const timeoutMs = String(normalizeSettingsTimeoutMs(execution.timeoutMs, { explicit: timeoutExplicit }))
 
   const weekdayRaw = schedule.weekday
   let weekday = '0'
@@ -2574,7 +2565,7 @@ export function buildSettingsPayload(draft) {
   const source = draft && typeof draft === 'object' ? draft : {}
 
   const mode = source.mode === 'agent-cli' ? 'agent-cli' : 'openai-http'
-  const timeoutMs = normalizeSettingsTimeoutMs(source.timeoutMs)
+  const timeoutMs = normalizeSettingsTimeoutMs(source.timeoutMs, { explicit: true })
 
   const timeRaw = typeof source.timeOfDay === 'string' ? source.timeOfDay.trim() : ''
   const timeOfDay = isValidTimeOfDay(timeRaw) ? timeRaw : '03:00'
@@ -2619,6 +2610,40 @@ export function buildSettingsPayload(draft) {
     },
     schedule
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Async consolidation job polling view model
+// ---------------------------------------------------------------------------------------------
+
+export const CONSOLIDATION_POLL_INTERVAL_MS = 1000
+export const CONSOLIDATION_POLL_MAX_DELAY_MS = 5000
+
+export function isConsolidationJobTerminal(job) {
+  if (!job || typeof job !== 'object') return true
+  return job.status === 'completed' || job.status === 'failed'
+}
+
+export function consolidationPollDelayMs(attempt) {
+  const n = typeof attempt === 'number' && Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 1
+  return Math.min(CONSOLIDATION_POLL_MAX_DELAY_MS, CONSOLIDATION_POLL_INTERVAL_MS * Math.pow(2, Math.min(3, n - 1)))
+}
+
+export function consolidationJobResult(job) {
+  if (!job || typeof job !== 'object') return null
+  if (job.status !== 'completed') return null
+  return job.result && typeof job.result === 'object' ? job.result : null
+}
+
+export function consolidationJobError(job) {
+  if (!job || typeof job !== 'object') return ''
+  if (job.status === 'failed') {
+    return typeof job.error === 'string' && job.error.trim() ? job.error.trim() : 'Consolidation failed.'
+  }
+  if (job.status === 'completed' && job.result && typeof job.result === 'object') {
+    return typeof job.result.error === 'string' ? job.result.error : ''
+  }
+  return ''
 }
 
 // ---------------------------------------------------------------------------------------------

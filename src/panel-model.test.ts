@@ -15,7 +15,6 @@ const {
   MESSAGES,
   MESSAGE_KEYS,
   MISSED_POLICIES,
-  MAX_RPC_TIMEOUT_MS,
   RUN_RANGES,
   RUN_STATUSES,
   RUN_TRIGGERS,
@@ -32,8 +31,13 @@ const {
   buildSettingsPayload,
   categoryLabel,
   categoryShortLabel,
+  CONSOLIDATION_POLL_INTERVAL_MS,
+  CONSOLIDATION_POLL_MAX_DELAY_MS,
   computeNextRunAt,
   computePlanStats,
+  consolidationJobError,
+  consolidationJobResult,
+  consolidationPollDelayMs,
   countDiffStats,
   createModelOverrideDraft,
   createScheduleOverrideDraft,
@@ -63,6 +67,7 @@ const {
   frequencyLabel,
   headerStatusText,
   initialPlanSelection,
+  isConsolidationJobTerminal,
   isSelectablePlanAction,
   isValidTimeOfDay,
   localizeCommitSubject,
@@ -93,7 +98,6 @@ const {
   runTokenText,
   runTriggerFilterLabel,
   runTriggerLabel,
-  rpcTimeoutMsForModel,
   scheduleOverrideHasValues,
   selectedPlanActions,
   settingsDraftFromConfig,
@@ -2866,6 +2870,14 @@ test('settingsDraftFromConfig returns the documented defaults for missing or mal
 
 test('settingsDraftFromConfig stringifies timeout and weekday inputs with safe fallbacks', () => {
   assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 60000 } }).timeoutMs, '120000')
+  assert.equal(
+    settingsDraftFromConfig({ execution: { timeoutMs: 60000, timeoutExplicit: true } }).timeoutMs,
+    '60000'
+  )
+  assert.equal(
+    settingsDraftFromConfig({ execution: { timeoutMs: 60000, timeoutExplicit: false } }).timeoutMs,
+    '120000'
+  )
   assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: ' 45000 ' } }).timeoutMs, '45000')
   assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 1000 } }).timeoutMs, '10000')
   assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 999999 } }).timeoutMs, '300000')
@@ -2981,15 +2993,15 @@ test('buildSettingsPayload returns safe defaults for empty or malformed drafts',
   )
 })
 
-test('buildSettingsPayload keeps timeoutMs within 10000-300000, upgrades 60000 and falls back to 120000', () => {
+test('buildSettingsPayload keeps timeoutMs within 10000-300000, preserves explicit 60000 and falls back to 120000', () => {
   assert.equal(buildSettingsPayload({ timeoutMs: 5000 }).execution.timeoutMs, 10000)
   assert.equal(buildSettingsPayload({ timeoutMs: 10000 }).execution.timeoutMs, 10000)
   assert.equal(buildSettingsPayload({ timeoutMs: 180000 }).execution.timeoutMs, 180000)
   assert.equal(buildSettingsPayload({ timeoutMs: 300000 }).execution.timeoutMs, 300000)
   assert.equal(buildSettingsPayload({ timeoutMs: 999999 }).execution.timeoutMs, 300000)
-  // The legacy 60s default upgrades smoothly to 120s.
-  assert.equal(buildSettingsPayload({ timeoutMs: 60000 }).execution.timeoutMs, 120000)
-  assert.equal(buildSettingsPayload({ timeoutMs: '60000' }).execution.timeoutMs, 120000)
+  // An explicit user-saved 60s timeout is preserved instead of being silently rewritten to 120s.
+  assert.equal(buildSettingsPayload({ timeoutMs: 60000 }).execution.timeoutMs, 60000)
+  assert.equal(buildSettingsPayload({ timeoutMs: '60000' }).execution.timeoutMs, 60000)
   assert.equal(buildSettingsPayload({ timeoutMs: ' 5000 ' }).execution.timeoutMs, 10000)
   assert.equal(buildSettingsPayload({ timeoutMs: '180000' }).execution.timeoutMs, 180000)
   assert.equal(buildSettingsPayload({ timeoutMs: 30000.5 }).execution.timeoutMs, 30001)
@@ -3014,32 +3026,28 @@ test('buildSettingsPayload keeps timeoutMs within 10000-300000, upgrades 60000 a
   }
 })
 
-test('timeout helpers normalize seconds, legacy default and RPC margin', () => {
+test('timeout helpers normalize seconds, legacy default and explicit 60s values', () => {
   assert.equal(normalizeSettingsTimeoutMs(120000), 120000)
   assert.equal(normalizeSettingsTimeoutMs(60000), 120000)
+  assert.equal(normalizeSettingsTimeoutMs(60000, { explicit: true }), 60000)
+  assert.equal(normalizeSettingsTimeoutMs('60000', { explicit: true }), 60000)
   assert.equal(normalizeSettingsTimeoutMs(' 180000 '), 180000)
   assert.equal(normalizeSettingsTimeoutMs(1000), 10000)
   assert.equal(normalizeSettingsTimeoutMs(999999), 300000)
   assert.equal(normalizeSettingsTimeoutMs('bad'), 120000)
 
   assert.equal(timeoutMsToSeconds(120000), 120)
-  assert.equal(timeoutMsToSeconds(60000), 120)
+  assert.equal(timeoutMsToSeconds(60000), 60)
   assert.equal(timeoutMsToSeconds(180000), 180)
   assert.equal(timeoutMsToSeconds(30000), 30)
   assert.equal(timeoutMsToSeconds(300000), 300)
 
   assert.equal(timeoutSecondsToMs(30), 30000)
+  assert.equal(timeoutSecondsToMs(60), 60000)
   assert.equal(timeoutSecondsToMs('120'), 120000)
   assert.equal(timeoutSecondsToMs(300), 300000)
   for (const bad of [29, 301, 60.5, 'abc', '', '   ', null, undefined, {}, true]) {
     assert.equal(timeoutSecondsToMs(bad), null, `invalid seconds ${String(bad)}`)
-  }
-
-  assert.equal(MAX_RPC_TIMEOUT_MS, 120000)
-  for (const effective of [120000, 150000, 300000, 30000, undefined, 'bad', -1]) {
-    const timeout = rpcTimeoutMsForModel(effective)
-    assert.equal(timeout, 120000, `RPC timeout for ${String(effective)}`)
-    assert.ok(timeout <= 120000, 'RPC timeout must never exceed the Orca Host limit')
   }
 
   assert.equal(translate('en', 'settings.timeoutLabel'), 'Model timeout (seconds)')
@@ -5252,4 +5260,30 @@ test('global settings view copy exposes the full bilingual contract', () => {
     assert.equal(EN[key], en, `EN[${key}]`)
     assert.equal(ZH[key], zh, `ZH[${key}]`)
   }
+})
+
+test('consolidation job helpers report terminal states, results and poll backoff', () => {
+  assert.equal(CONSOLIDATION_POLL_INTERVAL_MS, 1000)
+  assert.equal(CONSOLIDATION_POLL_MAX_DELAY_MS, 5000)
+  assert.equal(isConsolidationJobTerminal(null), true)
+  assert.equal(isConsolidationJobTerminal({ status: 'running' }), false)
+  assert.equal(isConsolidationJobTerminal({ status: 'completed' }), true)
+  assert.equal(isConsolidationJobTerminal({ status: 'failed' }), true)
+  assert.equal(consolidationPollDelayMs(1), 1000)
+  assert.equal(consolidationPollDelayMs(2), 2000)
+  assert.equal(consolidationPollDelayMs(3), 4000)
+  assert.equal(consolidationPollDelayMs(4), 5000)
+  assert.equal(consolidationPollDelayMs(99), 5000)
+  assert.equal(consolidationPollDelayMs(0), 1000)
+  assert.equal(consolidationPollDelayMs('bad'), 1000)
+  assert.equal(
+    consolidationJobResult({ status: 'completed', result: { status: 'preview' } })?.status,
+    'preview'
+  )
+  assert.equal(consolidationJobResult({ status: 'running', result: { status: 'preview' } }), null)
+  assert.equal(consolidationJobResult(null), null)
+  assert.equal(consolidationJobError({ status: 'failed', error: ' boom ' }), 'boom')
+  assert.equal(consolidationJobError({ status: 'failed' }), 'Consolidation failed.')
+  assert.equal(consolidationJobError({ status: 'completed', result: { error: 'bad' } }), 'bad')
+  assert.equal(consolidationJobError({ status: 'running' }), '')
 })

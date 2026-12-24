@@ -16,6 +16,7 @@ import type {
 import {
   applyConsolidationPlan,
   assertSafeAgentSpawn,
+  maxAuditDeletesForRun,
   buildAgentCliArgs,
   buildSystemPrompt,
   consolidate,
@@ -39,7 +40,9 @@ import {
   ensureProject,
   getHistory,
   getNote,
+  getRejected,
   listNotes,
+  loadConsolidateJob,
   loadGlobalRuns,
   loadWatermark,
   saveNote
@@ -90,6 +93,7 @@ function makeConfig(
     agent?: string
     timeoutMs?: number
     rules?: string
+    auditAutoDelete?: boolean
   } = {}
 ): GlobalConfig {
   return {
@@ -110,6 +114,7 @@ function makeConfig(
       missedRunPolicy: 'catch-up'
     },
     collector: {},
+    auditAutoDelete: options.auditAutoDelete === true,
     updatedAt: '2026-12-01T00:00:00.000Z'
   }
 }
@@ -639,7 +644,7 @@ test('consolidate applies add, update, delete, noop, rejected and invalid action
     assert.equal(result.model, 'test-model')
     assert.equal(result.summary, reply.summary)
     assert.deepEqual(result.tokens, { prompt: 120, completion: 30, total: 150 })
-    assert.deepEqual(result.counts, { added: 1, updated: 1, deleted: 1, expired: 1, skipped: 2 })
+    assert.deepEqual(result.counts, { added: 1, updated: 1, deleted: 0, expired: 1, skipped: 3 })
 
     const addPlan = findPlan(result, 'add', 'applied')
     assert.ok(addPlan)
@@ -654,8 +659,10 @@ test('consolidate applies add, update, delete, noop, rejected and invalid action
     assert.equal(updatePlan.slug, 'deploy-checklist')
     assert.equal(updatePlan.why, 'New deploy why')
     assert.equal(updatePlan.description, 'Steps for safe deployments')
-    const deletePlan = findPlan(result, 'delete', 'applied')
+    const deletePlan = result.actions.find((entry) => entry.action === 'delete')
     assert.ok(deletePlan)
+    assert.equal(deletePlan.status, 'skip')
+    assert.equal(deletePlan.reason, 'delete-not-allowed')
     assert.equal(deletePlan.targetSlug, 'legacy-flag')
     const noopPlan = findPlan(result, 'noop', 'noop')
     assert.ok(noopPlan)
@@ -673,7 +680,7 @@ test('consolidate applies add, update, delete, noop, rejected and invalid action
     assert.equal(unsupportedPlan.action, 'noop')
 
     const notes = listNotes(env.projectId, env.root)
-    assert.equal(notes.length, 2)
+    assert.equal(notes.length, 3)
     const added = getNote(env.projectId, 'build-command-convention', env.root)
     assert.ok(added)
     assert.equal(added.title, 'Build Command Convention')
@@ -689,7 +696,7 @@ test('consolidate applies add, update, delete, noop, rejected and invalid action
     assert.equal(updated.historyCount, 1)
     assert.match(updated.content, /Old deploy why/)
     assert.match(updated.content, /\[Memory History\]/)
-    assert.equal(getNote(env.projectId, 'legacy-flag', env.root), null)
+    assert.ok(getNote(env.projectId, 'legacy-flag', env.root), 'non-audit runs must not delete notes')
     assert.equal(getNote(env.projectId, 'temporary-switch', env.root), null)
     assert.equal(getNote(env.projectId, 'rejected-topic', env.root), null)
 
@@ -698,7 +705,7 @@ test('consolidate applies add, update, delete, noop, rejected and invalid action
     const history = getHistory(env.projectId, 10, env.root)
     assert.ok(history.length >= 1)
     assert.equal(history[0].sha, result.commit)
-    assert.equal(history[0].subject, 'consolidate: +1 ~1 -1 !1')
+    assert.equal(history[0].subject, 'consolidate: +1 ~1 -0 !1')
 
     const watermark = loadWatermark(env.projectId, env.root)
     assert.deepEqual(watermark.processedIds, ['task_1'])
@@ -710,9 +717,9 @@ test('consolidate applies add, update, delete, noop, rejected and invalid action
     assert.equal(watermark.runs[0].mode, 'openai-http')
     assert.equal(watermark.runs[0].added, 1)
     assert.equal(watermark.runs[0].updated, 1)
-    assert.equal(watermark.runs[0].deleted, 1)
+    assert.equal(watermark.runs[0].deleted, 0)
     assert.equal(watermark.runs[0].expired, 1)
-    assert.equal(watermark.runs[0].skipped, 2)
+    assert.equal(watermark.runs[0].skipped, 3)
     assert.deepEqual(watermark.runs[0].tokens, { prompt: 120, completion: 30, total: 150 })
     assert.equal(watermark.runs[0].commit, result.commit)
     assert.equal(watermark.runs[0].summary, reply.summary)
@@ -810,9 +817,10 @@ test('consolidate dryRun previews actions without touching notes, index, waterma
     assert.equal(result.commit, null)
     assert.equal(result.summary, 'Preview plan.')
     assert.deepEqual(result.tokens, { prompt: 11, completion: 7, total: 18 })
-    assert.deepEqual(result.counts, { added: 1, updated: 1, deleted: 1, expired: 1, skipped: 0 })
+    assert.deepEqual(result.counts, { added: 1, updated: 1, deleted: 0, expired: 1, skipped: 1 })
     assert.equal(result.actions.length, 3)
-    assert.ok(result.actions.every((entry) => entry.status === 'apply'))
+    assert.equal(result.actions[0].status, 'apply')
+    assert.equal(result.actions[1].status, 'apply')
     const addPlan = result.actions[0]
     assert.equal(addPlan.action, 'add')
     assert.equal(addPlan.slug, 'preview-add')
@@ -826,6 +834,8 @@ test('consolidate dryRun previews actions without touching notes, index, waterma
     assert.equal(updatePlan.category, 'reference')
     const deletePlan = result.actions[2]
     assert.equal(deletePlan.action, 'delete')
+    assert.equal(deletePlan.status, 'skip')
+    assert.equal(deletePlan.reason, 'delete-not-allowed')
     assert.equal(deletePlan.targetSlug, removable.note.slug)
 
     assert.deepEqual(snapshotProject(projectDir), snapshot)
@@ -1392,15 +1402,15 @@ test('consolidate enforces the 50 active note limit and counts planned deletes',
     const replaceReply = {
       summary: 'Replaced one note.',
       actions: [
-        { action: 'delete', slug: 'tiny-note-1' },
         {
           action: 'add',
           title: 'Replacement Note',
           category: 'reference',
           description: 'Fits after the delete',
-          why: 'Frees a slot first',
-          how: 'Delete then add'
-        }
+          why: 'Pre-scan sees the delete before the add',
+          how: 'Add listed before delete still fits'
+        },
+        { action: 'delete', slug: 'tiny-note-1', reason: 'superseded by replacement note' }
       ]
     }
     const { fetchImpl: replaceFetch } = fakeChatFetch(JSON.stringify(replaceReply))
@@ -1408,6 +1418,7 @@ test('consolidate enforces the 50 active note limit and counts planned deletes',
       projectId: env.projectId,
       root: env.root,
       now: new Date('2026-12-24T15:05:00.000Z'),
+      auditExisting: true,
       config: makeConfig(),
       fetchImpl: replaceFetch,
       collectImpl: collectOnce(workItem('task_limit_2'))
@@ -1418,6 +1429,7 @@ test('consolidate enforces the 50 active note limit and counts planned deletes',
     assert.equal(getNote(env.projectId, 'replacement-note', env.root)?.title, 'Replacement Note')
     assert.equal(listNotes(env.projectId, env.root).length, 50)
     assert.equal(typeof replaced.commit, 'string')
+    assert.ok(getRejected(env.projectId, env.root).some((entry) => entry.title === 'Tiny Note 1'))
   })
 })
 
@@ -2213,6 +2225,7 @@ test('consolidate lists existing notes in the prompt and skips missing update/de
       projectId: env.projectId,
       root: env.root,
       now: new Date('2026-12-24T17:00:00.000Z'),
+      auditExisting: true,
       config: makeConfig(),
       fetchImpl,
       collectImpl: collectOnce(workItem('task_existing'))
@@ -2503,7 +2516,7 @@ test('preview carries full suggestion fields and applyConsolidationPlan applies 
         description: 'To be deleted',
         why: 'Cleanup',
         how: 'Delete it',
-        expiresAt: '2026-06-01T00:00:00.000Z'
+        expiresAt: '2026-02-01T00:00:00.000Z'
       },
       { root: env.root, now: seedNow, commit: false }
     )
@@ -2528,7 +2541,7 @@ test('preview carries full suggestion fields and applyConsolidationPlan applies 
           why: 'Updated why',
           how: 'Updated how'
         },
-        { action: 'delete', slug: removable.note.slug },
+        { action: 'delete', slug: removable.note.slug, reason: 'expired temporary switch' },
         { action: 'noop', reason: 'nothing else' }
       ]
     }
@@ -2541,6 +2554,7 @@ test('preview carries full suggestion fields and applyConsolidationPlan applies 
       projectId: env.projectId,
       root: env.root,
       dryRun: true,
+      auditExisting: true,
       now: new Date('2026-03-03T10:00:00.000Z'),
       config: makeConfig(),
       fetchImpl,
@@ -2568,8 +2582,9 @@ test('preview carries full suggestion fields and applyConsolidationPlan applies 
     assert.equal(deletePlan.description, 'To be deleted')
     assert.equal(deletePlan.why, 'Cleanup')
     assert.equal(deletePlan.how, 'Delete it')
-    assert.equal(deletePlan.expiresAt, '2026-06-01T00:00:00.000Z')
-    assert.deepEqual(preview.counts, { added: 1, updated: 1, deleted: 1, expired: 0, skipped: 0 })
+    assert.equal(deletePlan.expiresAt, '2026-02-01T00:00:00.000Z')
+    assert.equal(deletePlan.reason, 'expired temporary switch')
+    assert.deepEqual(preview.counts, { added: 1, updated: 1, deleted: 1, expired: 1, skipped: 0 })
 
     // Apply only the add + delete suggestions; the update stays untouched.
     const applied = await applyConsolidationPlan({
@@ -2584,7 +2599,8 @@ test('preview carries full suggestion fields and applyConsolidationPlan applies 
         tokens: preview.tokens,
         summary: preview.summary,
         collected: preview.collected,
-        collectedIds: preview.collectedIds
+        collectedIds: preview.collectedIds,
+        auditExisting: preview.auditExisting
       }
     })
     assert.equal(calls.length, 1)
@@ -3114,6 +3130,7 @@ test('applyConsolidationPlan does not append a duplicate global run record', asy
 
 test('scheduled consolidation audits existing notes with zero new items while debounce stays incremental', async () => {
   await withEnv(async (env) => {
+    const seedNow = new Date('2026-12-01T00:00:00.000Z')
     saveNote(
       env.projectId,
       {
@@ -3124,7 +3141,7 @@ test('scheduled consolidation audits existing notes with zero new items while de
         why: 'Lane 3 验收战报，测试 12 项全过',
         how: '按 OP-123 / EXP-456 清单复核'
       },
-      { root: env.root, commit: false }
+      { root: env.root, now: seedNow, commit: false }
     )
     saveNote(
       env.projectId,
@@ -3136,7 +3153,7 @@ test('scheduled consolidation audits existing notes with zero new items while de
         why: 'Prevents cross-layer injection',
         how: 'Keep mappers free of SQL strings'
       },
-      { root: env.root, commit: false }
+      { root: env.root, now: seedNow, commit: false }
     )
 
     const prompts: { system: string; user: string }[] = []
@@ -3161,6 +3178,7 @@ test('scheduled consolidation audits existing notes with zero new items while de
       })
     }) as typeof fetch
 
+    // Default scheduled audit: safe mode only persists a dry-run cleanup preview.
     const scheduled = await consolidate({
       projectId: env.projectId,
       root: env.root,
@@ -3170,10 +3188,12 @@ test('scheduled consolidation audits existing notes with zero new items while de
       fetchImpl,
       collectImpl: collectOnce()
     })
-    assert.equal(scheduled.status, 'completed')
+    assert.equal(scheduled.status, 'preview')
+    assert.equal(scheduled.dryRun, true)
     assert.equal(scheduled.auditExisting, true)
     assert.equal(scheduled.collected, 0)
     assert.deepEqual(scheduled.counts, { added: 0, updated: 0, deleted: 1, expired: 0, skipped: 0 })
+    assert.ok(scheduled.previewId)
     assert.equal(prompts.length, 1)
     assert.match(prompts[0].system, /auditExisting=true/)
     assert.match(prompts[0].system, /polluted-note/)
@@ -3184,17 +3204,26 @@ test('scheduled consolidation audits existing notes with zero new items while de
     assert.match(prompts[0].user, /Mode: existing-memory audit/)
     assert.match(prompts[0].user, /Existing notes under audit: 2/)
     assert.match(prompts[0].user, /Audit the existing notes/)
-    assert.equal(getNote(env.projectId, 'polluted-note', env.root), null)
+    assert.ok(getNote(env.projectId, 'polluted-note', env.root), 'safe audit preview must not hard-delete')
     assert.ok(getNote(env.projectId, 'healthy-note', env.root))
+
+    const persistedJob = loadConsolidateJob(env.projectId, env.root)
+    assert.ok(persistedJob)
+    assert.equal(persistedJob?.status, 'completed')
+    assert.equal(persistedJob?.previewId, scheduled.previewId)
+    assert.equal(persistedJob?.result?.status, 'preview')
+    assert.equal(persistedJob?.result?.actions[0]?.action, 'delete')
 
     let runs = loadGlobalRuns(env.root)
     assert.equal(runs.length, 1)
     assert.equal(runs[0].trigger, 'scheduled')
-    assert.equal(runs[0].status, 'completed')
+    assert.equal(runs[0].status, 'preview')
     assert.equal(runs[0].auditExisting, true)
     assert.equal(runs[0].summary, 'Deleted polluted acceptance-batch note.')
     const watermark = loadWatermark(env.projectId, env.root)
     assert.equal(watermark.runs[0].auditExisting, true)
+    assert.equal(watermark.runs[0].dryRun, true)
+    assert.equal(watermark.lastConsolidatedAt, '2026-12-24T03:00:00.000Z')
 
     // Realtime debounce must stay incremental: zero new items skip the model call.
     const debounce = await consolidate({
@@ -3212,6 +3241,73 @@ test('scheduled consolidation audits existing notes with zero new items while de
     assert.equal(runs[0].trigger, 'debounce')
     assert.equal(runs[0].status, 'skipped')
     assert.equal(runs[0].auditExisting, undefined)
+
+    // Explicit config opt-in allows scheduled audits to hard-delete (with reject fingerprint).
+    const autoDeleted = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T11:00:00.000Z'),
+      trigger: 'scheduled',
+      config: makeConfig({ timeoutMs: 120000, auditAutoDelete: true }),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(autoDeleted.status, 'completed')
+    assert.equal(autoDeleted.dryRun, false)
+    assert.equal(autoDeleted.auditExisting, true)
+    assert.deepEqual(autoDeleted.counts, { added: 0, updated: 0, deleted: 1, expired: 0, skipped: 0 })
+    assert.equal(getNote(env.projectId, 'polluted-note', env.root), null)
+    assert.ok(getNote(env.projectId, 'healthy-note', env.root))
+    assert.ok(
+      getRejected(env.projectId, env.root).some((entry) => entry.title.includes('验收批次')),
+      'audit deletes must record a rejected fingerprint by default'
+    )
+    runs = loadGlobalRuns(env.root)
+    assert.equal(runs[0].status, 'completed')
+    assert.equal(runs[0].trigger, 'scheduled')
+    assert.equal(runs[0].auditExisting, true)
+  })
+})
+
+test('catch-up triggers default to existing-memory audit preview', async () => {
+  await withEnv(async (env) => {
+    saveNote(
+      env.projectId,
+      {
+        slug: 'old-polluted-note',
+        title: 'Old polluted note',
+        category: 'reference',
+        description: 'Polluted description',
+        why: 'Old why',
+        how: 'Old how'
+      },
+      { root: env.root, now: new Date('2026-12-01T00:00:00.000Z'), commit: false }
+    )
+    const { fetchImpl, calls } = fakeChatFetch(
+      JSON.stringify({
+        summary: 'No cleanup needed.',
+        actions: [{ action: 'noop', reason: 'healthy' }]
+      })
+    )
+    const result = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T03:30:00.000Z'),
+      trigger: 'catch-up',
+      config: makeConfig(),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(calls.length, 1)
+    assert.equal(result.status, 'preview')
+    assert.equal(result.dryRun, true)
+    assert.equal(result.auditExisting, true)
+    assert.match(systemMessage(calls[0]), /auditExisting=true/)
+    const runs = loadGlobalRuns(env.root)
+    assert.equal(runs[0].trigger, 'catch-up')
+    assert.equal(runs[0].status, 'preview')
+    assert.equal(runs[0].auditExisting, true)
+    assert.ok(loadConsolidateJob(env.projectId, env.root))
   })
 })
 
@@ -3227,7 +3323,7 @@ test('auditExisting dry run previews existing-memory cleanup and applies the sel
         why: '一次性验收战报',
         how: '删除该污染条目'
       },
-      { root: env.root, commit: false }
+      { root: env.root, now: new Date('2026-12-01T00:00:00.000Z'), commit: false }
     )
     const reply = {
       summary: 'Audit found one polluted note.',
@@ -3280,9 +3376,245 @@ test('auditExisting dry run previews existing-memory cleanup and applies the sel
     assert.equal(applied.auditExisting, true)
     assert.deepEqual(applied.counts, { added: 0, updated: 0, deleted: 1, expired: 0, skipped: 0 })
     assert.equal(getNote(env.projectId, 'polluted-note', env.root), null)
+    assert.equal(getRejected(env.projectId, env.root).length, 1)
     const watermark = loadWatermark(env.projectId, env.root)
     assert.equal(watermark.runs[0].auditExisting, true)
     runs = loadGlobalRuns(env.root)
     assert.equal(runs.length, 1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Audit delete safety valves and commit failures
+
+test('audit deletes enforce non-empty reasons, temp/recent protection and delete caps', async () => {
+  await withEnv(async (env) => {
+    const old = new Date('2026-12-01T00:00:00.000Z')
+    for (let i = 1; i <= 7; i++) {
+      saveNote(
+        env.projectId,
+        {
+          slug: `old-note-${i}`,
+          title: `Old Note ${i}`,
+          category: 'reference',
+          description: `Old description ${i}`,
+          why: 'Old why',
+          how: 'Old how'
+        },
+        { root: env.root, now: old, commit: false }
+      )
+    }
+    saveNote(
+      env.projectId,
+      {
+        slug: 'temp-future',
+        title: 'Future Temp',
+        category: 'temp',
+        description: 'Not expired yet',
+        why: 'Temporary gate',
+        how: 'Wait until expiry',
+        expiresAt: '2027-01-01T00:00:00.000Z'
+      },
+      { root: env.root, now: old, commit: false }
+    )
+    saveNote(
+      env.projectId,
+      {
+        slug: 'recent-note',
+        title: 'Recent Note',
+        category: 'reference',
+        description: 'Updated yesterday',
+        why: 'Fresh note',
+        how: 'Keep it'
+      },
+      { root: env.root, now: new Date('2026-12-23T12:00:00.000Z'), commit: false }
+    )
+    saveNote(
+      env.projectId,
+      {
+        slug: 'old-no-reason',
+        title: 'No Reason Note',
+        category: 'reference',
+        description: 'Delete without reason',
+        why: 'Old why',
+        how: 'Old how'
+      },
+      { root: env.root, now: old, commit: false }
+    )
+    assert.equal(listNotes(env.projectId, env.root).length, 10)
+
+    assert.equal(maxAuditDeletesForRun(0), 0)
+    assert.equal(maxAuditDeletesForRun(1), 1)
+    assert.equal(maxAuditDeletesForRun(5), 1)
+    assert.equal(maxAuditDeletesForRun(10), 2)
+    assert.equal(maxAuditDeletesForRun(25), 5)
+    assert.equal(maxAuditDeletesForRun(100), 5)
+
+    const reply = {
+      summary: 'Audit cleanup with safety skips.',
+      actions: [
+        { action: 'delete', slug: 'temp-future', reason: 'cleanup' },
+        { action: 'delete', slug: 'recent-note', reason: 'cleanup' },
+        { action: 'delete', slug: 'old-no-reason' },
+        { action: 'delete', slug: 'old-note-1', reason: 'polluted 1' },
+        { action: 'delete', slug: 'old-note-2', reason: 'polluted 2' },
+        { action: 'delete', slug: 'old-note-3', reason: 'polluted 3' }
+      ]
+    }
+    const { fetchImpl } = fakeChatFetch(JSON.stringify(reply))
+    const result = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T04:00:00.000Z'),
+      trigger: 'scheduled',
+      config: makeConfig({ auditAutoDelete: true }),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(result.status, 'completed')
+    assert.equal(result.auditExisting, true)
+    assert.deepEqual(result.counts, { added: 0, updated: 0, deleted: 2, expired: 0, skipped: 4 })
+    assert.equal(result.actions[0].status, 'skip')
+    assert.equal(result.actions[0].reason, 'protected-temp')
+    assert.equal(result.actions[1].reason, 'protected-recent')
+    assert.equal(result.actions[2].reason, 'missing-reason')
+    assert.equal(result.actions[3].status, 'applied')
+    assert.equal(result.actions[3].reason, 'polluted 1')
+    assert.equal(result.actions[4].status, 'applied')
+    assert.equal(result.actions[4].reason, 'polluted 2')
+    assert.equal(result.actions[5].status, 'skip')
+    assert.equal(result.actions[5].reason, 'delete-limit-reached')
+    assert.ok(getNote(env.projectId, 'temp-future', env.root))
+    assert.ok(getNote(env.projectId, 'recent-note', env.root))
+    assert.ok(getNote(env.projectId, 'old-no-reason', env.root))
+    assert.equal(getNote(env.projectId, 'old-note-1', env.root), null)
+    assert.equal(getNote(env.projectId, 'old-note-2', env.root), null)
+    assert.ok(getNote(env.projectId, 'old-note-3', env.root))
+    const rejected = getRejected(env.projectId, env.root)
+    assert.equal(rejected.length, 2)
+    assert.deepEqual(
+      rejected.map((entry) => entry.title).sort(),
+      ['Old Note 1', 'Old Note 2']
+    )
+  })
+})
+
+test('audit add/update rejects temp memories without expiresAt and non-audit deletes are ignored', async () => {
+  await withEnv(async (env) => {
+    const old = new Date('2026-12-01T00:00:00.000Z')
+    saveNote(
+      env.projectId,
+      {
+        slug: 'base-note',
+        title: 'Base Note',
+        category: 'reference',
+        description: 'Base description',
+        why: 'Base why',
+        how: 'Base how'
+      },
+      { root: env.root, now: old, commit: false }
+    )
+    const reply = {
+      summary: 'Invalid temp candidates.',
+      actions: [
+        {
+          action: 'add',
+          slug: 'temp-without-expiry',
+          title: 'Temp Without Expiry',
+          category: 'temp',
+          description: 'Should be rejected',
+          why: 'Missing expiry',
+          how: 'Provide expiresAt'
+        },
+        {
+          action: 'update',
+          slug: 'base-note',
+          category: 'temp',
+          description: 'Turns into temp without expiry'
+        }
+      ]
+    }
+    const { fetchImpl } = fakeChatFetch(JSON.stringify(reply))
+    const preview = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      dryRun: true,
+      now: new Date('2026-12-24T04:00:00.000Z'),
+      config: makeConfig(),
+      fetchImpl,
+      collectImpl: collectOnce(workItem('task_temp_validate'))
+    })
+    assert.equal(preview.status, 'preview')
+    assert.deepEqual(preview.counts, { added: 0, updated: 0, deleted: 0, expired: 0, skipped: 2 })
+    assert.ok(preview.actions.every((entry) => entry.status === 'skip'))
+    assert.ok(
+      preview.actions.every((entry) => entry.reason === 'temp-requires-expires-at'),
+      JSON.stringify(preview.actions)
+    )
+    assert.equal(getNote(env.projectId, 'base-note', env.root)?.category, 'reference')
+
+    const nonAudit = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      dryRun: true,
+      now: new Date('2026-12-24T04:05:00.000Z'),
+      config: makeConfig(),
+      fetchImpl: fakeChatFetch(
+        JSON.stringify({
+          summary: 'Attempt delete in incremental mode.',
+          actions: [{ action: 'delete', slug: 'base-note', reason: 'should be ignored' }]
+        })
+      ).fetchImpl,
+      collectImpl: collectOnce(workItem('task_non_audit_delete'))
+    })
+    assert.equal(nonAudit.actions[0].action, 'delete')
+    assert.equal(nonAudit.actions[0].status, 'skip')
+    assert.equal(nonAudit.actions[0].reason, 'delete-not-allowed')
+    assert.equal(nonAudit.counts.deleted, 0)
+  })
+})
+
+test('commit failure records an error run and does not advance the watermark', async () => {
+  await withEnv(async (env) => {
+    const projectDir = path.join(env.root, env.projectId)
+    fs.mkdirSync(projectDir, { recursive: true })
+    fs.writeFileSync(path.join(projectDir, '.git'), 'gitdir: /nonexistent/project-memory-git\n')
+    const reply = {
+      summary: 'Added one note but git is broken.',
+      actions: [
+        {
+          action: 'add',
+          title: 'Uncommitted Note',
+          category: 'reference',
+          description: 'Will be written to disk',
+          why: 'Tests commit failure handling',
+          how: 'Inspect error run'
+        }
+      ]
+    }
+    const { fetchImpl } = fakeChatFetch(JSON.stringify(reply))
+    const error = expectMemoryError(
+      await captureError(
+        consolidate({
+          projectId: env.projectId,
+          root: env.root,
+          now: new Date('2026-12-24T05:00:00.000Z'),
+          config: makeConfig(),
+          fetchImpl,
+          collectImpl: collectOnce(workItem('task_commit_fail'))
+        })
+      ),
+      'COMMIT_FAILED'
+    )
+    assert.match(error.message, /Git commit failed/)
+    assert.ok(getNote(env.projectId, 'uncommitted-note', env.root), 'changes remain on disk')
+    const watermark = loadWatermark(env.projectId, env.root)
+    assert.equal(watermark.lastConsolidatedAt, null)
+    assert.deepEqual(watermark.processedIds, [])
+    assert.equal(watermark.runs[0].error?.includes('Git commit failed'), true)
+    const runs = loadGlobalRuns(env.root)
+    assert.equal(runs[0].status, 'error')
+    assert.equal(runs[0].error?.includes('Git commit failed'), true)
+    assert.equal(runs[0].commit, null)
   })
 })

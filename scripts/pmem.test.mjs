@@ -670,11 +670,13 @@ test('read, index and prompt-block work for saved and unknown projects', (t) => 
   assert.equal(unknownPayload.exists, false)
   assert.equal(unknownPayload.noteCount, 0)
   assert.ok(unknownPayload.index.includes('_No memories yet._'))
+  assert.match(unknownIndex.stderr, /no stored project memory/)
   assert.equal(fs.existsSync(unknownStorage.dir), false)
 
   const unknownIndexText = env.run(['index', '--project', unknownProject])
   assertOk(unknownIndexText)
   assert.ok(unknownIndexText.stdout.includes('_No memories yet._'))
+  assert.match(unknownIndexText.stderr, /no stored project memory/)
   assert.equal(fs.existsSync(unknownStorage.dir), false)
 
   const missingUnknown = env.run(['read', '--project', unknownProject, '--slug', 'nope'])
@@ -1001,6 +1003,93 @@ test('search supports bilingual multi-word queries, weighting, --json and no-hit
   assertFail(env.run(['search', '--project', env.project, '--query', 'sql', '--limit', 'abc']))
 })
 
+test('temp category requires --expires and rejects missing expiry before writing', (t) => {
+  const env = createEnv(t)
+  const missing = env.run([
+    'save',
+    '--project',
+    env.project,
+    '--title',
+    'Never expiring temp',
+    '--category',
+    'temp',
+    '--description',
+    'Temp without expiry',
+    '--why',
+    'Should be rejected',
+    '--how',
+    'Provide --expires'
+  ])
+  assertFail(missing)
+  assert.match(missing.stderr, /temp memories require --expires/)
+  assert.equal(fs.existsSync(env.root), false)
+  assert.equal(fs.readdirSync(env.project).length, 0)
+})
+
+test('explicit --project maps worktrees by stored paths and git common dir', (t) => {
+  const env = createEnv(t)
+  const init = git(env.project, env.env, ['init', '-q'])
+  assert.equal(init.status, 0, init.stderr)
+  fs.writeFileSync(path.join(env.project, 'README.md'), 'hello\n')
+  assert.equal(git(env.project, env.env, ['add', '-A']).status, 0)
+  const commit = git(
+    env.project,
+    env.env,
+    ['-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '-m', 'init']
+  )
+  assert.equal(commit.status, 0, commit.stderr)
+  const worktree = path.join(env.base, 'feature-worktree')
+  const added = git(env.project, env.env, ['worktree', 'add', '-b', 'feature', worktree])
+  assert.equal(added.status, 0, added.stderr)
+
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Main repo note',
+      category: 'reference',
+      why: 'Main why',
+      how: 'Main how'
+    })
+  )
+  const mainStorage = storageDir(env.root, env.project)
+  const worktreeStorage = storageDir(env.root, worktree)
+  const fromGitWorktree = saveNote(env, worktree, {
+    title: 'Git worktree note',
+    category: 'reference',
+    why: 'Worktree why',
+    how: 'Worktree how'
+  })
+  assertOk(fromGitWorktree)
+  assert.equal(fromGitWorktree.stdout.trim(), 'Saved git-worktree-note (created)')
+  assert.equal(fs.existsSync(worktreeStorage.dir), false)
+  const wtIndex = env.run(['index', '--project', worktree, '--json'])
+  assertOk(wtIndex)
+  const wtPayload = JSON.parse(wtIndex.stdout)
+  assert.equal(wtPayload.projectId, mainStorage.id)
+  assert.equal(wtPayload.projectPath, mainStorage.real)
+  assert.equal(wtPayload.noteCount, 2)
+
+  const storedWorktree = path.join(env.base, 'stored-worktree')
+  fs.mkdirSync(storedWorktree, { recursive: true })
+  const metaPath = path.join(mainStorage.dir, 'project.json')
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+  meta.worktreePaths = [normalizedProject(storedWorktree)]
+  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2))
+  const storedSave = saveNote(env, storedWorktree, {
+    title: 'Stored worktree note',
+    category: 'reference',
+    why: 'Stored path why',
+    how: 'Stored path how'
+  })
+  assertOk(storedSave)
+  assert.equal(storedSave.stdout.trim(), 'Saved stored-worktree-note (created)')
+  assert.equal(fs.existsSync(storageDir(env.root, storedWorktree).dir), false)
+  const storedIndex = env.run(['index', '--project', storedWorktree, '--json'])
+  assertOk(storedIndex)
+  const storedPayload = JSON.parse(storedIndex.stdout)
+  assert.equal(storedPayload.projectId, mainStorage.id)
+  assert.equal(storedPayload.noteCount, 3)
+})
+
 test('help and error handling', (t) => {
   const env = createEnv(t)
   for (const flag of ['--help', '-h', 'help']) {
@@ -1100,18 +1189,45 @@ test('project auto-detection from cwd matches nested paths, worktrees and longes
   assert.equal(worktreeJson.exists, true)
   assert.equal(worktreeJson.noteCount, 2)
 
-  // Nested stored projects: the longest matching prefix wins.
+  // Explicit --project paths also reuse an already registered parent project instead of
+  // creating a dirty nested project.
   const subproject = path.join(env.project, 'subproj')
   fs.mkdirSync(subproject, { recursive: true })
+  const subSave = saveNote(env, subproject, {
+    title: 'Nested explicit save',
+    category: 'reference',
+    why: 'Sub why',
+    how: 'Sub how'
+  })
+  assertOk(subSave)
+  assert.equal(subSave.stdout.trim(), 'Saved nested-explicit-save (created)')
+  const nestedStorage = storageDir(env.root, subproject)
+  assert.equal(fs.existsSync(nestedStorage.dir), false)
+  const rootAfterSub = env.run(['index', '--project', env.project, '--json'])
+  assertOk(rootAfterSub)
+  assert.equal(JSON.parse(rootAfterSub.stdout).noteCount, 3)
+
+  // Nested stored projects: the longest matching prefix wins.
+  const env2 = createEnv(t)
+  const nestedProject = path.join(env2.project, 'subproj')
+  fs.mkdirSync(nestedProject, { recursive: true })
   assertOk(
-    saveNote(env, subproject, {
+    saveNote(env2, nestedProject, {
       title: 'Subproject note',
       category: 'reference',
       why: 'Sub why',
       how: 'Sub how'
     })
   )
-  const fromSubproject = env.run(['index', '--json'], { cwd: subproject })
+  assertOk(
+    saveNote(env2, env2.project, {
+      title: 'Root note',
+      category: 'reference',
+      why: 'Root why',
+      how: 'Root how'
+    })
+  )
+  const fromSubproject = env2.run(['index', '--json'], { cwd: nestedProject })
   assertOk(fromSubproject)
   const subJson = JSON.parse(fromSubproject.stdout)
   assert.equal(subJson.noteCount, 1)

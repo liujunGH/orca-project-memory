@@ -1,6 +1,7 @@
 // Trusted worker for Project Memory: file-backed per-project memory, consolidation,
 // Git history and the lightweight scheduler. No MCP servers, no third-party runtime deps.
 import type { OrcaWorkerApi } from 'orca/worker'
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -9,6 +10,7 @@ import { normalizeTimeoutMs } from './model'
 import type {
   AgentCliInfo,
   ApplyPlanContext,
+  ConsolidateJobView,
   ConsolidateResult,
   ConsolidationActionPlan,
   GlobalConfig,
@@ -32,6 +34,7 @@ import {
   addRejected,
   buildPromptBlock,
   clearApiKey,
+  clearConsolidateJob,
   deleteNote,
   ensureProject,
   getApiKey,
@@ -43,6 +46,7 @@ import {
   listNoteViews,
   listStoredProjects,
   loadConfig,
+  loadConsolidateJob,
   loadGlobalRuns,
   loadWatermark,
   maskApiKey,
@@ -55,6 +59,7 @@ import {
   resolveRoot,
   rollbackToCommit,
   saveConfig,
+  saveConsolidateJob,
   saveNote,
   saveProjectMeta,
   setApiKey,
@@ -374,6 +379,23 @@ function discoverOrcaProjectsFromSnapshot(snapshot: OrcaHostSnapshot): Discovere
   return [...projects.values()]
 }
 
+function samePathList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index])
+}
+
+function syncProjectWorktreePaths(
+  meta: ProjectMeta,
+  discoveredWorktrees: string[],
+  root: string
+): ProjectMeta {
+  if (!meta || !meta.id) return meta
+  const incoming = uniqueStrings(discoveredWorktrees ?? [])
+  if (incoming.length === 0) return meta
+  const merged = uniqueStrings([...meta.worktreePaths, ...incoming])
+  if (samePathList(merged, meta.worktreePaths)) return meta
+  return saveProjectMeta(meta.id, { worktreePaths: merged }, { root })
+}
+
 const ORCA_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -528,7 +550,12 @@ async function buildOverview(
   const projects: ProjectSummary[] = []
   for (const id of ids) {
     const orcaProject = discoveredById.get(id)
-    const meta = storedById.get(id)
+    const storedMeta = storedById.get(id)
+    const meta =
+      storedMeta && orcaProject
+        ? syncProjectWorktreePaths(storedMeta, orcaProject.worktreePaths, root)
+        : storedMeta
+    if (meta) storedById.set(id, meta)
     const projectPath = meta?.path ?? orcaProject?.path
     if (!projectPath) continue
     const noteCount = meta ? listNoteViews(id, now, root).filter((note) => !note.expired).length : 0
@@ -605,9 +632,15 @@ async function resolveProjectForRead(
   input: { projectId: string; path?: string; name?: string }
 ): Promise<ResolvedProject> {
   const snapshot = await refreshOrcaSnapshot(orca)
-  const existing = getProjectMeta(input.projectId, root)
-  if (existing) return { meta: existing, stored: true }
   const discovered = discoverOrcaProjectsFromSnapshot(snapshot)
+  const existing = getProjectMeta(input.projectId, root)
+  if (existing) {
+    const discoveredMatch = discovered.find((project) => project.id === existing.id)
+    const meta = discoveredMatch
+      ? syncProjectWorktreePaths(existing, discoveredMatch.worktreePaths, root)
+      : existing
+    return { meta, stored: true }
+  }
   const fromInputPath = (() => {
     if (!input.path) return null
     try {
@@ -661,8 +694,14 @@ async function resolveProjectForWrite(
 ): Promise<ResolvedProject> {
   const snapshot = await refreshOrcaSnapshot(orca)
   const existing = getProjectMeta(input.projectId, root)
-  if (existing) return { meta: existing, stored: true }
   const discovered = discoverOrcaProjectsFromSnapshot(snapshot)
+  if (existing) {
+    const discoveredMatch = discovered.find((project) => project.id === existing.id)
+    const meta = discoveredMatch
+      ? syncProjectWorktreePaths(existing, discoveredMatch.worktreePaths, root)
+      : existing
+    return { meta, stored: true }
+  }
   const discoveredMatch = discovered.find((project) => project.id === input.projectId)
   const inputPath = (() => {
     if (!input.path) return null
@@ -754,7 +793,8 @@ function sanitizeExecution(input: unknown, current: GlobalConfig['execution']): 
   if (typeof raw.model === 'string') next.model = raw.model.trim()
   if (typeof raw.agent === 'string' && raw.agent.trim()) next.agent = raw.agent.trim()
   if (typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs) && raw.timeoutMs > 0) {
-    next.timeoutMs = normalizeTimeoutMs(raw.timeoutMs)
+    next.timeoutMs = normalizeTimeoutMs(raw.timeoutMs, { explicit: true })
+    next.timeoutExplicit = true
   }
   return next
 }
@@ -806,7 +846,7 @@ function sanitizeModelOverride(input: unknown): ProjectModelOverride | null {
   if (typeof raw.model === 'string' && raw.model.trim()) out.model = raw.model.trim()
   if (typeof raw.agent === 'string' && raw.agent.trim()) out.agent = raw.agent.trim()
   if (typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs) && raw.timeoutMs > 0) {
-    out.timeoutMs = normalizeTimeoutMs(raw.timeoutMs)
+    out.timeoutMs = normalizeTimeoutMs(raw.timeoutMs, { explicit: true })
   }
   return Object.keys(out).length > 0 ? out : null
 }
@@ -895,6 +935,107 @@ async function runRealtimeProbe(
   }
 }
 
+interface ActiveConsolidationJob {
+  jobId: string
+  promise: Promise<void>
+}
+
+const activeConsolidationJobs = new Map<string, ActiveConsolidationJob>()
+
+function startConsolidationJob(
+  orca: OrcaWorkerApi,
+  root: string,
+  resolved: ResolvedProject,
+  input: { dryRun?: boolean; trigger?: GlobalRunTrigger; auditExisting?: boolean }
+): ConsolidateJobView {
+  const projectId = resolved.meta.id
+  const active = activeConsolidationJobs.get(projectId)
+  if (active) {
+    const persisted = loadConsolidateJob(projectId, root)
+    if (persisted && persisted.jobId === active.jobId) return persisted
+    return {
+      jobId: active.jobId,
+      projectId,
+      status: 'running',
+      startedAt: new Date().toISOString()
+    }
+  }
+  if (isConsolidating(projectId)) {
+    throw hostError('conflict', 'A consolidation is already running for this project.')
+  }
+  const rawTrigger = input?.trigger
+  const trigger: GlobalRunTrigger =
+    rawTrigger === 'scheduled' ||
+    rawTrigger === 'catch-up' ||
+    rawTrigger === 'debounce' ||
+    rawTrigger === 'manual' ||
+    rawTrigger === 'preview'
+      ? rawTrigger
+      : 'manual'
+  const dryRun = input?.dryRun === true
+  const jobId = `job_${crypto.randomBytes(6).toString('hex')}`
+  const startedAt = new Date().toISOString()
+  const job: ConsolidateJobView = {
+    jobId,
+    projectId,
+    status: 'running',
+    startedAt,
+    request: {
+      dryRun,
+      trigger,
+      ...(typeof input?.auditExisting === 'boolean' ? { auditExisting: input.auditExisting } : {})
+    }
+  }
+  try {
+    clearConsolidateJob(projectId, root)
+  } catch {
+    // Clearing an old preview is best effort; the new job overwrites it below.
+  }
+  saveConsolidateJob(job, root)
+  const promise = (async () => {
+    try {
+      const result = await consolidate({
+        root,
+        projectId,
+        dryRun,
+        trigger: dryRun ? 'preview' : trigger,
+        ...(typeof input?.auditExisting === 'boolean' ? { auditExisting: input.auditExisting } : {}),
+        collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot)
+      })
+      const finished: ConsolidateJobView = {
+        ...job,
+        status: 'completed',
+        finishedAt: new Date().toISOString(),
+        result,
+        ...(result.previewId ? { previewId: result.previewId } : {})
+      }
+      try {
+        saveConsolidateJob(finished, root)
+      } catch {
+        // Keep the in-memory/persisted running record if persisting the result fails.
+      }
+      if (result.status === 'completed') orca.panels.post('pm.changed', { projectId })
+    } catch (error) {
+      const failed: ConsolidateJobView = {
+        ...job,
+        status: 'failed',
+        finishedAt: new Date().toISOString(),
+        error: asHostError(error).message
+      }
+      try {
+        saveConsolidateJob(failed, root)
+      } catch {
+        // Best effort; the failure is still visible to the polling panel.
+      }
+    } finally {
+      const current = activeConsolidationJobs.get(projectId)
+      if (current && current.jobId === jobId) activeConsolidationJobs.delete(projectId)
+    }
+  })()
+  activeConsolidationJobs.set(projectId, { jobId, promise })
+  return job
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   const root = resolveRoot()
   try {
@@ -971,6 +1112,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             : {})
         }
       }
+      if (typeof input?.auditAutoDelete === 'boolean') patch.auditAutoDelete = input.auditAutoDelete
       if (Object.keys(patch).length > 0) saveConfig(patch, root)
       if (input?.apiKey !== undefined) {
         if (input.apiKey === null) {
@@ -1197,6 +1339,65 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
         if (!input.dryRun) orca.panels.post('pm.changed', { projectId: resolved.meta.id })
         return result
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.startConsolidate',
+    wrap(
+      async (input: {
+        projectId: string
+        path?: string
+        name?: string
+        dryRun?: boolean
+        auditExisting?: boolean
+        trigger?: GlobalRunTrigger
+      }): Promise<ConsolidateJobView> => {
+        const resolved = await resolveProjectForWrite(orca, root, input, { enabled: false })
+        return startConsolidationJob(orca, root, resolved, input)
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.getConsolidateJob',
+    wrap(
+      async (input: {
+        projectId: string
+        path?: string
+        name?: string
+        jobId?: string
+      }): Promise<ConsolidateJobView | null> => {
+        const rawId = typeof input?.projectId === 'string' ? input.projectId.trim() : ''
+        if (!rawId) throw hostError('invalid_params', 'Project id is required')
+        let projectId = rawId
+        if (!getProjectMeta(projectId, root)) {
+          const resolved = await resolveProjectForRead(orca, root, {
+            projectId: rawId,
+            path: input.path,
+            name: input.name
+          })
+          projectId = resolved.meta.id
+        }
+        let job = loadConsolidateJob(projectId, root)
+        if (!job) return null
+        const expectedId = typeof input?.jobId === 'string' ? input.jobId.trim() : ''
+        if (expectedId && job.jobId !== expectedId) return null
+        if (job.status === 'running' && !activeConsolidationJobs.has(projectId)) {
+          job = {
+            ...job,
+            status: 'failed',
+            finishedAt: new Date().toISOString(),
+            error: 'Consolidation job was interrupted before it finished.'
+          }
+          try {
+            saveConsolidateJob(job, root)
+          } catch {
+            // Return the failed view even if it cannot be persisted.
+          }
+        }
+        return job
       }
     )
   )
@@ -1433,7 +1634,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         trigger,
         ...(meta ? { collectorContext: collectorContextFor(meta, snapshot) } : {})
       })
-      if (result.status === 'completed') orca.panels.post('pm.changed', { projectId })
+      if (result.status === 'completed' || result.status === 'preview') {
+        orca.panels.post('pm.changed', { projectId })
+      }
     },
     realtimeProbe: (projects, config, now) => runRealtimeProbe(orca, root, projects, config, now),
     log: (message: string) => orca.log(`[scheduler] ${message}`)

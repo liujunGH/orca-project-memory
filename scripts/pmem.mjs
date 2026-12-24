@@ -48,7 +48,7 @@ Commands:
   save --project <path> --title <title> --category <reference|convention|temp>
        --description <description> --why <why> --how <how>
        [--expires <ISO>] [--slug <slug>] [--source manual|auto] [--json]
-      Create or update a memory, rebuild MEMORY.md and commit it.
+      Create or update a memory, rebuild MEMORY.md and commit it. --expires is required for temp.
   prompt-block --project <path> [--lang <auto|zh-CN|en>]
       Print the compact <project-memory-index> block for agent prompts.
       --lang defaults to auto: LANG/LC_* containing zh outputs Simplified Chinese.
@@ -270,7 +270,7 @@ function pathMatchesCwd(cwd, candidate) {
   return left === right || left.startsWith(`${right}${path.sep}`)
 }
 
-function findStoredProjectForCwd(rootDir, cwd) {
+function findStoredProjectForPath(rootDir, targetPath) {
   let entries
   try {
     entries = fs.readdirSync(rootDir, { withFileTypes: true })
@@ -297,7 +297,7 @@ function findStoredProjectForCwd(rootDir, cwd) {
       } catch {
         continue
       }
-      if (!pathMatchesCwd(cwd, stored)) continue
+      if (!pathMatchesCwd(targetPath, stored)) continue
       if (!best || stored.length > best.matchedPath.length) {
         let projectPath = stored
         if (typeof meta.path === 'string' && meta.path.trim()) {
@@ -314,17 +314,63 @@ function findStoredProjectForCwd(rootDir, cwd) {
   return best
 }
 
+function findStoredProjectForCwd(rootDir, cwd) {
+  return findStoredProjectForPath(rootDir, cwd)
+}
+
+function findMainRepoPathFromGit(targetPath) {
+  if (typeof targetPath !== 'string' || !targetPath) return null
+  if (!fs.existsSync(targetPath)) return null
+  const common = runGit(targetPath, ['rev-parse', '--git-common-dir'])
+  if (!common.ok) return null
+  const raw = common.stdout.trim()
+  if (!raw) return null
+  let commonDir
+  try {
+    commonDir = path.isAbsolute(raw) ? raw : path.resolve(targetPath, raw)
+    commonDir = normalizeRepoPath(commonDir)
+  } catch {
+    return null
+  }
+  if (path.basename(commonDir) === '.git') {
+    try {
+      return normalizeRepoPath(path.dirname(commonDir))
+    } catch {
+      return null
+    }
+  }
+  return commonDir
+}
+
+function findStoredProjectByGitCommonDir(rootDir, targetPath) {
+  const mainRepoPath = findMainRepoPathFromGit(targetPath)
+  if (!mainRepoPath) return null
+  return findStoredProjectForPath(rootDir, mainRepoPath)
+}
+
 function resolveProject(flags) {
   const root = resolveRoot(flags.root)
   if (flags.project !== undefined) {
     const raw = requireOption(flags, 'project').trim()
     const projectPath = normalizeRepoPath(raw)
+    const matched =
+      findStoredProjectForPath(root, projectPath) ??
+      findStoredProjectByGitCommonDir(root, projectPath)
+    if (matched) {
+      return {
+        projectPath: matched.projectPath,
+        projectId: matched.projectId,
+        root,
+        dir: matched.dir
+      }
+    }
     const projectId = projectIdFor(projectPath)
     const dir = path.join(root, projectId)
     return { projectPath, projectId, root, dir }
   }
   const cwd = normalizeRepoPath(process.cwd())
-  const matched = findStoredProjectForCwd(root, cwd)
+  let matched = findStoredProjectForCwd(root, cwd)
+  if (!matched) matched = findStoredProjectByGitCommonDir(root, cwd)
   if (!matched) {
     fail(
       `missing required option --project (no stored project matches current directory: ${cwd})`
@@ -707,6 +753,11 @@ function uniqueSlug(base, taken) {
 function cmdIndex(flags) {
   const project = resolveProject(flags)
   const exists = fs.existsSync(project.dir)
+  if (!exists) {
+    process.stderr.write(
+      `pmem: no stored project memory for ${project.projectPath} yet (${project.dir} does not exist); save a memory first to create it.\n`
+    )
+  }
   const notes = listTopics(project.dir)
   let index
   try {
@@ -894,6 +945,9 @@ function cmdSave(flags) {
   const category = requireOption(flags, 'category').trim()
   if (!CATEGORIES.includes(category)) {
     fail(`invalid category "${category}" (expected reference, convention, or temp)`)
+  }
+  if (category === 'temp' && (flags.expires === undefined || String(flags.expires).trim() === '')) {
+    fail('temp memories require --expires <ISO 8601> (temp notes must expire)')
   }
   const description = cleanSingleLine(requireOption(flags, 'description'))
   if (!description) fail('--description must not be empty')

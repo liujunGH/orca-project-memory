@@ -12,6 +12,7 @@ import {
   buildNoteFile,
   buildPromptBlock,
   clearApiKey,
+  clearConsolidateJob,
   commitProject,
   containsSecret,
   defaultConfig,
@@ -32,6 +33,7 @@ import {
   listNoteViews,
   listStoredProjects,
   loadConfig,
+  loadConsolidateJob,
   loadGlobalRuns,
   loadWatermark,
   maskApiKey,
@@ -46,6 +48,7 @@ import {
   resolveRoot,
   rollbackToCommit,
   saveConfig,
+  saveConsolidateJob,
   saveGlobalRuns,
   saveNote,
   saveProjectMeta,
@@ -63,6 +66,7 @@ import {
 } from './rules'
 import { DEFAULT_REALTIME_SCHEDULE } from './scheduler'
 import type {
+  ConsolidateJobView,
   GlobalConfig,
   GlobalRunRecord,
   Note,
@@ -2157,4 +2161,126 @@ testWithTemp('appendGlobalRun writes unique sorted records at the root and never
   assert.equal(capped[0].id, appended.id)
   assert.equal(capped.some((run) => run.id === 'seed-0'), false)
   assert.equal(capped.some((run) => run.id === `seed-${MAX_GLOBAL_RUNS - 1}`), true)
+})
+
+testWithTemp('temp notes require expiresAt and deleteNote keeps a soft backup in trash', (base) => {
+  const { root, id, projectDir } = makeProject(base)
+  const missing = expectMemoryError(
+    () => saveNote(id, baseNote({ title: 'Temp Without Expiry', category: 'temp' }), { root, commit: false }),
+    'INVALID_INPUT'
+  )
+  assert.match(missing.message, /expiresAt/)
+  assert.equal(listNotes(id, root).length, 0)
+
+  const temp = saveNote(
+    id,
+    baseNote({
+      title: 'Temp With Expiry',
+      category: 'temp',
+      expiresAt: '2099-01-01T00:00:00.000Z'
+    }),
+    { root, now: new Date('2026-02-01T00:00:00.000Z'), commit: false }
+  )
+  const clearError = expectMemoryError(
+    () =>
+      saveNote(
+        id,
+        baseNote({
+          id: temp.note.id,
+          title: 'Temp With Expiry',
+          category: 'temp',
+          expiresAt: null
+        }),
+        { root, commit: false }
+      ),
+    'INVALID_INPUT'
+  )
+  assert.match(clearError.message, /expiresAt/)
+
+  const saved = saveNote(id, baseNote({ title: 'Trash Target' }), {
+    root,
+    now: new Date('2026-02-01T00:00:00.000Z'),
+    commit: false
+  })
+  const topicPath = path.join(projectDir, 'topics', 'trash-target.md')
+  const original = fs.readFileSync(topicPath, 'utf8')
+  deleteNote(id, saved.note.slug, {
+    root,
+    now: new Date('2026-02-02T03:04:05.006Z'),
+    commit: false
+  })
+  assert.equal(fs.existsSync(topicPath), false)
+  const trashDir = path.join(projectDir, 'trash')
+  const backups = fs.readdirSync(trashDir)
+  assert.equal(backups.length, 1)
+  assert.match(backups[0], /-trash-target\.md$/)
+  assert.equal(fs.readFileSync(path.join(trashDir, backups[0]), 'utf8'), original)
+})
+
+testWithTemp('config migrates legacy 60s timeout once, preserves explicit 60s and auditAutoDelete', (base) => {
+  const root = path.join(base, 'root')
+  fs.mkdirSync(root, { recursive: true })
+  const file = path.join(root, 'config.json')
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      extractionRules: DEFAULT_EXTRACTION_RULES,
+      execution: {
+        mode: 'openai-http',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        model: '',
+        agent: 'kimi',
+        timeoutMs: 60000
+      },
+      schedule: { enabled: false },
+      collector: {},
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    })
+  )
+  const loaded = loadConfig(root)
+  assert.equal(loaded.execution.timeoutMs, 120000)
+  assert.equal(loaded.auditAutoDelete, false)
+  const persisted = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(persisted.execution.timeoutMs, 120000)
+
+  const explicit = saveConfig(
+    { execution: { timeoutMs: 60000, timeoutExplicit: true } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal(explicit.execution.timeoutMs, 60000)
+  assert.equal(explicit.execution.timeoutExplicit, true)
+  assert.equal(loadConfig(root).execution.timeoutMs, 60000)
+
+  const audit = saveConfig({ auditAutoDelete: true }, root)
+  assert.equal(audit.auditAutoDelete, true)
+  assert.equal(loadConfig(root).auditAutoDelete, true)
+  assert.equal(loadConfig(root).execution.timeoutMs, 60000)
+
+  const legacyAgain = saveConfig(
+    { execution: { timeoutMs: 60000 } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal(legacyAgain.execution.timeoutMs, 120000)
+  assert.equal(legacyAgain.auditAutoDelete, true)
+})
+
+testWithTemp('consolidation jobs persist per project and can be cleared', (base) => {
+  const root = path.join(base, 'root')
+  const job: ConsolidateJobView = {
+    jobId: 'job_abc123',
+    previewId: 'pv_abc123',
+    projectId: 'demo-12345678',
+    status: 'completed',
+    startedAt: '2026-12-24T00:00:00.000Z',
+    finishedAt: '2026-12-24T00:00:05.000Z',
+    request: { dryRun: true, trigger: 'scheduled', auditExisting: true },
+    result: { status: 'preview', dryRun: true } as unknown as ConsolidateJobView['result']
+  }
+  saveConsolidateJob(job, root)
+  const loaded = loadConsolidateJob('demo-12345678', root)
+  assert.deepEqual(loaded, job)
+  assert.equal(loadConsolidateJob('missing-12345678', root), null)
+  clearConsolidateJob('demo-12345678', root)
+  assert.equal(loadConsolidateJob('demo-12345678', root), null)
 })

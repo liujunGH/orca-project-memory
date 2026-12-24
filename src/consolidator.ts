@@ -3,6 +3,7 @@
 // a local agent CLI) for a strict JSON change plan, validates and applies it to the note store,
 // then sweeps expired notes and commits the result. Node built-ins only.
 import { execFile, spawn } from 'node:child_process'
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type {
@@ -13,6 +14,7 @@ import type {
   Category,
   CollectedItem,
   CollectResult,
+  ConsolidateJobView,
   ConsolidateResult,
   ConsolidationActionPlan,
   ConsolidationActionType,
@@ -35,6 +37,7 @@ import {
   MemoryError,
   appendGlobalRun,
   buildNoteFile,
+  clearConsolidateJob,
   commitProject,
   containsSecret,
   deleteNote,
@@ -50,6 +53,7 @@ import {
   normalizeHttpBaseUrl,
   rebuildIndex,
   resolveRoot,
+  saveConsolidateJob,
   saveNote,
   slugifyTitle,
   sweepExpired,
@@ -120,6 +124,41 @@ const MAX_ACTIVE_NOTES = 50
 const MAX_NOTE_BYTES = 3072
 const MAX_TITLE_LENGTH = 200
 const MAX_DESCRIPTION_LENGTH = 500
+
+export const AUDIT_MAX_DELETES_PER_RUN = 5
+export const AUDIT_MAX_DELETE_RATIO = 0.2
+export const AUDIT_RECENT_NOTE_PROTECTION_MS = 3 * 86_400_000
+
+export function maxAuditDeletesForRun(
+  totalNotes: number,
+  options?: { maxDeletes?: number; maxRatio?: number }
+): number {
+  const total =
+    typeof totalNotes === 'number' && Number.isFinite(totalNotes)
+      ? Math.max(0, Math.trunc(totalNotes))
+      : 0
+  if (total <= 0) return 0
+  const maxDeletes =
+    typeof options?.maxDeletes === 'number' && Number.isFinite(options.maxDeletes)
+      ? Math.max(0, Math.trunc(options.maxDeletes))
+      : AUDIT_MAX_DELETES_PER_RUN
+  const maxRatio =
+    typeof options?.maxRatio === 'number' && Number.isFinite(options.maxRatio)
+      ? Math.max(0, options.maxRatio)
+      : AUDIT_MAX_DELETE_RATIO
+  const ratioCap = Math.floor(total * maxRatio)
+  return Math.max(1, Math.min(maxDeletes, ratioCap))
+}
+
+function isTempNoteProtectedFromDelete(note: Note, now: Date): boolean {
+  return note.category === 'temp' && !isNoteExpired(note, now)
+}
+
+function isRecentNoteProtectedFromDelete(note: Note, now: Date): boolean {
+  const updatedMs = Date.parse(note.updated)
+  if (!Number.isFinite(updatedMs)) return true
+  return now.getTime() - updatedMs <= AUDIT_RECENT_NOTE_PROTECTION_MS
+}
 
 const PROBE_TIMEOUT_MS = 5000
 const DEFAULT_GATEWAY_TIMEOUT_MS = 2500
@@ -192,8 +231,8 @@ function pickExecutionMode(value: unknown): ExecutionMode | null {
   return value === 'openai-http' || value === 'agent-cli' ? value : null
 }
 
-function clampTimeoutMs(value: unknown): number {
-  return normalizeTimeoutMs(value)
+function clampTimeoutMs(value: unknown, options?: { explicit?: boolean }): number {
+  return normalizeTimeoutMs(value, options)
 }
 
 export function resolveExecution(
@@ -211,7 +250,7 @@ export function resolveExecution(
   let baseUrl = typeof base.baseUrl === 'string' ? base.baseUrl.trim() : ''
   let model = typeof base.model === 'string' ? base.model.trim() : ''
   let agent = typeof base.agent === 'string' ? base.agent.trim() : ''
-  let timeoutMs = clampTimeoutMs(base.timeoutMs)
+  let timeoutMs = clampTimeoutMs(base.timeoutMs, { explicit: base.timeoutExplicit === true })
 
   const sources: unknown[] = [meta?.modelOverride, override]
   for (const source of sources) {
@@ -225,7 +264,7 @@ export function resolveExecution(
     if (typeof source.model === 'string') model = source.model.trim()
     if (typeof source.agent === 'string') agent = source.agent.trim()
     if (typeof source.timeoutMs === 'number' && Number.isFinite(source.timeoutMs)) {
-      timeoutMs = clampTimeoutMs(source.timeoutMs)
+      timeoutMs = clampTimeoutMs(source.timeoutMs, { explicit: true })
     }
   }
   return { mode, baseUrl, model, agent, timeoutMs }
@@ -312,7 +351,13 @@ export function buildSystemPrompt(
     '- add: slug (semantic English kebab-case), title, category, description, why and how are required; use expiresAt for temp notes.'
   )
   lines.push('- update: set slug to an existing note slug; include only the fields that change.')
-  lines.push('- delete: set slug to an existing note slug to remove.')
+  if (auditExisting) {
+    lines.push(
+      '- delete: only in existing-memory audit mode; set slug to an existing note slug and include a non-empty reason explaining the rule violation. Never delete temp notes before expiresAt or notes added/updated within the last 3 days; at most 5 notes (and 20% of existing notes) are deleted per run.'
+    )
+  } else {
+    lines.push('- delete: not allowed in this run. Only add, update or noop are accepted; any delete is ignored.')
+  }
   lines.push(
     '- noop: use when nothing new is worth saving; explain why in reason. Prefer noop over inventing low-value notes.'
   )
@@ -349,7 +394,10 @@ export function buildSystemPrompt(
       'Audit ALL existing notes above against the extraction rules and admission gate, even when there are no new work items:'
     )
     lines.push(
-      '- DELETE (action "delete" with the existing slug) any polluted note that violates the bans: notes bundled with dates, acceptance batches, Lane numbers, specific test ticket IDs (e.g. OP..., EXP..., FC..., TC-...), artifact/report paths, one-off acceptance reports or statistics, transient environment snapshots, or secrets.'
+      '- DELETE (action "delete" with the existing slug and a non-empty reason) any polluted note that violates the bans: notes bundled with dates, acceptance batches, Lane numbers, specific test ticket IDs (e.g. OP..., EXP..., FC..., TC-...), artifact/report paths, one-off acceptance reports or statistics, transient environment snapshots, or secrets.'
+    )
+    lines.push(
+      '- Never delete unexpired temp notes or notes added/updated within the last 3 days; the worker enforces these protections and a per-run delete cap.'
     )
     lines.push(
       '- MERGE duplicate or overlapping topics: keep or update one canonical note and delete the redundant slugs.'
@@ -439,7 +487,7 @@ function buildUserContent(
       'Audit the existing notes listed in the system prompt using the extraction rules and admission gate:'
     )
     lines.push(
-      '- Delete polluted notes that contain dates, acceptance batches, Lane numbers, specific test ticket IDs (OP/EXP/FC/TC), artifact/report paths, acceptance reports/statistics, or transient snapshots.'
+      '- Delete polluted notes that contain dates, acceptance batches, Lane numbers, specific test ticket IDs (OP/EXP/FC/TC), artifact/report paths, acceptance reports/statistics, or transient snapshots; always include a non-empty reason.'
     )
     lines.push('- Merge duplicate topics and update contradictory, obsolete or superseded notes.')
     lines.push(
@@ -1938,6 +1986,7 @@ interface PlanAndApplyInput {
   root: string
   now: Date
   dryRun: boolean
+  auditExisting?: boolean
   actions: RawModelAction[]
   existingNotes: Note[]
 }
@@ -1952,24 +2001,29 @@ interface PlanAndApplyOutcome {
 
 function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
   const { projectId, root, now, dryRun, existingNotes } = input
+  const auditExisting = input.auditExisting === true
   const actions = Array.isArray(input.actions) ? input.actions : []
-  const plan: ConsolidationActionPlan[] = []
+  const plan: Array<ConsolidationActionPlan | undefined> = new Array(actions.length)
   const updatedIso = now.toISOString()
   const activeAtStart = existingNotes.filter((note) => !isNoteExpired(note, now)).length
   const reservedSlugs = new Set(existingNotes.map((note) => note.slug))
   let plannedAdds = 0
   let plannedDeletes = 0
+  const deleteCap = auditExisting ? maxAuditDeletesForRun(existingNotes.length) : 0
+  const plannedDeleteSlugs = new Set<string>()
 
+  // Pass 1: validate deletes (and non-mutating entries) before adds so that freeing slots
+  // and deleting old notes never depend on the model's action ordering.
   for (let index = 0; index < actions.length; index++) {
     const raw = actions[index]
     const type = actionTypeOf(raw)
 
     if (index >= MAX_ACTION_COUNT) {
-      plan.push({
+      plan[index] = {
         action: type ?? 'noop',
         status: 'skip',
         reason: `Action limit reached (max ${MAX_ACTION_COUNT} per run)`
-      })
+      }
       continue
     }
 
@@ -1978,20 +2032,175 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
         raw && typeof raw.action === 'string' && raw.action.trim()
           ? raw.action.trim().slice(0, MAX_TEXT_ECHO)
           : 'unknown'
-      plan.push({
+      plan[index] = {
         action: 'noop',
         status: 'skip',
         reason: `Unsupported action type: ${rawType}`
-      })
+      }
       continue
     }
 
     if (type === 'noop') {
       const entry: ConsolidationActionPlan = { action: 'noop', status: 'noop' }
       if (typeof raw.reason === 'string' && raw.reason.trim()) entry.reason = raw.reason.trim()
-      plan.push(entry)
+      plan[index] = entry
       continue
     }
+
+    if (type !== 'delete') continue
+
+    const targetRaw = raw.slug || raw.targetSlug || ''
+    const target = typeof targetRaw === 'string' ? targetRaw.trim() : ''
+    if (!target) {
+      plan[index] = { action: 'delete', status: 'skip', reason: 'missing-slug' }
+      continue
+    }
+    if (!auditExisting) {
+      const entry: ConsolidationActionPlan = {
+        action: 'delete',
+        status: 'skip',
+        reason: 'delete-not-allowed'
+      }
+      if (SLUG_PATTERN.test(target)) {
+        entry.targetSlug = target
+        entry.slug = target
+      }
+      plan[index] = entry
+      continue
+    }
+    const existing = getNote(projectId, target, root)
+    if (!existing) {
+      const entry: ConsolidationActionPlan = { action: 'delete', status: 'skip', reason: 'not-found' }
+      if (SLUG_PATTERN.test(target)) {
+        entry.targetSlug = target
+        entry.slug = target
+      }
+      plan[index] = entry
+      continue
+    }
+    const reason = typeof raw.reason === 'string' ? raw.reason.trim() : ''
+    if (!reason) {
+      plan[index] = {
+        action: 'delete',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        title: existing.title,
+        category: existing.category,
+        reason: 'missing-reason'
+      }
+      continue
+    }
+    if (plannedDeleteSlugs.has(existing.slug)) {
+      plan[index] = {
+        action: 'delete',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        title: existing.title,
+        category: existing.category,
+        reason: 'duplicate-delete'
+      }
+      continue
+    }
+    if (isTempNoteProtectedFromDelete(existing, now)) {
+      plan[index] = {
+        action: 'delete',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        title: existing.title,
+        category: existing.category,
+        reason: 'protected-temp'
+      }
+      continue
+    }
+    if (isRecentNoteProtectedFromDelete(existing, now)) {
+      plan[index] = {
+        action: 'delete',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        title: existing.title,
+        category: existing.category,
+        reason: 'protected-recent'
+      }
+      continue
+    }
+    if (plannedDeletes >= deleteCap) {
+      plan[index] = {
+        action: 'delete',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        title: existing.title,
+        category: existing.category,
+        reason: 'delete-limit-reached'
+      }
+      continue
+    }
+
+    plannedDeleteSlugs.add(existing.slug)
+    plannedDeletes++
+    reservedSlugs.delete(existing.slug)
+    if (dryRun) {
+      plan[index] = {
+        action: 'delete',
+        status: 'apply',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        title: existing.title,
+        category: existing.category,
+        description: existing.description,
+        why: existing.why,
+        how: existing.how,
+        expiresAt: existing.expiresAt ?? null,
+        reason
+      }
+      continue
+    }
+    try {
+      const removed = deleteNote(projectId, existing.slug, {
+        root,
+        now,
+        commit: false,
+        reject: true
+      })
+      plan[index] = {
+        action: 'delete',
+        status: 'applied',
+        targetSlug: existing.slug,
+        slug: removed.deleted?.slug ?? existing.slug,
+        title: removed.deleted?.title ?? existing.title,
+        category: existing.category,
+        description: existing.description,
+        why: existing.why,
+        how: existing.how,
+        expiresAt: existing.expiresAt ?? null,
+        reason,
+        commit: removed.commit
+      }
+    } catch (error) {
+      plannedDeletes = Math.max(0, plannedDeletes - 1)
+      plannedDeleteSlugs.delete(existing.slug)
+      reservedSlugs.add(existing.slug)
+      plan[index] = {
+        action: 'delete',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        title: existing.title,
+        reason: applyErrorReason(error)
+      }
+    }
+  }
+
+  // Pass 2: adds and updates (deletes already applied, so the active-note cap sees freed slots).
+  for (let index = 0; index < actions.length; index++) {
+    if (plan[index]) continue
+    const raw = actions[index]
+    const type = actionTypeOf(raw)
+    if (type !== 'add' && type !== 'update') continue
 
     if (type === 'add') {
       const fields = validateCandidateFields({
@@ -2002,34 +2211,38 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
         how: raw.how
       })
       if (!fields.ok) {
-        plan.push({ action: 'add', status: 'skip', reason: fields.reason })
+        plan[index] = { action: 'add', status: 'skip', reason: fields.reason }
         continue
       }
       if ([...fields.title].length > MAX_TITLE_LENGTH) {
-        plan.push({ action: 'add', status: 'skip', reason: 'title-too-long' })
+        plan[index] = { action: 'add', status: 'skip', reason: 'title-too-long' }
         continue
       }
       if ([...fields.description].length > MAX_DESCRIPTION_LENGTH) {
-        plan.push({ action: 'add', status: 'skip', reason: 'description-too-long' })
+        plan[index] = { action: 'add', status: 'skip', reason: 'description-too-long' }
         continue
       }
       let expiresAt: string | null = null
       if (raw.expiresAt !== undefined && raw.expiresAt !== null) {
         const normalized = normalizeExpiresAtValue(raw.expiresAt)
         if (normalized === null) {
-          plan.push({ action: 'add', status: 'skip', reason: 'invalid-expires-at' })
+          plan[index] = { action: 'add', status: 'skip', reason: 'invalid-expires-at' }
           continue
         }
         expiresAt = normalized
       }
+      if (fields.category === 'temp' && !expiresAt) {
+        plan[index] = { action: 'add', status: 'skip', reason: 'temp-requires-expires-at' }
+        continue
+      }
       if (findSecretField(fields)) {
         // Never echo candidate content in the plan when a credential is present.
-        plan.push({ action: 'add', status: 'skip', reason: 'secret-detected' })
+        plan[index] = { action: 'add', status: 'skip', reason: 'secret-detected' }
         continue
       }
       const baseSlug = suggestedSlugForAdd(raw.slug, fields.title)
       if (isRejectedCandidate(projectId, { title: fields.title, description: fields.description }, root)) {
-        plan.push({
+        plan[index] = {
           action: 'add',
           status: 'skip',
           slug: baseSlug,
@@ -2040,11 +2253,11 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
           how: fields.how,
           expiresAt,
           reason: 'rejected'
-        })
+        }
         continue
       }
       if (activeAtStart + plannedAdds - plannedDeletes >= MAX_ACTIVE_NOTES) {
-        plan.push({
+        plan[index] = {
           action: 'add',
           status: 'skip',
           slug: baseSlug,
@@ -2055,7 +2268,7 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
           how: fields.how,
           expiresAt,
           reason: 'limit-reached'
-        })
+        }
         continue
       }
       const slugPreview = allocatePlanSlug(baseSlug, reservedSlugs)
@@ -2073,7 +2286,7 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
         history: []
       })
       if (bytes > MAX_NOTE_BYTES) {
-        plan.push({
+        plan[index] = {
           action: 'add',
           status: 'skip',
           slug: slugPreview,
@@ -2084,11 +2297,11 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
           how: fields.how,
           expiresAt,
           reason: 'note-too-large'
-        })
+        }
         continue
       }
       if (dryRun) {
-        plan.push({
+        plan[index] = {
           action: 'add',
           status: 'apply',
           slug: slugPreview,
@@ -2098,7 +2311,7 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
           why: fields.why,
           how: fields.how,
           expiresAt
-        })
+        }
         plannedAdds++
         continue
       }
@@ -2117,7 +2330,7 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
           },
           { root, now, commit: false }
         )
-        plan.push({
+        plan[index] = {
           action: 'add',
           status: 'applied',
           slug: saved.note.slug,
@@ -2128,290 +2341,232 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
           how: saved.note.how,
           expiresAt: saved.note.expiresAt,
           commit: saved.commit
-        })
+        }
         plannedAdds++
       } catch (error) {
-        plan.push({
+        plan[index] = {
           action: 'add',
           status: 'skip',
           slug: slugPreview,
           title: fields.title,
           category: fields.category,
           reason: applyErrorReason(error)
-        })
+        }
       }
       continue
     }
 
-    if (type === 'update') {
-      const targetRaw = raw.slug || raw.targetSlug || ''
-      const target = typeof targetRaw === 'string' ? targetRaw.trim() : ''
-      if (!target) {
-        plan.push({ action: 'update', status: 'skip', reason: 'missing-slug' })
-        continue
+    // update
+    const targetRaw = raw.slug || raw.targetSlug || ''
+    const target = typeof targetRaw === 'string' ? targetRaw.trim() : ''
+    if (!target) {
+      plan[index] = { action: 'update', status: 'skip', reason: 'missing-slug' }
+      continue
+    }
+    const existing = getNote(projectId, target, root)
+    if (!existing) {
+      const entry: ConsolidationActionPlan = { action: 'update', status: 'skip', reason: 'not-found' }
+      if (SLUG_PATTERN.test(target)) {
+        entry.targetSlug = target
+        entry.slug = target
       }
-      const existing = getNote(projectId, target, root)
-      if (!existing) {
-        const entry: ConsolidationActionPlan = { action: 'update', status: 'skip', reason: 'not-found' }
-        if (SLUG_PATTERN.test(target)) {
-          entry.targetSlug = target
-          entry.slug = target
-        }
-        plan.push(entry)
-        continue
+      plan[index] = entry
+      continue
+    }
+    const fields = validateCandidateFields({
+      title: typeof raw.title === 'string' && raw.title.trim() ? raw.title : existing.title,
+      category:
+        typeof raw.category === 'string' && raw.category.trim() ? raw.category : existing.category,
+      description:
+        typeof raw.description === 'string' && raw.description.trim()
+          ? raw.description
+          : existing.description,
+      why: typeof raw.why === 'string' && raw.why.trim() ? raw.why : existing.why,
+      how: typeof raw.how === 'string' && raw.how.trim() ? raw.how : existing.how
+    })
+    if (!fields.ok) {
+      plan[index] = {
+        action: 'update',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        reason: fields.reason
       }
-      const fields = validateCandidateFields({
-        title: typeof raw.title === 'string' && raw.title.trim() ? raw.title : existing.title,
-        category:
-          typeof raw.category === 'string' && raw.category.trim() ? raw.category : existing.category,
-        description:
-          typeof raw.description === 'string' && raw.description.trim()
-            ? raw.description
-            : existing.description,
-        why: typeof raw.why === 'string' && raw.why.trim() ? raw.why : existing.why,
-        how: typeof raw.how === 'string' && raw.how.trim() ? raw.how : existing.how
-      })
-      if (!fields.ok) {
-        plan.push({
-          action: 'update',
-          status: 'skip',
-          targetSlug: existing.slug,
-          slug: existing.slug,
-          reason: fields.reason
-        })
-        continue
+      continue
+    }
+    if ([...fields.title].length > MAX_TITLE_LENGTH) {
+      plan[index] = {
+        action: 'update',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        reason: 'title-too-long'
       }
-      if ([...fields.title].length > MAX_TITLE_LENGTH) {
-        plan.push({
-          action: 'update',
-          status: 'skip',
-          targetSlug: existing.slug,
-          slug: existing.slug,
-          reason: 'title-too-long'
-        })
-        continue
+      continue
+    }
+    if ([...fields.description].length > MAX_DESCRIPTION_LENGTH) {
+      plan[index] = {
+        action: 'update',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        reason: 'description-too-long'
       }
-      if ([...fields.description].length > MAX_DESCRIPTION_LENGTH) {
-        plan.push({
-          action: 'update',
-          status: 'skip',
-          targetSlug: existing.slug,
-          slug: existing.slug,
-          reason: 'description-too-long'
-        })
-        continue
-      }
-      let expiresAt: string | null = existing.expiresAt ?? null
-      if ('expiresAt' in raw) {
-        if (raw.expiresAt === null || raw.expiresAt === undefined) {
+      continue
+    }
+    let expiresAt: string | null = existing.expiresAt ?? null
+    if ('expiresAt' in raw) {
+      if (raw.expiresAt === null || raw.expiresAt === undefined) {
+        expiresAt = null
+      } else if (typeof raw.expiresAt === 'string') {
+        const trimmed = raw.expiresAt.trim()
+        if (!trimmed) {
           expiresAt = null
-        } else if (typeof raw.expiresAt === 'string') {
-          const trimmed = raw.expiresAt.trim()
-          if (!trimmed) {
-            expiresAt = null
-          } else {
-            const normalized = normalizeExpiresAtValue(trimmed)
-            if (normalized === null) {
-              plan.push({
-                action: 'update',
-                status: 'skip',
-                targetSlug: existing.slug,
-                slug: existing.slug,
-                reason: 'invalid-expires-at'
-              })
-              continue
+        } else {
+          const normalized = normalizeExpiresAtValue(trimmed)
+          if (normalized === null) {
+            plan[index] = {
+              action: 'update',
+              status: 'skip',
+              targetSlug: existing.slug,
+              slug: existing.slug,
+              reason: 'invalid-expires-at'
             }
-            expiresAt = normalized
+            continue
           }
+          expiresAt = normalized
         }
       }
-      if (findSecretField(fields)) {
-        plan.push({
-          action: 'update',
-          status: 'skip',
-          targetSlug: existing.slug,
-          slug: existing.slug,
-          reason: 'secret-detected'
-        })
-        continue
+    }
+    if (fields.category === 'temp' && !expiresAt) {
+      plan[index] = {
+        action: 'update',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        reason: 'temp-requires-expires-at'
       }
-      if (isRejectedCandidate(projectId, { title: fields.title, description: fields.description }, root)) {
-        plan.push({
-          action: 'update',
-          status: 'skip',
-          targetSlug: existing.slug,
-          slug: existing.slug,
-          title: fields.title,
-          category: fields.category,
-          reason: 'rejected'
-        })
-        continue
+      continue
+    }
+    if (findSecretField(fields)) {
+      plan[index] = {
+        action: 'update',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        reason: 'secret-detected'
       }
-      const history = foldHistory(existing, fields.why, fields.how)
-      const bytes = estimateNoteBytes({
-        id: existing.id,
+      continue
+    }
+    if (isRejectedCandidate(projectId, { title: fields.title, description: fields.description }, root)) {
+      plan[index] = {
+        action: 'update',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        title: fields.title,
+        category: fields.category,
+        reason: 'rejected'
+      }
+      continue
+    }
+    const history = foldHistory(existing, fields.why, fields.how)
+    const bytes = estimateNoteBytes({
+      id: existing.id,
+      slug: existing.slug,
+      title: fields.title,
+      category: fields.category,
+      description: fields.description,
+      why: fields.why,
+      how: fields.how,
+      expiresAt,
+      updated: updatedIso,
+      source: 'auto',
+      history
+    })
+    if (bytes > MAX_NOTE_BYTES) {
+      plan[index] = {
+        action: 'update',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        title: fields.title,
+        category: fields.category,
+        reason: 'note-too-large'
+      }
+      continue
+    }
+    if (dryRun) {
+      plan[index] = {
+        action: 'update',
+        status: 'apply',
+        targetSlug: existing.slug,
         slug: existing.slug,
         title: fields.title,
         category: fields.category,
         description: fields.description,
         why: fields.why,
         how: fields.how,
-        expiresAt,
-        updated: updatedIso,
-        source: 'auto',
-        history
-      })
-      if (bytes > MAX_NOTE_BYTES) {
-        plan.push({
-          action: 'update',
-          status: 'skip',
-          targetSlug: existing.slug,
-          slug: existing.slug,
-          title: fields.title,
-          category: fields.category,
-          reason: 'note-too-large'
-        })
-        continue
+        expiresAt
       }
-      if (dryRun) {
-        plan.push({
-          action: 'update',
-          status: 'apply',
-          targetSlug: existing.slug,
+      continue
+    }
+    try {
+      const saved = saveNote(
+        projectId,
+        {
+          id: existing.id,
           slug: existing.slug,
           title: fields.title,
           category: fields.category,
           description: fields.description,
           why: fields.why,
           how: fields.how,
-          expiresAt
-        })
-        continue
+          expiresAt,
+          source: 'auto'
+        },
+        { root, now, commit: false }
+      )
+      plan[index] = {
+        action: 'update',
+        status: 'applied',
+        targetSlug: existing.slug,
+        slug: saved.note.slug,
+        title: saved.note.title,
+        category: saved.note.category,
+        description: saved.note.description,
+        why: saved.note.why,
+        how: saved.note.how,
+        expiresAt: saved.note.expiresAt,
+        commit: saved.commit
       }
-      try {
-        const saved = saveNote(
-          projectId,
-          {
-            id: existing.id,
-            slug: existing.slug,
-            title: fields.title,
-            category: fields.category,
-            description: fields.description,
-            why: fields.why,
-            how: fields.how,
-            expiresAt,
-            source: 'auto'
-          },
-          { root, now, commit: false }
-        )
-        plan.push({
-          action: 'update',
-          status: 'applied',
-          targetSlug: existing.slug,
-          slug: saved.note.slug,
-          title: saved.note.title,
-          category: saved.note.category,
-          description: saved.note.description,
-          why: saved.note.why,
-          how: saved.note.how,
-          expiresAt: saved.note.expiresAt,
-          commit: saved.commit
-        })
-      } catch (error) {
-        plan.push({
-          action: 'update',
-          status: 'skip',
-          targetSlug: existing.slug,
-          slug: existing.slug,
-          title: fields.title,
-          category: fields.category,
-          reason: applyErrorReason(error)
-        })
+    } catch (error) {
+      plan[index] = {
+        action: 'update',
+        status: 'skip',
+        targetSlug: existing.slug,
+        slug: existing.slug,
+        title: fields.title,
+        category: fields.category,
+        reason: applyErrorReason(error)
       }
-      continue
-    }
-
-    if (type === 'delete') {
-      const targetRaw = raw.slug || raw.targetSlug || ''
-      const target = typeof targetRaw === 'string' ? targetRaw.trim() : ''
-      if (!target) {
-        plan.push({ action: 'delete', status: 'skip', reason: 'missing-slug' })
-        continue
-      }
-      const existing = getNote(projectId, target, root)
-      if (!existing) {
-        const entry: ConsolidationActionPlan = { action: 'delete', status: 'skip', reason: 'not-found' }
-        if (SLUG_PATTERN.test(target)) {
-          entry.targetSlug = target
-          entry.slug = target
-        }
-        plan.push(entry)
-        continue
-      }
-      if (dryRun) {
-        plan.push({
-          action: 'delete',
-          status: 'apply',
-          targetSlug: existing.slug,
-          slug: existing.slug,
-          title: existing.title,
-          category: existing.category,
-          description: existing.description,
-          why: existing.why,
-          how: existing.how,
-          expiresAt: existing.expiresAt ?? null
-        })
-        plannedDeletes++
-        continue
-      }
-      try {
-        const removed = deleteNote(projectId, existing.slug, {
-          root,
-          now,
-          commit: false,
-          reject: false
-        })
-        plan.push({
-          action: 'delete',
-          status: 'applied',
-          targetSlug: existing.slug,
-          slug: removed.deleted?.slug ?? existing.slug,
-          title: removed.deleted?.title ?? existing.title,
-          category: existing.category,
-          description: existing.description,
-          why: existing.why,
-          how: existing.how,
-          expiresAt: existing.expiresAt ?? null,
-          commit: removed.commit
-        })
-        plannedDeletes++
-      } catch (error) {
-        plan.push({
-          action: 'delete',
-          status: 'skip',
-          targetSlug: existing.slug,
-          slug: existing.slug,
-          title: existing.title,
-          reason: applyErrorReason(error)
-        })
-      }
-      continue
     }
   }
 
+  const finalPlan = plan.filter((entry): entry is ConsolidationActionPlan => Boolean(entry))
   const countByAction = (action: ConsolidationActionType): number =>
-    plan.filter(
+    finalPlan.filter(
       (entry) =>
         entry.action === action &&
         (dryRun ? entry.status === 'apply' : entry.status === 'applied')
     ).length
 
   return {
-    plan,
+    plan: finalPlan,
     added: countByAction('add'),
     updated: countByAction('update'),
     deleted: countByAction('delete'),
-    skipped: plan.filter((entry) => entry.status === 'skip').length
+    skipped: finalPlan.filter((entry) => entry.status === 'skip').length
   }
 }
 
@@ -2426,20 +2581,30 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
   const meta = input.projectMeta ?? getProjectMeta(projectId, root)
   if (!meta) throw new MemoryError('PROJECT_NOT_FOUND', `Project not found: ${projectId}`)
   const now = resolveNow(input.now)
-  const dryRun = Boolean(input.dryRun)
-  const runTrigger: GlobalRunTrigger = dryRun
-    ? 'preview'
-    : input.trigger === 'scheduled' ||
-        input.trigger === 'catch-up' ||
-        input.trigger === 'debounce' ||
-        input.trigger === 'manual'
+  const requestedDryRun = Boolean(input.dryRun)
+  const requestedTrigger: GlobalRunTrigger =
+    input.trigger === 'scheduled' ||
+    input.trigger === 'catch-up' ||
+    input.trigger === 'debounce' ||
+    input.trigger === 'manual'
       ? input.trigger
       : 'manual'
-  // Scheduled night runs default to auditing existing notes; debounce/manual runs stay incremental
-  // unless the caller explicitly requests auditExisting.
+  const auditTrigger = requestedTrigger === 'scheduled' || requestedTrigger === 'catch-up'
+  // Scheduled and catch-up runs default to auditing existing notes; debounce/manual runs stay
+  // incremental unless the caller explicitly requests auditExisting.
   const auditExisting =
-    input.auditExisting === true ||
-    (input.auditExisting === undefined && runTrigger === 'scheduled')
+    input.auditExisting === true || (input.auditExisting === undefined && auditTrigger)
+  const existingNotes = listNotes(projectId, root)
+  // Without an explicit auto-delete opt-in, scheduled/catch-up audits with existing notes only
+  // produce a persisted dry-run cleanup preview for manual confirmation.
+  const safeAuditPreview =
+    !requestedDryRun &&
+    auditExisting &&
+    auditTrigger &&
+    config?.auditAutoDelete !== true &&
+    existingNotes.length > 0
+  const dryRun = requestedDryRun || safeAuditPreview
+  const runTrigger: GlobalRunTrigger = requestedDryRun ? 'preview' : requestedTrigger
   const elapsedMs = (): number => Math.max(0, Math.round(Date.now() - startedAt))
   const zeroCounts = (): ConsolidationCounts => ({ added: 0, updated: 0, deleted: 0, expired: 0, skipped: 0 })
   const recordGlobalRun = (record: Omit<GlobalRunRecord, 'id'>): void => {
@@ -2520,7 +2685,6 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       (item): item is CollectedItem => Boolean(item) && typeof item === 'object'
     )
     collectedCount = items.length
-    const existingNotes = listNotes(projectId, root)
 
     if (items.length === 0 && !(auditExisting && existingNotes.length > 0)) {
       const skippedResult: ConsolidateResult = {
@@ -2624,6 +2788,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       root,
       now,
       dryRun,
+      auditExisting,
       actions: parsed.actions,
       existingNotes
     })
@@ -2633,13 +2798,21 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       const expired = Array.isArray(swept?.removed) ? swept.removed.length : 0
       rebuildIndex(projectId, { root, now, commit: false })
       const changed = outcome.added + outcome.updated + outcome.deleted + expired > 0
-      const commit = changed
-        ? commitProject(
-            projectId,
-            `consolidate: +${outcome.added} ~${outcome.updated} -${outcome.deleted} !${expired}`,
-            root
+      let commit: string | null = null
+      if (changed) {
+        commit = commitProject(
+          projectId,
+          `consolidate: +${outcome.added} ~${outcome.updated} -${outcome.deleted} !${expired}`,
+          root
+        )
+        if (!commit) {
+          throw new MemoryError(
+            'COMMIT_FAILED',
+            'Changes were written but the Git commit failed; the watermark was not advanced.'
           )
-        : null
+        }
+      }
+      clearConsolidateJob(projectId, root)
       const counts: ConsolidationCounts = {
         added: outcome.added,
         updated: outcome.updated,
@@ -2726,7 +2899,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       ranAt: now.toISOString(),
       projectId,
       projectName: meta.name,
-      trigger: 'preview',
+      trigger: runTrigger,
       status: 'preview',
       ...(auditExisting ? { auditExisting: true } : {}),
       ...identity,
@@ -2738,7 +2911,8 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       summary: previewSummary,
       error: null
     })
-    return {
+    const previewId = `pv_${crypto.randomBytes(6).toString('hex')}`
+    const previewResult: ConsolidateResult = {
       status: 'preview',
       dryRun: true,
       projectId,
@@ -2755,8 +2929,54 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       collectedIds: items
         .map((item) => (item && typeof item.id === 'string' ? item.id : ''))
         .filter((id) => id.length > 0),
+      previewId,
       ...(auditExisting ? { auditExisting: true } : {})
     }
+    if (safeAuditPreview) {
+      const job: ConsolidateJobView = {
+        jobId: previewId,
+        previewId,
+        projectId,
+        status: 'completed',
+        startedAt: now.toISOString(),
+        finishedAt: now.toISOString(),
+        request: { dryRun: true, trigger: requestedTrigger, auditExisting: true },
+        result: previewResult
+      }
+      try {
+        saveConsolidateJob(job, root)
+      } catch {
+        // Preview persistence is best effort; the result is still returned to the caller.
+      }
+      try {
+        updateWatermark(
+          projectId,
+          {
+            lastConsolidatedAt: now.toISOString(),
+            lastCheckedAt: now.toISOString(),
+            run: {
+              at: now.toISOString(),
+              model: modelLabel,
+              mode: eff.mode,
+              added: 0,
+              updated: 0,
+              deleted: 0,
+              expired: 0,
+              skipped: outcome.skipped,
+              tokens,
+              commit: null,
+              summary: previewSummary,
+              dryRun: true,
+              auditExisting: true
+            }
+          },
+          { root }
+        )
+      } catch {
+        // Keep returning the preview even if the watermark cannot be written.
+      }
+    }
+    return previewResult
   } catch (error) {
     const keyToScrub = typeof apiKey === 'string' ? apiKey : ''
     const message = scrubKey(errorText(error), keyToScrub)
@@ -2814,7 +3034,9 @@ function planEntryToRawAction(entry: ConsolidationActionPlan): RawModelAction | 
   if (!action || action === 'noop') return null
   if (action === 'delete') {
     const slug = entry.targetSlug || entry.slug
-    return slug ? { action: 'delete', slug } : { action: 'delete' }
+    const raw: RawModelAction = slug ? { action: 'delete', slug } : { action: 'delete' }
+    if (typeof entry.reason === 'string') raw.reason = entry.reason
+    return raw
   }
   const raw: RawModelAction = { action }
   if (action === 'update') {
@@ -2882,27 +3104,6 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
       throw new MemoryError('INVALID_INPUT', 'No applicable plan actions selected.')
     }
 
-    const existingNotes = listNotes(projectId, root)
-    const outcome = planAndApplyActions({
-      projectId,
-      root,
-      now,
-      dryRun: false,
-      actions: rawActions,
-      existingNotes
-    })
-    const swept = sweepExpired(projectId, now, { root, commit: false })
-    const expired = Array.isArray(swept?.removed) ? swept.removed.length : 0
-    rebuildIndex(projectId, { root, now, commit: false })
-    const changed = outcome.added + outcome.updated + outcome.deleted + expired > 0
-    const commit = changed
-      ? commitProject(
-          projectId,
-          `consolidate: +${outcome.added} ~${outcome.updated} -${outcome.deleted} !${expired}`,
-          root
-        )
-      : null
-
     const context = input.context ?? {}
     const tokens = normalizeContextTokens(context.tokens)
     const mode = resolveContextMode(context.mode)
@@ -2917,6 +3118,60 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
         : auditExisting
           ? 'Applied selected audit plan.'
           : 'Applied selected consolidation plan.'
+
+    const existingNotes = listNotes(projectId, root)
+    const outcome = planAndApplyActions({
+      projectId,
+      root,
+      now,
+      dryRun: false,
+      auditExisting,
+      actions: rawActions,
+      existingNotes
+    })
+    const swept = sweepExpired(projectId, now, { root, commit: false })
+    const expired = Array.isArray(swept?.removed) ? swept.removed.length : 0
+    rebuildIndex(projectId, { root, now, commit: false })
+    const changed = outcome.added + outcome.updated + outcome.deleted + expired > 0
+    let commit: string | null = null
+    if (changed) {
+      commit = commitProject(
+        projectId,
+        `consolidate: +${outcome.added} ~${outcome.updated} -${outcome.deleted} !${expired}`,
+        root
+      )
+      if (!commit) {
+        const message =
+          'Changes were written but the Git commit failed; the watermark was not advanced.'
+        try {
+          updateWatermark(
+            projectId,
+            {
+              lastCheckedAt: now.toISOString(),
+              run: {
+                at: now.toISOString(),
+                model,
+                ...(mode ? { mode } : {}),
+                added: 0,
+                updated: 0,
+                deleted: 0,
+                expired: 0,
+                skipped: 0,
+                tokens,
+                commit: null,
+                summary: 'Applying the selected plan failed',
+                error: message,
+                ...(auditExisting ? { auditExisting: true } : {})
+              }
+            },
+            { root }
+          )
+        } catch {
+          // Preserve the commit failure if the watermark cannot be written.
+        }
+        throw new MemoryError('COMMIT_FAILED', message)
+      }
+    }
     const collectedIds = Array.isArray(context.collectedIds)
       ? context.collectedIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
       : []
@@ -2953,6 +3208,7 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
       },
       { root }
     )
+    clearConsolidateJob(projectId, root)
     return {
       status: 'completed',
       dryRun: false,
