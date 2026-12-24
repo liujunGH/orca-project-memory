@@ -323,6 +323,8 @@ test('3072-byte rendered note limit is enforced', (t) => {
   })
   assertFail(rejected)
   assert.match(rejected.stderr, /3072/)
+  assert.match(rejected.stderr, /single-topic notes/)
+  assert.match(rejected.stderr, /ticket IDs/)
   assert.equal(fs.existsSync(env.root), false)
 
   const accepted = saveNote(env, env.project, {
@@ -1036,4 +1038,91 @@ test('mixed CJK titles with short ASCII tokens include a short hash slug', (t) =
   const latin = saveNote(env, env.project, { title: 'sql', category: 'convention' })
   assertOk(latin)
   assert.equal(latin.stdout.trim(), 'Saved sql (created)')
+})
+
+test('project auto-detection from cwd matches nested paths, worktrees and longest prefix', (t) => {
+  const env = createEnv(t)
+  assertOk(saveNote(env, env.project, { title: 'Root note', category: 'reference', why: 'Root why', how: 'Root how' }))
+  const nested = path.join(env.project, 'src', 'deep')
+  fs.mkdirSync(nested, { recursive: true })
+
+  const index = env.run(['index', '--json'], { cwd: nested })
+  assertOk(index)
+  const indexJson = JSON.parse(index.stdout)
+  assert.equal(indexJson.exists, true)
+  assert.equal(indexJson.noteCount, 1)
+  assert.match(indexJson.index, /Root note/)
+
+  const read = env.run(['read', '--slug', 'root-note'], { cwd: nested })
+  assertOk(read)
+  assert.match(read.stdout, /Root note/)
+
+  const search = env.run(['search', '--query', 'root', '--json'], { cwd: nested })
+  assertOk(search)
+  assert.equal(JSON.parse(search.stdout).length, 1)
+
+  const prompt = env.run(['prompt-block', '--lang', 'en'], { cwd: nested })
+  assertOk(prompt)
+  assert.ok(prompt.stdout.includes(normalizedProject(env.project)))
+  assert.match(prompt.stdout, /<project-memory-index /)
+
+  const saved = env.run(
+    [
+      'save',
+      '--title',
+      'Nested auto saved',
+      '--category',
+      'reference',
+      '--description',
+      'Saved from nested cwd',
+      '--why',
+      'Auto detect',
+      '--how',
+      'No --project flag'
+    ],
+    { cwd: nested }
+  )
+  assertOk(saved)
+  assert.match(saved.stdout, /Saved nested-auto-saved/)
+
+  // Worktree paths stored in project.json are matched as well.
+  const worktree = path.join(env.base, 'worktree-copy')
+  const worktreeSub = path.join(worktree, 'sub')
+  fs.mkdirSync(worktreeSub, { recursive: true })
+  const { dir } = storageDir(env.root, env.project)
+  const metaPath = path.join(dir, 'project.json')
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+  meta.worktreePaths = [normalizedProject(worktree)]
+  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2))
+  const fromWorktree = env.run(['index', '--json'], { cwd: worktreeSub })
+  assertOk(fromWorktree)
+  const worktreeJson = JSON.parse(fromWorktree.stdout)
+  assert.equal(worktreeJson.exists, true)
+  assert.equal(worktreeJson.noteCount, 2)
+
+  // Nested stored projects: the longest matching prefix wins.
+  const subproject = path.join(env.project, 'subproj')
+  fs.mkdirSync(subproject, { recursive: true })
+  assertOk(
+    saveNote(env, subproject, {
+      title: 'Subproject note',
+      category: 'reference',
+      why: 'Sub why',
+      how: 'Sub how'
+    })
+  )
+  const fromSubproject = env.run(['index', '--json'], { cwd: subproject })
+  assertOk(fromSubproject)
+  const subJson = JSON.parse(fromSubproject.stdout)
+  assert.equal(subJson.noteCount, 1)
+  assert.match(subJson.index, /Subproject note/)
+  assert.equal(subJson.index.includes('Root note'), false)
+
+  // Outside every stored project: a clear missing --project error.
+  const outside = path.join(env.base, 'outside')
+  fs.mkdirSync(outside, { recursive: true })
+  const missing = env.run(['index'], { cwd: outside })
+  assertFail(missing)
+  assert.match(missing.stderr, /missing required option --project/)
+  assert.match(missing.stderr, /no stored project matches current directory/)
 })

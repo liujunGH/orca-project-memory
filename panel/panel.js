@@ -72,10 +72,13 @@ import {
   runTokenText,
   runTriggerFilterLabel,
   runTriggerLabel,
+  rpcTimeoutMsForModel,
   scheduleOverrideHasValues,
   selectedPlanActions,
   settingsDraftFromConfig,
   shortSha,
+  timeoutMsToSeconds,
+  timeoutSecondsToMs,
   togglePlanSelection,
   translate,
   translatePlural,
@@ -689,6 +692,37 @@ function projectRef(projectId) {
   if (typeof path === 'string' && path) ref.path = path
   if (typeof name === 'string' && name) ref.name = name
   return ref
+}
+
+function currentEffectiveTimeoutMs() {
+  const detail = currentDetail()
+  const fromDetail =
+    detail && detail.effective && detail.effective.model
+      ? detail.effective.model.timeoutMs
+      : undefined
+  if (typeof fromDetail === 'number' && Number.isFinite(fromDetail) && fromDetail > 0) {
+    return fromDetail
+  }
+  const project = projectsList().find((entry) => entry && entry.id === state.selectedProjectId)
+  const fromSummary =
+    project && project.effective && project.effective.model
+      ? project.effective.model.timeoutMs
+      : undefined
+  if (typeof fromSummary === 'number' && Number.isFinite(fromSummary) && fromSummary > 0) {
+    return fromSummary
+  }
+  const configTimeout =
+    state.overview && state.overview.config && state.overview.config.execution
+      ? state.overview.config.execution.timeoutMs
+      : undefined
+  if (typeof configTimeout === 'number' && Number.isFinite(configTimeout) && configTimeout > 0) {
+    return configTimeout
+  }
+  return 120000
+}
+
+function consolidateRpcTimeoutMs() {
+  return rpcTimeoutMsForModel(currentEffectiveTimeoutMs())
 }
 
 function currentDetail() {
@@ -2392,6 +2426,7 @@ function buildConsolidateActionCard(detail) {
   const inReview = needsReview && stats.selectable > 0
   const busy = state.consolidating
   const dryBusy = busy === 'dry'
+  const auditBusy = busy === 'audit'
   const runBusy = busy === 'run'
 
   const dryButton = el(
@@ -2422,18 +2457,34 @@ function buildConsolidateActionCard(detail) {
     runBusy ? t('consolidate.consolidating') : t('consolidate.runNow')
   )
 
+  const auditButton = el(
+    'button',
+    {
+      type: 'button',
+      id: 'btn-consolidate-audit',
+      class: 'btn outline sm audit-btn',
+      disabled: Boolean(busy) || state.applyingPlan || !state.selectedProjectId,
+      onclick: () => void runConsolidate(true, true)
+    },
+    auditBusy ? spinnerEl() : svgIcon('shield'),
+    auditBusy ? t('consolidate.auditing') : t('consolidate.auditExisting')
+  )
+
   return el(
     'section',
     { class: 'card action-card', 'aria-label': t('consolidate.heading') },
     el('div', { class: 'action-head' }, el('h2', { class: 'card-title' }, t('consolidate.heading'))),
     el('p', { class: 'action-desc' }, desc),
-    el('div', { class: 'action-buttons' }, dryButton, runButton)
+    el('div', { class: 'action-buttons' }, dryButton, runButton, auditButton)
   )
 }
 
 function buildReviewCard(result, actions, stats) {
   const applying = state.applyingPlan
   const headChildren = [el('h2', { class: 'card-title' }, t('consolidate.reviewTitle'))]
+  if (result && result.auditExisting === true) {
+    headChildren.push(el('span', { class: 'badge' }, t('consolidate.auditBadge')))
+  }
   if (stats.selectable > 0) {
     headChildren.push(
       el(
@@ -2683,6 +2734,9 @@ function buildResultCard(result, actions) {
   const headChildren = [
     el('span', { class: 'badge' }, resultStatusLabel(state.locale, result && result.status))
   ]
+  if (result && result.auditExisting === true) {
+    headChildren.push(el('span', { class: 'badge' }, t('consolidate.auditBadge')))
+  }
   if (result && result.dryRun) {
     headChildren.push(el('span', { class: 'badge' }, t('consolidate.badgeDryRun')))
   }
@@ -2818,6 +2872,8 @@ function buildRunItem(run) {
       'span',
       { class: 'run-model' },
       model,
+      run && (run.dryRun || run.auditExisting) ? ' ' : null,
+      run && run.auditExisting ? el('span', { class: 'badge' }, t('consolidate.auditBadge')) : null,
       run && run.dryRun ? ' ' : null,
       run && run.dryRun ? el('span', { class: 'badge' }, t('consolidate.badgeDryRun')) : null
     )
@@ -3032,18 +3088,23 @@ function clearPlanState() {
   state.rejectingPlanKey = null
 }
 
-async function runConsolidate(dryRun) {
+async function runConsolidate(dryRun, auditExisting = false) {
   const projectId = state.selectedProjectId
   if (!projectId || state.consolidating || state.applyingPlan) return
   clearMessages()
-  state.consolidating = dryRun ? 'dry' : 'run'
+  state.consolidating = dryRun ? (auditExisting ? 'audit' : 'dry') : 'run'
   renderPreservingFocus()
   try {
     const result = await withMutation(() =>
       req(
         'pm.consolidate',
-        { ...projectRef(projectId), dryRun: Boolean(dryRun), trigger: dryRun ? 'preview' : 'manual' },
-        { timeoutMs: 120000 }
+        {
+          ...projectRef(projectId),
+          dryRun: Boolean(dryRun),
+          trigger: dryRun ? 'preview' : 'manual',
+          ...(auditExisting ? { auditExisting: true } : {})
+        },
+        { timeoutMs: consolidateRpcTimeoutMs() }
       )
     )
     if (state.selectedProjectId !== projectId) return
@@ -3061,7 +3122,7 @@ async function runConsolidate(dryRun) {
       if (result && result.status === 'skipped') showToast(t('notice.consolidateSkipped'))
       else {
         showToast(
-          t('notice.dryRunComplete', {
+          t(auditExisting ? 'notice.auditDryRunComplete' : 'notice.dryRunComplete', {
             added: counts.added,
             updated: counts.updated,
             deleted: counts.deleted
@@ -3177,7 +3238,7 @@ async function applySelectedPlan() {
           plan: selected,
           context: buildApplyContext(result)
         },
-        { timeoutMs: 120000 }
+        { timeoutMs: consolidateRpcTimeoutMs() }
       )
     )
     if (state.selectedProjectId !== projectId) return
@@ -4568,6 +4629,9 @@ function buildRunCard(run) {
       { class: 'run-card-head' },
       el('span', { class: 'run-project', title: projectName }, projectName),
       el('span', { class: 'run-trigger-badge' }, runTriggerLabel(state.locale, trigger)),
+      source.auditExisting === true
+        ? el('span', { class: 'badge' }, t('runs.auditBadge'))
+        : null,
       el('span', { class: 'run-time' }, ranAt)
     ),
     el(
@@ -4937,11 +5001,30 @@ function buildExecutionCard() {
       )
     )
   }
+  const timeoutField = el(
+    'div',
+    { class: 'field' },
+    el('label', { class: 'field-label', for: 'settings-timeout-seconds' }, t('settings.timeoutLabel')),
+    el('input', {
+      id: 'settings-timeout-seconds',
+      class: 'input',
+      type: 'number',
+      min: '30',
+      max: '300',
+      step: '1',
+      inputmode: 'numeric',
+      value: String(timeoutMsToSeconds(settings.timeoutMs)),
+      placeholder: t('settings.timeoutPlaceholder'),
+      onchange: (event) => onSettingsTimeoutSecondsChange(event.currentTarget.value)
+    }),
+    el('p', { class: 'field-help' }, t('settings.timeoutHelp'))
+  )
   return el(
     'section',
     { class: 'card settings-group', 'aria-label': t('global.executionHeading') },
     el('h2', { class: 'group-title' }, t('global.executionHeading')),
     seg,
+    timeoutField,
     mode === 'agent-cli' ? buildAgentBody() : buildHttpBody()
   )
 }
@@ -5475,6 +5558,22 @@ function onSettingsTextChange(field, value) {
   clearMessages()
   state.settings[field] = value
   state.settingsDirty = true
+  void persistSettings()
+}
+
+function onSettingsTimeoutSecondsChange(rawValue) {
+  if (!state.settings) return
+  clearMessages()
+  const ms = timeoutSecondsToMs(rawValue)
+  if (ms === null) {
+    showError(t('settings.timeoutError'))
+    const input = $id('settings-timeout-seconds')
+    if (input) input.value = String(timeoutMsToSeconds(state.settings.timeoutMs))
+    return
+  }
+  state.settings.timeoutMs = String(ms)
+  state.settingsDirty = true
+  renderPreservingFocus()
   void persistSettings()
 }
 

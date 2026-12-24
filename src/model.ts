@@ -37,6 +37,19 @@ export interface ExecutionConfig {
   timeoutMs: number
 }
 
+export const MIN_TIMEOUT_MS = 10_000
+export const MAX_TIMEOUT_MS = 300_000
+export const DEFAULT_TIMEOUT_MS = 120_000
+export const LEGACY_DEFAULT_TIMEOUT_MS = 60_000
+
+/** Clamp a model/CLI timeout to the supported range and migrate the legacy 60s default to 120s. */
+export function normalizeTimeoutMs(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return DEFAULT_TIMEOUT_MS
+  const rounded = Math.round(value)
+  if (rounded === LEGACY_DEFAULT_TIMEOUT_MS) return DEFAULT_TIMEOUT_MS
+  return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, rounded))
+}
+
 export interface CollectorConfig {
   orcaDbPath?: string
   kimiHome?: string
@@ -178,6 +191,8 @@ export interface GlobalRunRecord {
   commit?: string | null
   summary: string
   error?: string | null
+  /** True when this run audited existing memories (including scheduled/audit-only runs). */
+  auditExisting?: boolean
 }
 
 export interface RunsSummary {
@@ -252,6 +267,7 @@ export interface RunRecord {
   error?: string
   dryRun?: boolean
   skippedReason?: string
+  auditExisting?: boolean
 }
 
 export interface Watermark {
@@ -355,6 +371,8 @@ export interface ConsolidateResult {
   error?: string
   /** Collected item IDs behind this result, used when applying a preview without re-calling the model. */
   collectedIds?: string[]
+  /** True when the model was asked to audit/tidy existing memories. */
+  auditExisting?: boolean
 }
 
 export interface ApplyPlanContext {
@@ -365,6 +383,7 @@ export interface ApplyPlanContext {
   summary?: string
   collected?: number
   collectedIds?: string[]
+  auditExisting?: boolean
 }
 
 export interface ApplyPlanResponse {

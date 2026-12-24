@@ -29,6 +29,7 @@ import type {
   TokenUsage
 } from './model'
 import { DEFAULT_EXTRACTION_RULES } from './rules'
+import { normalizeTimeoutMs } from './model'
 import { collectIncremental } from './collector'
 import {
   MemoryError,
@@ -59,6 +60,8 @@ export interface ConsolidateInput {
   projectId: string
   root?: string
   dryRun?: boolean
+  /** Audit and tidy existing memories (deletes polluted notes, merges duplicates, fixes stale entries). */
+  auditExisting?: boolean
   /** Who triggered this run; ignored for dry runs (always recorded as preview). */
   trigger?: GlobalRunTrigger
   now?: Date
@@ -118,9 +121,6 @@ const MAX_NOTE_BYTES = 3072
 const MAX_TITLE_LENGTH = 200
 const MAX_DESCRIPTION_LENGTH = 500
 
-const MIN_TIMEOUT_MS = 5000
-const MAX_TIMEOUT_MS = 110000
-const DEFAULT_TIMEOUT_MS = 60000
 const PROBE_TIMEOUT_MS = 5000
 const DEFAULT_GATEWAY_TIMEOUT_MS = 2500
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 20000
@@ -193,8 +193,7 @@ function pickExecutionMode(value: unknown): ExecutionMode | null {
 }
 
 function clampTimeoutMs(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_TIMEOUT_MS
-  return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.round(value)))
+  return normalizeTimeoutMs(value)
 }
 
 export function resolveExecution(
@@ -278,11 +277,13 @@ export function buildSystemPrompt(
     now: Date
     maxNotes: number
     maxNoteBytes: number
+    auditExisting?: boolean
   }
 ): string {
   const ruleText = typeof rules === 'string' && rules.trim() ? rules.trim() : DEFAULT_EXTRACTION_RULES
   const existing = Array.isArray(context?.existing) ? context.existing : []
   const rejected = Array.isArray(context?.rejected) ? context.rejected : []
+  const auditExisting = context?.auditExisting === true
   const now =
     context?.now instanceof Date && Number.isFinite(context.now.getTime()) ? context.now : new Date()
   const maxNotes =
@@ -323,12 +324,41 @@ export function buildSystemPrompt(
   lines.push('')
   lines.push(`Existing notes (${existing.length})${existing.length === 0 ? ': (none)' : ':'}`)
   for (const note of existing) {
+    if (auditExisting) {
+      lines.push(
+        `- slug: ${note.slug} | category: ${note.category} | title: ${singleLine(
+          note.title
+        )} | description: ${singleLine(note.description)} | expiresAt: ${
+          note.expiresAt ?? 'null'
+        } | why: ${singleLine(note.why)} | how: ${singleLine(note.how)}`
+      )
+    } else {
+      lines.push(
+        `- slug: ${note.slug} | category: ${note.category} | title: ${singleLine(note.title)} | description: ${singleLine(
+          truncateText(note.description, 240)
+        )} | expiresAt: ${note.expiresAt ?? 'null'} | why: ${singleLine(
+          truncateText(note.why, 400)
+        )} | how: ${singleLine(truncateText(note.how, 400))}`
+      )
+    }
+  }
+  if (auditExisting) {
+    lines.push('')
+    lines.push('== Existing memory audit mode (auditExisting=true) ==')
     lines.push(
-      `- slug: ${note.slug} | category: ${note.category} | title: ${singleLine(note.title)} | description: ${singleLine(
-        truncateText(note.description, 240)
-      )} | expiresAt: ${note.expiresAt ?? 'null'} | why: ${singleLine(
-        truncateText(note.why, 400)
-      )} | how: ${singleLine(truncateText(note.how, 400))}`
+      'Audit ALL existing notes above against the extraction rules and admission gate, even when there are no new work items:'
+    )
+    lines.push(
+      '- DELETE (action "delete" with the existing slug) any polluted note that violates the bans: notes bundled with dates, acceptance batches, Lane numbers, specific test ticket IDs (e.g. OP..., EXP..., FC..., TC-...), artifact/report paths, one-off acceptance reports or statistics, transient environment snapshots, or secrets.'
+    )
+    lines.push(
+      '- MERGE duplicate or overlapping topics: keep or update one canonical note and delete the redundant slugs.'
+    )
+    lines.push(
+      '- FIX contradictory, obsolete or superseded notes with "update" on the existing slug; do not invent unrelated new notes.'
+    )
+    lines.push(
+      '- If every existing note is healthy and nothing violates the rules, return a single "noop" action with a reason.'
     )
   }
   lines.push('')
@@ -347,10 +377,26 @@ export function buildSystemPrompt(
   return lines.join('\n')
 }
 
-function buildUserContent(items: CollectedItem[], now: Date, projectName: string): string {
+function buildUserContent(
+  items: CollectedItem[],
+  now: Date,
+  projectName: string,
+  options?: { auditExisting?: boolean; existingCount?: number }
+): string {
+  const auditExisting = options?.auditExisting === true
+  const existingCount =
+    typeof options?.existingCount === 'number' &&
+    Number.isFinite(options.existingCount) &&
+    options.existingCount > 0
+      ? Math.trunc(options.existingCount)
+      : 0
   const lines: string[] = []
   lines.push(`Current time: ${now.toISOString()}`)
   lines.push(`Project: ${singleLine(projectName)}`)
+  if (auditExisting) {
+    lines.push('Mode: existing-memory audit (auditExisting=true)')
+    lines.push(`Existing notes under audit: ${existingCount}`)
+  }
   lines.push(`New work items: ${items.length}`)
   const budgetChars = 60_000
   let used = lines.join('\n').length
@@ -388,12 +434,27 @@ function buildUserContent(items: CollectedItem[], now: Date, projectName: string
     used += text.length + 1
   }
   lines.push('')
+  if (auditExisting) {
+    lines.push(
+      'Audit the existing notes listed in the system prompt using the extraction rules and admission gate:'
+    )
+    lines.push(
+      '- Delete polluted notes that contain dates, acceptance batches, Lane numbers, specific test ticket IDs (OP/EXP/FC/TC), artifact/report paths, acceptance reports/statistics, or transient snapshots.'
+    )
+    lines.push('- Merge duplicate topics and update contradictory, obsolete or superseded notes.')
+    lines.push(
+      '- If all existing notes are healthy and no new item is worth saving, return a single noop action with a reason.'
+    )
+    lines.push('')
+  }
   lines.push('Return ONLY a single JSON object with this shape:')
   lines.push(
     '{"summary":"one short sentence","actions":[{"action":"add|update|delete|noop","slug":"semantic-english-kebab-slug-for-add-or-existing-slug-for-update-delete","title":"...","category":"reference|convention|temp","description":"...","why":"...","how":"...","expiresAt":"ISO 8601 or null","reason":"..."}]}'
   )
   lines.push(
-    'Use "noop" when nothing in these items is worth saving. Do not include any text outside the JSON object.'
+    auditExisting
+      ? 'Use "noop" when every existing note is healthy and nothing in these items is worth saving. Do not include any text outside the JSON object.'
+      : 'Use "noop" when nothing in these items is worth saving. Do not include any text outside the JSON object.'
   )
   return lines.join('\n')
 }
@@ -2374,6 +2435,11 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
         input.trigger === 'manual'
       ? input.trigger
       : 'manual'
+  // Scheduled night runs default to auditing existing notes; debounce/manual runs stay incremental
+  // unless the caller explicitly requests auditExisting.
+  const auditExisting =
+    input.auditExisting === true ||
+    (input.auditExisting === undefined && runTrigger === 'scheduled')
   const elapsedMs = (): number => Math.max(0, Math.round(Date.now() - startedAt))
   const zeroCounts = (): ConsolidationCounts => ({ added: 0, updated: 0, deleted: 0, expired: 0, skipped: 0 })
   const recordGlobalRun = (record: Omit<GlobalRunRecord, 'id'>): void => {
@@ -2412,6 +2478,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       projectName: meta.name,
       trigger: runTrigger,
       status: 'error',
+      ...(auditExisting ? { auditExisting: true } : {}),
       mode: fallbackCli ? 'agent-cli' : 'openai-http',
       model: fallbackCli ? fallbackModel || 'default' : fallbackModel || 'unset',
       ...(fallbackAgent ? { agent: fallbackAgent } : {}),
@@ -2453,8 +2520,9 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       (item): item is CollectedItem => Boolean(item) && typeof item === 'object'
     )
     collectedCount = items.length
+    const existingNotes = listNotes(projectId, root)
 
-    if (items.length === 0) {
+    if (items.length === 0 && !(auditExisting && existingNotes.length > 0)) {
       const skippedResult: ConsolidateResult = {
         status: 'skipped',
         dryRun,
@@ -2510,16 +2578,19 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       return skippedResult
     }
 
-    const existingNotes = listNotes(projectId, root)
     const rejected = getRejected(projectId, root)
     const systemPrompt = buildSystemPrompt(resolveRules(config, meta), {
       existing: existingNotes,
       rejected,
       now,
       maxNotes: MAX_ACTIVE_NOTES,
-      maxNoteBytes: MAX_NOTE_BYTES
+      maxNoteBytes: MAX_NOTE_BYTES,
+      auditExisting
     })
-    const userContent = buildUserContent(items, now, meta.name)
+    const userContent = buildUserContent(items, now, meta.name, {
+      auditExisting,
+      existingCount: existingNotes.length
+    })
 
     let rawOutput = ''
     let tokens: TokenUsage = emptyTokens()
@@ -2590,7 +2661,8 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
         skipped: counts.skipped,
         tokens,
         commit,
-        summary: summary || 'Consolidated incremental work.'
+        summary: summary || (auditExisting ? 'Existing-memory audit completed.' : 'Consolidated incremental work.'),
+        ...(auditExisting ? { auditExisting: true } : {})
       }
       updateWatermark(
         projectId,
@@ -2603,13 +2675,15 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
         },
         { root }
       )
-      const completedSummary = summary || 'Consolidation completed.'
+      const completedSummary =
+        summary || (auditExisting ? 'Existing-memory audit completed.' : 'Consolidation completed.')
       recordGlobalRun({
         ranAt: now.toISOString(),
         projectId,
         projectName: meta.name,
         trigger: runTrigger,
         status: 'completed',
+        ...(auditExisting ? { auditExisting: true } : {}),
         ...identity,
         durationMs: elapsedMs(),
         collected: items.length,
@@ -2633,7 +2707,8 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
         tokens,
         counts,
         commit,
-        collectedIds: processedIdsToAdd
+        collectedIds: processedIdsToAdd,
+        ...(auditExisting ? { auditExisting: true } : {})
       }
     }
 
@@ -2645,13 +2720,15 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       expired,
       skipped: outcome.skipped
     }
-    const previewSummary = summary || 'Dry run preview.'
+    const previewSummary =
+      summary || (auditExisting ? 'Existing-memory audit preview.' : 'Dry run preview.')
     recordGlobalRun({
       ranAt: now.toISOString(),
       projectId,
       projectName: meta.name,
       trigger: 'preview',
       status: 'preview',
+      ...(auditExisting ? { auditExisting: true } : {}),
       ...identity,
       durationMs: elapsedMs(),
       collected: items.length,
@@ -2677,7 +2754,8 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       commit: null,
       collectedIds: items
         .map((item) => (item && typeof item.id === 'string' ? item.id : ''))
-        .filter((id) => id.length > 0)
+        .filter((id) => id.length > 0),
+      ...(auditExisting ? { auditExisting: true } : {})
     }
   } catch (error) {
     const keyToScrub = typeof apiKey === 'string' ? apiKey : ''
@@ -2688,6 +2766,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       projectName: meta.name,
       trigger: runTrigger,
       status: 'error',
+      ...(auditExisting ? { auditExisting: true } : {}),
       ...identity,
       durationMs: elapsedMs(),
       collected: collectedCount,
@@ -2827,6 +2906,7 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
     const context = input.context ?? {}
     const tokens = normalizeContextTokens(context.tokens)
     const mode = resolveContextMode(context.mode)
+    const auditExisting = context.auditExisting === true
     const model =
       typeof context.model === 'string' && context.model.trim()
         ? context.model.trim()
@@ -2834,7 +2914,9 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
     const summary =
       typeof context.summary === 'string' && context.summary.trim()
         ? context.summary.trim()
-        : 'Applied selected consolidation plan.'
+        : auditExisting
+          ? 'Applied selected audit plan.'
+          : 'Applied selected consolidation plan.'
     const collectedIds = Array.isArray(context.collectedIds)
       ? context.collectedIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
       : []
@@ -2857,7 +2939,8 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
       skipped: counts.skipped,
       tokens,
       commit,
-      summary
+      summary,
+      ...(auditExisting ? { auditExisting: true } : {})
     }
     updateWatermark(
       projectId,
@@ -2887,7 +2970,8 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
       tokens,
       counts,
       commit,
-      collectedIds: processedIdsToAdd
+      collectedIds: processedIdsToAdd,
+      ...(auditExisting ? { auditExisting: true } : {})
     }
   } finally {
     consolidatingProjects.delete(projectId)

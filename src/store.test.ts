@@ -149,7 +149,7 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
     baseUrl: 'http://127.0.0.1:11434/v1',
     model: '',
     agent: 'kimi',
-    timeoutMs: 60000
+    timeoutMs: 120000
   })
   assert.deepEqual(cfg.schedule, {
     enabled: false,
@@ -197,6 +197,26 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
   const disk1 = JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8'))
   assert.deepEqual(disk1.execution, saved1.execution)
   assert.equal(disk1.version, 1)
+  const legacyTimeout = saveConfig(
+    { execution: { timeoutMs: 60000 } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal(legacyTimeout.execution.timeoutMs, 120000)
+  const lowTimeout = saveConfig(
+    { execution: { timeoutMs: 5000 } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal(lowTimeout.execution.timeoutMs, 10000)
+  const highTimeout = saveConfig(
+    { execution: { timeoutMs: 999999 } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal(highTimeout.execution.timeoutMs, 300000)
+  const customTimeout = saveConfig(
+    { execution: { timeoutMs: 180000 } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal(customTimeout.execution.timeoutMs, 180000)
 
   const customRules = 'CUSTOM EXTRACTION RULES'
   const saved2 = saveConfig(
@@ -313,7 +333,7 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
   assert.equal(normalized.extractionRules, 'keep me')
   assert.equal(normalized.execution.mode, 'openai-http')
   assert.equal(normalized.execution.baseUrl, 'http://127.0.0.1:11434/v1')
-  assert.equal(normalized.execution.timeoutMs, 60000)
+  assert.equal(normalized.execution.timeoutMs, 120000)
   assert.deepEqual(normalized.schedule, {
     enabled: false,
     frequency: 'daily',
@@ -349,9 +369,11 @@ testWithTemp('upgrades legacy built-in rules on load while preserving custom rul
   assert.match(DEFAULT_EXTRACTION_RULES, /验收批次或 Lane/)
   assert.match(DEFAULT_EXTRACTION_RULES, /OP\.\.\. \/ EXP\.\.\. \/ FC\.\.\. \/ TC-\.\.\./)
   assert.match(DEFAULT_EXTRACTION_RULES, /还原时间戳或待修缺陷清单/)
-  assert.equal(LEGACY_DEFAULT_EXTRACTION_RULES.length, 2)
-  assert.equal(isLegacyDefaultRules(LEGACY_DEFAULT_EXTRACTION_RULES[0]), true)
-  assert.equal(isLegacyDefaultRules(LEGACY_DEFAULT_EXTRACTION_RULES[1]), true)
+  assert.match(DEFAULT_EXTRACTION_RULES, /验收产物路径/)
+  assert.equal(LEGACY_DEFAULT_EXTRACTION_RULES.length, 3)
+  for (const legacy of LEGACY_DEFAULT_EXTRACTION_RULES) {
+    assert.equal(isLegacyDefaultRules(legacy), true)
+  }
   assert.equal(isLegacyDefaultRules(DEFAULT_EXTRACTION_RULES), false)
   assert.equal(isLegacyDefaultRules('CUSTOM RULES'), false)
 
@@ -690,7 +712,7 @@ testWithTemp('ensureProject and saveProjectMeta maintain project metadata', (bas
     timeOfDay: '03:00',
     weekday: 0
   })
-  assert.deepEqual(saved.modelOverride, { mode: 'agent-cli', model: 'k', timeoutMs: 1000 })
+  assert.deepEqual(saved.modelOverride, { mode: 'agent-cli', model: 'k', timeoutMs: 10000 })
   assert.deepEqual(saved.worktreePaths, [normalizedWorktree])
   assert.equal(saved.enabled, true)
   assert.equal(saved.updatedAt, '2026-02-01T00:00:00.000Z')
@@ -1025,7 +1047,7 @@ testWithTemp('note bytes limit is enforced at 3072 without writing', (base) => {
         { root, now, commit: false }
       ),
     'NOTE_TOO_LARGE',
-    /^Note is 3073 bytes; the limit is 3072 bytes\. Shorten the note\.$/
+    /^Note is 3073 bytes; the limit is 3072 bytes\. Split it into single-topic notes or remove specific ticket IDs and large lists\.$/
   )
   assert.ok(over.message.includes('3073'))
   assert.equal(fs.readFileSync(notePath, 'utf8'), before)
@@ -1969,6 +1991,11 @@ testWithTemp('normalizeGlobalRunRecord validates, defaults and copies without mu
   assert.equal(normalizeGlobalRunRecord({ ...input, tokens: [1, 2] })?.tokens, null)
   assert.equal(normalizeGlobalRunRecord({ ...input, tokens: 'bad' })?.tokens, null)
   assert.equal(normalizeGlobalRunRecord({ ...input, tokens: undefined })?.tokens, null)
+  assert.equal(normalizeGlobalRunRecord({ ...input, auditExisting: true })?.auditExisting, true)
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(normalizeGlobalRunRecord(input) ?? {}, 'auditExisting'),
+    false
+  )
   assert.deepEqual(
     normalizeGlobalRunRecord({ ...input, tokens: { prompt: -2, completion: 3.9, total: 'x' } })?.tokens,
     { prompt: 0, completion: 3, total: 3 }

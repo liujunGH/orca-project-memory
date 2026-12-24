@@ -75,6 +75,7 @@ const {
   modeLabel,
   modelsForAgent,
   normalizeRealtimeSchedule,
+  normalizeSettingsTimeoutMs,
   parseDiffLines,
   planStatusLabel,
   projectModelCurrentText,
@@ -91,10 +92,13 @@ const {
   runTokenText,
   runTriggerFilterLabel,
   runTriggerLabel,
+  rpcTimeoutMsForModel,
   scheduleOverrideHasValues,
   selectedPlanActions,
   settingsDraftFromConfig,
   shortSha,
+  timeoutMsToSeconds,
+  timeoutSecondsToMs,
   togglePlanSelection,
   translate,
   translatePlural,
@@ -1588,6 +1592,9 @@ test('buildApplyContext preserves result metadata and normalizes numeric fields'
 
   assert.equal(buildApplyContext({ mode: 'agent-cli' }).mode, 'agent-cli')
   assert.equal(buildApplyContext({ mode: 'bogus' }).mode, null)
+  assert.equal(Object.prototype.hasOwnProperty.call(buildApplyContext({}), 'auditExisting'), false)
+  const auditContext = buildApplyContext({ ...source, auditExisting: true })
+  assert.equal(auditContext.auditExisting, true)
 })
 
 test('buildApplyContext returns safe defaults for missing or malformed results', () => {
@@ -2790,7 +2797,7 @@ test('settingsDraftFromConfig maps execution and schedule fields from a complete
       baseUrl: 'http://127.0.0.1:11434/v1',
       model: 'qwen2.5-coder:14b',
       agent: 'kimi',
-      timeoutMs: 60000
+      timeoutMs: 90000
     },
     schedule: {
       enabled: true,
@@ -2805,7 +2812,7 @@ test('settingsDraftFromConfig maps execution and schedule fields from a complete
     baseUrl: 'http://127.0.0.1:11434/v1',
     model: 'qwen2.5-coder:14b',
     agent: 'kimi',
-    timeoutMs: '60000',
+    timeoutMs: '90000',
     scheduleEnabled: true,
     frequency: 'weekly',
     timeOfDay: '05:30',
@@ -2826,7 +2833,7 @@ test('settingsDraftFromConfig returns the documented defaults for missing or mal
     baseUrl: '',
     model: '',
     agent: '',
-    timeoutMs: '30000',
+    timeoutMs: '120000',
     scheduleEnabled: false,
     frequency: 'daily',
     timeOfDay: '03:00',
@@ -2857,12 +2864,14 @@ test('settingsDraftFromConfig returns the documented defaults for missing or mal
 })
 
 test('settingsDraftFromConfig stringifies timeout and weekday inputs with safe fallbacks', () => {
-  assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 60000 } }).timeoutMs, '60000')
+  assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 60000 } }).timeoutMs, '120000')
   assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: ' 45000 ' } }).timeoutMs, '45000')
+  assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 1000 } }).timeoutMs, '10000')
+  assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 999999 } }).timeoutMs, '300000')
   for (const bad of [Number.NaN, '   ', '', null, undefined, {}, true, Number.POSITIVE_INFINITY]) {
     assert.equal(
       settingsDraftFromConfig({ execution: { timeoutMs: bad } }).timeoutMs,
-      '30000',
+      '120000',
       `timeout fallback for ${String(bad)}`
     )
   }
@@ -2891,7 +2900,7 @@ test('buildSettingsPayload trims strings and produces a valid nested payload', (
     baseUrl: '  http://127.0.0.1:11434/v1  ',
     model: '  qwen2.5  ',
     agent: '  kimi  ',
-    timeoutMs: ' 60000 ',
+    timeoutMs: ' 90000 ',
     scheduleEnabled: true,
     frequency: 'weekly',
     timeOfDay: ' 05:30 ',
@@ -2905,7 +2914,7 @@ test('buildSettingsPayload trims strings and produces a valid nested payload', (
       baseUrl: 'http://127.0.0.1:11434/v1',
       model: 'qwen2.5',
       agent: 'kimi',
-      timeoutMs: 60000
+      timeoutMs: 90000
     },
     schedule: {
       enabled: true,
@@ -2942,7 +2951,7 @@ test('buildSettingsPayload trims strings and produces a valid nested payload', (
 
 test('buildSettingsPayload returns safe defaults for empty or malformed drafts', () => {
   const defaults = {
-    execution: { mode: 'openai-http', baseUrl: '', model: '', agent: '', timeoutMs: 30000 },
+    execution: { mode: 'openai-http', baseUrl: '', model: '', agent: '', timeoutMs: 120000 },
     schedule: {
       enabled: false,
       frequency: 'daily',
@@ -2971,20 +2980,21 @@ test('buildSettingsPayload returns safe defaults for empty or malformed drafts',
   )
 })
 
-test('buildSettingsPayload keeps timeoutMs within 5000-110000 and falls back to 30000', () => {
-  assert.equal(buildSettingsPayload({ timeoutMs: 5000 }).execution.timeoutMs, 5000)
-  assert.equal(buildSettingsPayload({ timeoutMs: 110000 }).execution.timeoutMs, 110000)
-  assert.equal(buildSettingsPayload({ timeoutMs: 60000 }).execution.timeoutMs, 60000)
-  assert.equal(buildSettingsPayload({ timeoutMs: '60000' }).execution.timeoutMs, 60000)
-  assert.equal(buildSettingsPayload({ timeoutMs: ' 5000 ' }).execution.timeoutMs, 5000)
-  assert.equal(buildSettingsPayload({ timeoutMs: '110000' }).execution.timeoutMs, 110000)
+test('buildSettingsPayload keeps timeoutMs within 10000-300000, upgrades 60000 and falls back to 120000', () => {
+  assert.equal(buildSettingsPayload({ timeoutMs: 5000 }).execution.timeoutMs, 10000)
+  assert.equal(buildSettingsPayload({ timeoutMs: 10000 }).execution.timeoutMs, 10000)
+  assert.equal(buildSettingsPayload({ timeoutMs: 180000 }).execution.timeoutMs, 180000)
+  assert.equal(buildSettingsPayload({ timeoutMs: 300000 }).execution.timeoutMs, 300000)
+  assert.equal(buildSettingsPayload({ timeoutMs: 999999 }).execution.timeoutMs, 300000)
+  // The legacy 60s default upgrades smoothly to 120s.
+  assert.equal(buildSettingsPayload({ timeoutMs: 60000 }).execution.timeoutMs, 120000)
+  assert.equal(buildSettingsPayload({ timeoutMs: '60000' }).execution.timeoutMs, 120000)
+  assert.equal(buildSettingsPayload({ timeoutMs: ' 5000 ' }).execution.timeoutMs, 10000)
+  assert.equal(buildSettingsPayload({ timeoutMs: '180000' }).execution.timeoutMs, 180000)
+  assert.equal(buildSettingsPayload({ timeoutMs: 30000.5 }).execution.timeoutMs, 30001)
   for (const bad of [
-    4999,
-    110001,
     0,
     -1,
-    30000.5,
-    '30000.5',
     'abc',
     '',
     '   ',
@@ -2997,10 +3007,45 @@ test('buildSettingsPayload keeps timeoutMs within 5000-110000 and falls back to 
   ]) {
     assert.equal(
       buildSettingsPayload({ timeoutMs: bad }).execution.timeoutMs,
-      30000,
+      120000,
       `timeout fallback for ${String(bad)}`
     )
   }
+})
+
+test('timeout helpers normalize seconds, legacy default and RPC margin', () => {
+  assert.equal(normalizeSettingsTimeoutMs(120000), 120000)
+  assert.equal(normalizeSettingsTimeoutMs(60000), 120000)
+  assert.equal(normalizeSettingsTimeoutMs(' 180000 '), 180000)
+  assert.equal(normalizeSettingsTimeoutMs(1000), 10000)
+  assert.equal(normalizeSettingsTimeoutMs(999999), 300000)
+  assert.equal(normalizeSettingsTimeoutMs('bad'), 120000)
+
+  assert.equal(timeoutMsToSeconds(120000), 120)
+  assert.equal(timeoutMsToSeconds(60000), 120)
+  assert.equal(timeoutMsToSeconds(180000), 180)
+  assert.equal(timeoutMsToSeconds(30000), 30)
+  assert.equal(timeoutMsToSeconds(300000), 300)
+
+  assert.equal(timeoutSecondsToMs(30), 30000)
+  assert.equal(timeoutSecondsToMs('120'), 120000)
+  assert.equal(timeoutSecondsToMs(300), 300000)
+  for (const bad of [29, 301, 60.5, 'abc', '', '   ', null, undefined, {}, true]) {
+    assert.equal(timeoutSecondsToMs(bad), null, `invalid seconds ${String(bad)}`)
+  }
+
+  assert.equal(rpcTimeoutMsForModel(120000), 150000)
+  assert.equal(rpcTimeoutMsForModel(150000), 180000)
+  assert.equal(rpcTimeoutMsForModel(300000), 330000)
+  assert.equal(rpcTimeoutMsForModel(undefined), 150000)
+  assert.equal(rpcTimeoutMsForModel('bad'), 150000)
+
+  assert.equal(translate('en', 'settings.timeoutLabel'), 'Model timeout (seconds)')
+  assert.equal(translate('zh-CN', 'settings.timeoutLabel'), '模型超时（秒）')
+  assert.equal(translate('en', 'consolidate.auditExisting'), 'Audit existing (Dry Run)')
+  assert.equal(translate('zh-CN', 'consolidate.auditExisting'), '巡检存量（预览）')
+  assert.equal(translate('en', 'runs.auditBadge'), 'audit')
+  assert.equal(translate('zh-CN', 'runs.auditBadge'), '存量巡检')
 })
 
 test('buildSettingsPayload validates mode, frequency and missed-run policy', () => {

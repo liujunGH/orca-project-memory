@@ -5,6 +5,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { normalizeTimeoutMs } from './model'
 import type {
   AgentCliInfo,
   ApplyPlanContext,
@@ -752,8 +753,8 @@ function sanitizeExecution(input: unknown, current: GlobalConfig['execution']): 
   if (typeof raw.baseUrl === 'string') next.baseUrl = normalizeHttpBaseUrl(raw.baseUrl)
   if (typeof raw.model === 'string') next.model = raw.model.trim()
   if (typeof raw.agent === 'string' && raw.agent.trim()) next.agent = raw.agent.trim()
-  if (typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs)) {
-    next.timeoutMs = Math.min(110000, Math.max(5000, Math.round(raw.timeoutMs)))
+  if (typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs) && raw.timeoutMs > 0) {
+    next.timeoutMs = normalizeTimeoutMs(raw.timeoutMs)
   }
   return next
 }
@@ -804,8 +805,8 @@ function sanitizeModelOverride(input: unknown): ProjectModelOverride | null {
   }
   if (typeof raw.model === 'string' && raw.model.trim()) out.model = raw.model.trim()
   if (typeof raw.agent === 'string' && raw.agent.trim()) out.agent = raw.agent.trim()
-  if (typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs)) {
-    out.timeoutMs = Math.min(110000, Math.max(5000, Math.round(raw.timeoutMs)))
+  if (typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs) && raw.timeoutMs > 0) {
+    out.timeoutMs = normalizeTimeoutMs(raw.timeoutMs)
   }
   return Object.keys(out).length > 0 ? out : null
 }
@@ -1172,6 +1173,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         path?: string
         name?: string
         dryRun?: boolean
+        auditExisting?: boolean
         trigger?: GlobalRunTrigger
       }): Promise<ConsolidateResult> => {
         const resolved = await resolveProjectForWrite(orca, root, input, { enabled: false })
@@ -1190,6 +1192,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           projectId: resolved.meta.id,
           dryRun,
           trigger: dryRun ? 'preview' : trigger,
+          ...(typeof input.auditExisting === 'boolean' ? { auditExisting: input.auditExisting } : {}),
           collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot)
         })
         if (!input.dryRun) orca.panels.post('pm.changed', { projectId: resolved.meta.id })
@@ -1380,7 +1383,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.commands.register('project-memory.consolidateNow', async (args) => {
-    const input = args && typeof args === 'object' ? (args as { projectId?: string; dryRun?: boolean }) : {}
+    const input =
+      args && typeof args === 'object'
+        ? (args as { projectId?: string; dryRun?: boolean; auditExisting?: boolean })
+        : {}
     try {
       const overview = await buildOverview(orca, root, input.projectId)
       const targetId = input.projectId ?? overview.selectedProjectId
@@ -1393,6 +1399,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         projectId: resolved.meta.id,
         dryRun: input.dryRun === true,
         trigger: input.dryRun === true ? 'preview' : 'manual',
+        ...(typeof input.auditExisting === 'boolean' ? { auditExisting: input.auditExisting } : {}),
         collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot)
       })
       if (!input.dryRun) orca.panels.post('pm.changed', { projectId: resolved.meta.id })

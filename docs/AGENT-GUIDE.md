@@ -67,6 +67,8 @@ node ~/.orca/project-memory/bin/pmem.mjs prompt-block --project '<repo-path>' --
 node ~/.orca/project-memory/bin/pmem.mjs sweep --project '<repo-path>' --json
 ```
 
+`--project` may be omitted for `index`, `read`, `search`, `save` and `prompt-block` when the current directory is inside a stored project or worktree; `pmem` auto-detects the longest matching path.
+
 ### Admission Gate (Pitfall-Prevention Standard)
 - **Allow**: `reference` (authoritative architecture/files/commands/contracts), `convention` (branch rules, approved non-bug boundaries, recurring environment pitfalls), `temp` (short-term release/code gates with mandatory `expiresAt`).
 - **Forbid**: credentials/tokens, one-off acceptance metrics/reports, `/tmp/` scratch todo lists, transient runtime snapshots, probe experiments, and volatile code details easily found via `grep`.
@@ -100,6 +102,11 @@ orca plugin dev request local.project-memory pm.runs --data '{"range":"7d"}' --j
 # Preview consolidation without writing files (recommended before applying)
 orca plugin dev request local.project-memory pm.consolidate \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","dryRun":true}' \
+  --timeout-ms 100000 --json
+
+# Audit and tidy existing memories without writing files
+orca plugin dev request local.project-memory pm.consolidate \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","dryRun":true,"auditExisting":true}' \
   --timeout-ms 100000 --json
 
 # Inspect local Git diff or safely roll back (creates a forward rollback commit; never reset --hard)

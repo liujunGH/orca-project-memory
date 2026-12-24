@@ -14,7 +14,8 @@ import {
   normalizeRepoPath,
   projectIdFor,
   resolveRoot,
-  saveConfig
+  saveConfig,
+  saveNote
 } from './store'
 import { DEFAULT_EXTRACTION_RULES } from './rules'
 import { DEFAULT_REALTIME_SCHEDULE } from './scheduler'
@@ -1803,6 +1804,164 @@ test('pm.probeModels keeps the saved API key on the configured origin and reject
     await new Promise<void>((resolve) => {
       serverB.close(() => resolve())
       serverB.closeAllConnections?.()
+    })
+    env.cleanup()
+  }
+})
+
+test('pm.saveGlobalSettings and project model overrides normalize model timeouts', async () => {
+  const env = makeTempEnv()
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const expectedId = projectIdFor(normalizeRepoPath(env.projectPath))
+    const legacy = await worker.request('pm.saveGlobalSettings', {
+      execution: { timeoutMs: 60_000 }
+    })
+    assert.equal(legacy.config.execution.timeoutMs, 120_000)
+    const low = await worker.request('pm.saveGlobalSettings', {
+      execution: { timeoutMs: 1000 }
+    })
+    assert.equal(low.config.execution.timeoutMs, 10_000)
+    const high = await worker.request('pm.saveGlobalSettings', {
+      execution: { timeoutMs: 999999 }
+    })
+    assert.equal(high.config.execution.timeoutMs, 300_000)
+    const custom = await worker.request('pm.saveGlobalSettings', {
+      execution: { timeoutMs: 180_000 }
+    })
+    assert.equal(custom.config.execution.timeoutMs, 180_000)
+
+    const detail = await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { modelOverride: { timeoutMs: 60_000 } }
+    })
+    assert.equal(detail.project.modelOverride?.timeoutMs, 120_000)
+    assert.equal(detail.effective.model.timeoutMs, 120_000)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('pm.consolidate forwards auditExisting for existing-memory preview and apply', async () => {
+  const env = makeTempEnv()
+  const requests: string[] = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += String(chunk)
+    })
+    req.on('end', () => {
+      requests.push(body)
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl-audit',
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  summary: 'Audit removed a polluted note.',
+                  actions: [{ action: 'delete', slug: 'polluted-note', reason: 'polluted' }]
+                })
+              },
+              finish_reason: 'stop'
+            }
+          ],
+          usage: { prompt_tokens: 70, completion_tokens: 15, total_tokens: 85 }
+        })
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  const baseUrl = `http://127.0.0.1:${port}/v1`
+  saveConfig(
+    {
+      execution: {
+        mode: 'openai-http',
+        baseUrl,
+        model: 'demo-model',
+        agent: 'kimi',
+        timeoutMs: 120_000
+      }
+    },
+    env.root
+  )
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Demo Repo', enabled: true },
+    env.root
+  )
+  saveNote(
+    stored.id,
+    {
+      slug: 'polluted-note',
+      title: '验收批次 2026-12-01 产物',
+      category: 'reference',
+      description: '验收产物报告',
+      why: '一次性验收战报',
+      how: '应被巡检删除'
+    },
+    { root: env.root, commit: false }
+  )
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const preview = await worker.request('pm.consolidate', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      dryRun: true,
+      auditExisting: true
+    })
+    assert.equal(preview.status, 'preview')
+    assert.equal(preview.auditExisting, true)
+    assert.equal(preview.collected, 0)
+    assert.equal(preview.actions.length, 1)
+    assert.equal(preview.actions[0].action, 'delete')
+    assert.equal(preview.actions[0].status, 'apply')
+    assert.equal(requests.length, 1)
+    assert.match(requests[0], /auditExisting=true/)
+    assert.match(requests[0], /polluted-note/)
+    const previewRuns = loadGlobalRuns(env.root)
+    assert.equal(previewRuns[0].status, 'preview')
+    assert.equal(previewRuns[0].auditExisting, true)
+
+    const applied = await worker.request('pm.applyPlan', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      plan: [preview.actions[0]],
+      context: {
+        ranAt: preview.ranAt,
+        model: preview.model,
+        mode: preview.mode,
+        tokens: preview.tokens,
+        summary: preview.summary,
+        collected: preview.collected,
+        collectedIds: preview.collectedIds,
+        auditExisting: preview.auditExisting
+      }
+    })
+    assert.equal(applied.result.status, 'completed')
+    assert.equal(applied.result.auditExisting, true)
+    assert.equal(applied.result.counts.deleted, 1)
+    assert.equal(applied.detail.notes.length, 0)
+    const watermark = loadWatermark(stored.id, env.root)
+    assert.equal(watermark.runs[0].auditExisting, true)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve())
+      server.closeAllConnections?.()
     })
     env.cleanup()
   }

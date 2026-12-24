@@ -27,6 +27,7 @@ import {
   parseModelOutput,
   probeModels,
   resolveAgentCommand,
+  resolveExecution,
   validateAgentModelName,
   type AgentCliRunner,
   type ConsolidateInput
@@ -430,6 +431,36 @@ test('buildSystemPrompt includes rules, existing notes, rejected entries, limits
   })
   assert.match(fallback, /Project Memory Consolidator/)
   assert.match(fallback, /\(none\)/)
+})
+
+test('buildSystemPrompt audit mode includes full existing fields and audit instructions', () => {
+  const now = new Date('2026-12-24T08:00:00.000Z')
+  const prompt = buildSystemPrompt('CUSTOM AUDIT RULES', {
+    existing: [
+      makeNote({
+        slug: 'polluted-note',
+        title: '验收批次 2026-12-01 OP-123',
+        why: 'w'.repeat(900) + 'WHYTAIL',
+        how: 'h'.repeat(900) + 'HOWTAIL'
+      })
+    ],
+    rejected: [],
+    now,
+    maxNotes: 50,
+    maxNoteBytes: 3072,
+    auditExisting: true
+  })
+  assert.ok(prompt.startsWith('CUSTOM AUDIT RULES'))
+  assert.ok(prompt.includes('WHYTAIL'))
+  assert.ok(prompt.includes('HOWTAIL'))
+  assert.match(prompt, /auditExisting=true/)
+  assert.match(prompt, /acceptance batches/)
+  assert.match(prompt, /Lane numbers/)
+  assert.match(prompt, /OP\.\.\., EXP\.\.\., FC\.\.\., TC-\.\.\./)
+  assert.match(prompt, /artifact\/report paths/)
+  assert.match(prompt, /MERGE duplicate/)
+  assert.match(prompt, /contradictory/)
+  assert.match(prompt, /return a single "noop"/)
 })
 
 test('extractUsage normalizes OpenAI and Responses usage payloads', () => {
@@ -1922,7 +1953,7 @@ test('consolidate runs agent-cli mode through the injected runner and rejects no
     assert.equal(calls[0].command, 'kimi')
     assert.deepEqual(calls[0].args, ['-p', '--stdin', '--output-format', 'text', '-m', 'kimi-k2'])
     assert.equal(calls[0].cwd, env.meta.path)
-    assert.equal(calls[0].timeoutMs, 5000)
+    assert.equal(calls[0].timeoutMs, 10000)
     const prompt = calls[0].stdin ?? ''
     assert.match(prompt, /AGENT RULES/)
     assert.match(prompt, /task_agent/)
@@ -2307,7 +2338,7 @@ test('consolidate merges project/execution overrides and clamps timeouts', async
     })
     assert.equal(low.mode, 'agent-cli')
     assert.equal(low.model, 'codex/default')
-    assert.equal(timeouts[0], 5000)
+    assert.equal(timeouts[0], 10000)
 
     await consolidate({
       projectId: env.projectId,
@@ -2319,7 +2350,18 @@ test('consolidate merges project/execution overrides and clamps timeouts', async
       agentRunner,
       collectImpl: collectOnce(workItem('task_override_cli_high'))
     })
-    assert.equal(timeouts[1], 110000)
+    assert.equal(timeouts[1], 300000)
+    assert.equal(resolveExecution(makeConfig({ timeoutMs: 60000 }), env.meta).timeoutMs, 120000)
+    assert.equal(
+      resolveExecution(
+        {
+          ...makeConfig(),
+          execution: { ...makeConfig().execution, timeoutMs: undefined as unknown as number }
+        },
+        env.meta
+      ).timeoutMs,
+      120000
+    )
 
     const badMode = expectMemoryError(
       await captureError(
@@ -3064,5 +3106,183 @@ test('applyConsolidationPlan does not append a duplicate global run record', asy
     const notes = listNotes(env.projectId, env.root)
     assert.equal(notes.length, 1)
     assert.equal(notes[0].title, 'Applied Plan Note')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Existing-memory audit (scheduled default, explicit preview and apply)
+
+test('scheduled consolidation audits existing notes with zero new items while debounce stays incremental', async () => {
+  await withEnv(async (env) => {
+    saveNote(
+      env.projectId,
+      {
+        slug: 'polluted-note',
+        title: '验收批次 2026-12-01 OP-123 产物',
+        category: 'reference',
+        description: '验收产物路径 /tmp/report 与统计数字',
+        why: 'Lane 3 验收战报，测试 12 项全过',
+        how: '按 OP-123 / EXP-456 清单复核'
+      },
+      { root: env.root, commit: false }
+    )
+    saveNote(
+      env.projectId,
+      {
+        slug: 'healthy-note',
+        title: 'SQL execution boundary',
+        category: 'convention',
+        description: 'SQL only lives in the execution layer',
+        why: 'Prevents cross-layer injection',
+        how: 'Keep mappers free of SQL strings'
+      },
+      { root: env.root, commit: false }
+    )
+
+    const prompts: { system: string; user: string }[] = []
+    const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      prompts.push({
+        system: String(body.messages?.[0]?.content ?? ''),
+        user: String(body.messages?.[1]?.content ?? '')
+      })
+      return fakeResponse({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                summary: 'Deleted polluted acceptance-batch note.',
+                actions: [{ action: 'delete', slug: 'polluted-note', reason: 'polluted' }]
+              })
+            }
+          }
+        ],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 }
+      })
+    }) as typeof fetch
+
+    const scheduled = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T03:00:00.000Z'),
+      trigger: 'scheduled',
+      config: makeConfig({ timeoutMs: 120000 }),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(scheduled.status, 'completed')
+    assert.equal(scheduled.auditExisting, true)
+    assert.equal(scheduled.collected, 0)
+    assert.deepEqual(scheduled.counts, { added: 0, updated: 0, deleted: 1, expired: 0, skipped: 0 })
+    assert.equal(prompts.length, 1)
+    assert.match(prompts[0].system, /auditExisting=true/)
+    assert.match(prompts[0].system, /polluted-note/)
+    assert.match(prompts[0].system, /healthy-note/)
+    assert.match(prompts[0].system, /acceptance batches/)
+    assert.match(prompts[0].system, /OP\.\.\., EXP\.\.\., FC\.\.\., TC-\.\.\./)
+    assert.match(prompts[0].system, /artifact\/report paths/)
+    assert.match(prompts[0].user, /Mode: existing-memory audit/)
+    assert.match(prompts[0].user, /Existing notes under audit: 2/)
+    assert.match(prompts[0].user, /Audit the existing notes/)
+    assert.equal(getNote(env.projectId, 'polluted-note', env.root), null)
+    assert.ok(getNote(env.projectId, 'healthy-note', env.root))
+
+    let runs = loadGlobalRuns(env.root)
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0].trigger, 'scheduled')
+    assert.equal(runs[0].status, 'completed')
+    assert.equal(runs[0].auditExisting, true)
+    assert.equal(runs[0].summary, 'Deleted polluted acceptance-batch note.')
+    const watermark = loadWatermark(env.projectId, env.root)
+    assert.equal(watermark.runs[0].auditExisting, true)
+
+    // Realtime debounce must stay incremental: zero new items skip the model call.
+    const debounce = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T10:00:00.000Z'),
+      trigger: 'debounce',
+      config: makeConfig({ timeoutMs: 120000 }),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(debounce.status, 'skipped')
+    assert.equal(prompts.length, 1)
+    runs = loadGlobalRuns(env.root)
+    assert.equal(runs[0].trigger, 'debounce')
+    assert.equal(runs[0].status, 'skipped')
+    assert.equal(runs[0].auditExisting, undefined)
+  })
+})
+
+test('auditExisting dry run previews existing-memory cleanup and applies the selected plan', async () => {
+  await withEnv(async (env) => {
+    saveNote(
+      env.projectId,
+      {
+        slug: 'polluted-note',
+        title: '验收批次 2026-12-01 产物',
+        category: 'reference',
+        description: '验收产物报告',
+        why: '一次性验收战报',
+        how: '删除该污染条目'
+      },
+      { root: env.root, commit: false }
+    )
+    const reply = {
+      summary: 'Audit found one polluted note.',
+      actions: [{ action: 'delete', slug: 'polluted-note', reason: 'acceptance report pollution' }]
+    }
+    const { fetchImpl } = fakeChatFetch(JSON.stringify(reply), {
+      prompt_tokens: 80,
+      completion_tokens: 12,
+      total_tokens: 92
+    })
+    const preview = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      dryRun: true,
+      auditExisting: true,
+      now: new Date('2026-12-24T15:00:00.000Z'),
+      config: makeConfig({ timeoutMs: 120000 }),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(preview.status, 'preview')
+    assert.equal(preview.auditExisting, true)
+    assert.equal(preview.collected, 0)
+    assert.equal(preview.actions.length, 1)
+    assert.equal(preview.actions[0].action, 'delete')
+    assert.equal(preview.actions[0].status, 'apply')
+    assert.ok(getNote(env.projectId, 'polluted-note', env.root), 'dry run must not delete notes')
+    let runs = loadGlobalRuns(env.root)
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0].status, 'preview')
+    assert.equal(runs[0].auditExisting, true)
+
+    const applied = await applyConsolidationPlan({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T15:05:00.000Z'),
+      plan: [preview.actions[0]],
+      context: {
+        ranAt: preview.ranAt,
+        model: preview.model,
+        mode: preview.mode,
+        tokens: preview.tokens,
+        summary: preview.summary,
+        collected: preview.collected,
+        collectedIds: preview.collectedIds,
+        auditExisting: preview.auditExisting
+      }
+    })
+    assert.equal(applied.status, 'completed')
+    assert.equal(applied.auditExisting, true)
+    assert.deepEqual(applied.counts, { added: 0, updated: 0, deleted: 1, expired: 0, skipped: 0 })
+    assert.equal(getNote(env.projectId, 'polluted-note', env.root), null)
+    const watermark = loadWatermark(env.projectId, env.root)
+    assert.equal(watermark.runs[0].auditExisting, true)
+    runs = loadGlobalRuns(env.root)
+    assert.equal(runs.length, 1)
   })
 })

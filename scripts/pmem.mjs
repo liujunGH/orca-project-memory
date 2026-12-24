@@ -59,6 +59,8 @@ Commands:
 
 Options:
   --root <dir>   Override the storage root (also ORCA_PROJECT_MEMORY_HOME).
+  --project <path>   Project root or worktree; optional for index/read/search/save/prompt-block/sweep
+      when the current directory is inside a stored project (longest matching path wins).
   --lang <auto|zh-CN|en>   Language for prompt-block guidance (default: auto).
   --json         Print machine-readable JSON where supported.
 
@@ -258,13 +260,82 @@ function requireOption(flags, name) {
   return value
 }
 
+function comparePathForMatch(value) {
+  return process.platform === 'win32' ? value.toLowerCase() : value
+}
+
+function pathMatchesCwd(cwd, candidate) {
+  const left = comparePathForMatch(cwd)
+  const right = comparePathForMatch(candidate)
+  return left === right || left.startsWith(`${right}${path.sep}`)
+}
+
+function findStoredProjectForCwd(rootDir, cwd) {
+  let entries
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  let best = null
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const dir = path.join(rootDir, entry.name)
+    const meta = readProjectMeta(dir)
+    if (!meta || typeof meta !== 'object') continue
+    const rawCandidates = []
+    if (typeof meta.path === 'string' && meta.path.trim()) rawCandidates.push(meta.path)
+    if (Array.isArray(meta.worktreePaths)) {
+      for (const worktree of meta.worktreePaths) {
+        if (typeof worktree === 'string' && worktree.trim()) rawCandidates.push(worktree)
+      }
+    }
+    for (const rawCandidate of rawCandidates) {
+      let stored
+      try {
+        stored = normalizeRepoPath(rawCandidate)
+      } catch {
+        continue
+      }
+      if (!pathMatchesCwd(cwd, stored)) continue
+      if (!best || stored.length > best.matchedPath.length) {
+        let projectPath = stored
+        if (typeof meta.path === 'string' && meta.path.trim()) {
+          try {
+            projectPath = normalizeRepoPath(meta.path)
+          } catch {
+            projectPath = stored
+          }
+        }
+        best = { matchedPath: stored, projectPath, projectId: entry.name, dir }
+      }
+    }
+  }
+  return best
+}
+
 function resolveProject(flags) {
-  const raw = requireOption(flags, 'project').trim()
-  const projectPath = normalizeRepoPath(raw)
-  const projectId = projectIdFor(projectPath)
   const root = resolveRoot(flags.root)
-  const dir = path.join(root, projectId)
-  return { projectPath, projectId, root, dir }
+  if (flags.project !== undefined) {
+    const raw = requireOption(flags, 'project').trim()
+    const projectPath = normalizeRepoPath(raw)
+    const projectId = projectIdFor(projectPath)
+    const dir = path.join(root, projectId)
+    return { projectPath, projectId, root, dir }
+  }
+  const cwd = normalizeRepoPath(process.cwd())
+  const matched = findStoredProjectForCwd(root, cwd)
+  if (!matched) {
+    fail(
+      `missing required option --project (no stored project matches current directory: ${cwd})`
+    )
+  }
+  return {
+    projectPath: matched.projectPath,
+    projectId: matched.projectId,
+    root,
+    dir: matched.dir
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -918,7 +989,9 @@ function cmdSave(flags) {
   const markdown = renderTopic(note)
   const bytes = Buffer.byteLength(markdown, 'utf8')
   if (bytes > MAX_NOTE_BYTES) {
-    fail(`note is too large: ${bytes} UTF-8 bytes (maximum ${MAX_NOTE_BYTES})`)
+    fail(
+      `note is too large: ${bytes} UTF-8 bytes (maximum ${MAX_NOTE_BYTES}); split it into single-topic notes or remove specific ticket IDs / large lists`
+    )
   }
 
   ensureProjectMeta(project.projectPath, project.projectId, project.dir, nowIso)

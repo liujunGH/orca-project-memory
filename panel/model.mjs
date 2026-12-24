@@ -24,6 +24,13 @@ export const DEFAULT_REALTIME_SCHEDULE = {
   idleMinutes: 20,
   cooldownMinutes: 30
 }
+export const DEFAULT_TIMEOUT_MS = 120000
+export const MIN_TIMEOUT_MS = 10000
+export const MAX_TIMEOUT_MS = 300000
+export const LEGACY_DEFAULT_TIMEOUT_MS = 60000
+export const SETTINGS_TIMEOUT_MIN_SECONDS = 30
+export const SETTINGS_TIMEOUT_MAX_SECONDS = 300
+export const SETTINGS_TIMEOUT_DEFAULT_SECONDS = 120
 
 // ---------------------------------------------------------------------------------------------
 // Dictionaries
@@ -223,6 +230,9 @@ const EN = {
   'consolidate.descSkipped': 'No new work items; model call skipped.',
   'consolidate.dryRun': 'Dry run preview',
   'consolidate.runNow': 'Consolidate now',
+  'consolidate.auditExisting': 'Audit existing (Dry Run)',
+  'consolidate.auditing': 'Auditing existing…',
+  'consolidate.auditBadge': 'existing audit',
   'consolidate.consolidating': 'Consolidating…',
   'consolidate.previewing': 'Running dry run…',
   'consolidate.spinner': 'Consolidating memories',
@@ -300,6 +310,8 @@ const EN = {
   'notice.planIgnored': 'Added "{title}" to rejected entries.',
   'notice.planApplied': 'Applied {count} selected suggestion(s) and committed.',
   'notice.dryRunComplete': 'Dry run complete: {added} to add, {updated} to update, {deleted} to delete.',
+  'notice.auditDryRunComplete':
+    'Existing-memory audit preview ready: {added} to add, {updated} to update, {deleted} to delete.',
   'notice.consolidateComplete':
     'Consolidation complete: {added} added, {updated} updated, {deleted} deleted, {expired} expired.',
   'notice.consolidateSkipped': 'No new work items; skipped (0 tokens).',
@@ -364,10 +376,10 @@ const EN = {
   'settings.heading': 'Settings',
   'settings.executionCard': 'Execution engine',
   'settings.executionModeLabel': 'Execution mode',
-  'settings.timeoutLabel': 'Timeout (ms)',
-  'settings.timeoutPlaceholder': '30000',
-  'settings.timeoutHelp': 'Request timeout for consolidation, between 5000 and 110000 ms.',
-  'settings.timeoutError': 'Timeout must be a whole number between 5000 and 110000 ms.',
+  'settings.timeoutLabel': 'Model timeout (seconds)',
+  'settings.timeoutPlaceholder': '120',
+  'settings.timeoutHelp': 'Model request timeout, 30–300 seconds (default 120). Applies to HTTP requests and Agent CLI runs.',
+  'settings.timeoutError': 'Timeout must be a whole number between 30 and 300 seconds.',
   'settings.openaiCard': 'OpenAI-compatible API',
   'settings.baseUrlLabel': 'Base URL',
   'settings.baseUrlPlaceholder': 'http://127.0.0.1:11434/v1',
@@ -545,6 +557,7 @@ const EN = {
   'runs.status.skipped': '0-tok skipped',
   'runs.status.preview': 'Preview',
   'runs.status.error': 'Failed',
+  'runs.auditBadge': 'audit',
   'runs.token.zero': '0 tok (no new work)',
   'runs.token.cliUnmeasured': 'CLI unmeasured',
   'runs.errorReason': 'Error: {error}',
@@ -773,6 +786,9 @@ const ZH = {
   'consolidate.descSkipped': '没有新的工作内容，已跳过模型调用。',
   'consolidate.dryRun': '预览整理（Dry Run）',
   'consolidate.runNow': '直接整理落盘',
+  'consolidate.auditExisting': '巡检存量（预览）',
+  'consolidate.auditing': '巡检存量中…',
+  'consolidate.auditBadge': '存量巡检',
   'consolidate.consolidating': '整理中…',
   'consolidate.previewing': '预览中…',
   'consolidate.spinner': '正在整理记忆',
@@ -848,6 +864,7 @@ const ZH = {
   'notice.planIgnored': '已将“{title}”加入拒绝名单。',
   'notice.planApplied': '已应用 {count} 条所选建议并落盘提交。',
   'notice.dryRunComplete': '预览完成：将新增 {added} 条、更新 {updated} 条、删除 {deleted} 条。',
+  'notice.auditDryRunComplete': '存量巡检预览完成：将新增 {added} 条、更新 {updated} 条、删除 {deleted} 条。',
   'notice.consolidateComplete': '整理完成：新增 {added} 条、更新 {updated} 条、删除 {deleted} 条、过期 {expired} 条。',
   'notice.consolidateSkipped': '没有新的工作内容，已跳过（0 Token）。',
   'notice.consolidateStatus': '整理状态：{status}{error}',
@@ -909,10 +926,10 @@ const ZH = {
   'settings.heading': '设置',
   'settings.executionCard': '执行引擎',
   'settings.executionModeLabel': '执行方式',
-  'settings.timeoutLabel': '超时时间（毫秒）',
-  'settings.timeoutPlaceholder': '30000',
-  'settings.timeoutHelp': '整理请求的超时时间，范围为 5000–110000 毫秒。',
-  'settings.timeoutError': '超时时间必须是 5000 到 110000 之间的整数（毫秒）。',
+  'settings.timeoutLabel': '模型超时（秒）',
+  'settings.timeoutPlaceholder': '120',
+  'settings.timeoutHelp': '模型请求超时时间，范围 30–300 秒（默认 120 秒），适用于 HTTP 请求与 Agent CLI。',
+  'settings.timeoutError': '模型超时必须是 30 到 300 之间的整数（秒）。',
   'settings.openaiCard': 'OpenAI 兼容接口',
   'settings.baseUrlLabel': '接口地址（Base URL）',
   'settings.baseUrlPlaceholder': 'http://127.0.0.1:11434/v1',
@@ -1081,6 +1098,7 @@ const ZH = {
   'runs.status.skipped': '0-tok 跳过',
   'runs.status.preview': '预览',
   'runs.status.error': '失败',
+  'runs.auditBadge': '存量巡检',
   'runs.token.zero': '0 tok（无新增任务）',
   'runs.token.cliUnmeasured': 'CLI 无法统计',
   'runs.errorReason': '错误：{error}',
@@ -1644,6 +1662,11 @@ const RUN_SUMMARY_ZH = {
   'Consolidated incremental work': '已完成本次增量整理。',
   'Dry run preview.': '预览完成。',
   'Dry run preview': '预览完成。',
+  'Existing-memory audit completed.': '存量巡检完成。',
+  'Existing-memory audit completed': '存量巡检完成。',
+  'Existing-memory audit preview.': '存量巡检预览完成。',
+  'Existing-memory audit preview': '存量巡检预览完成。',
+  'Applied selected audit plan.': '已应用所选巡检建议。',
   'Consolidation failed': '整理失败',
   'Consolidation failed.': '整理失败'
 }
@@ -2265,7 +2288,8 @@ export function buildApplyContext(result) {
     },
     summary: typeof source.summary === 'string' ? source.summary : '',
     collected: safeCount(source.collected),
-    collectedIds: Array.isArray(source.collectedIds) ? source.collectedIds : []
+    collectedIds: Array.isArray(source.collectedIds) ? source.collectedIds : [],
+    ...(source.auditExisting === true ? { auditExisting: true } : {})
   }
 }
 
@@ -2459,6 +2483,50 @@ export function modelsForAgent(discovery, agentId) {
   return uniqueModels(group.models)
 }
 
+export function normalizeSettingsTimeoutMs(value) {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value.trim())
+        : Number.NaN
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_TIMEOUT_MS
+  const rounded = Math.round(parsed)
+  if (rounded === LEGACY_DEFAULT_TIMEOUT_MS) return DEFAULT_TIMEOUT_MS
+  return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, rounded))
+}
+
+export function timeoutMsToSeconds(value) {
+  return Math.round(normalizeSettingsTimeoutMs(value) / 1000)
+}
+
+export function timeoutSecondsToMs(value) {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value.trim())
+        : Number.NaN
+  if (
+    !Number.isInteger(parsed) ||
+    parsed < SETTINGS_TIMEOUT_MIN_SECONDS ||
+    parsed > SETTINGS_TIMEOUT_MAX_SECONDS
+  ) {
+    return null
+  }
+  return parsed * 1000
+}
+
+export function rpcTimeoutMsForModel(effectiveTimeoutMs) {
+  const base =
+    typeof effectiveTimeoutMs === 'number' &&
+    Number.isFinite(effectiveTimeoutMs) &&
+    effectiveTimeoutMs > 0
+      ? Math.round(effectiveTimeoutMs)
+      : DEFAULT_TIMEOUT_MS
+  return Math.max(base + 30_000, 150_000)
+}
+
 export function settingsDraftFromConfig(config) {
   const source = config && typeof config === 'object' ? config : {}
   const execution = source.execution && typeof source.execution === 'object' ? source.execution : {}
@@ -2466,10 +2534,7 @@ export function settingsDraftFromConfig(config) {
 
   const mode =
     execution.mode === 'openai-http' || execution.mode === 'agent-cli' ? execution.mode : 'openai-http'
-  const timeoutRaw = execution.timeoutMs
-  let timeoutMs = '30000'
-  if (typeof timeoutRaw === 'number' && Number.isFinite(timeoutRaw)) timeoutMs = String(timeoutRaw)
-  else if (typeof timeoutRaw === 'string' && timeoutRaw.trim()) timeoutMs = timeoutRaw.trim()
+  const timeoutMs = String(normalizeSettingsTimeoutMs(execution.timeoutMs))
 
   const weekdayRaw = schedule.weekday
   let weekday = '0'
@@ -2506,14 +2571,7 @@ export function buildSettingsPayload(draft) {
   const source = draft && typeof draft === 'object' ? draft : {}
 
   const mode = source.mode === 'agent-cli' ? 'agent-cli' : 'openai-http'
-  const rawTimeout =
-    typeof source.timeoutMs === 'string' ? source.timeoutMs.trim() : source.timeoutMs
-  const timeoutNumber =
-    typeof rawTimeout === 'number' || typeof rawTimeout === 'string' ? Number(rawTimeout) : NaN
-  const timeoutMs =
-    Number.isInteger(timeoutNumber) && timeoutNumber >= 5000 && timeoutNumber <= 110000
-      ? timeoutNumber
-      : 30000
+  const timeoutMs = normalizeSettingsTimeoutMs(source.timeoutMs)
 
   const timeRaw = typeof source.timeOfDay === 'string' ? source.timeOfDay.trim() : ''
   const timeOfDay = isValidTimeOfDay(timeRaw) ? timeRaw : '03:00'

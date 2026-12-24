@@ -5,7 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import * as crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { CATEGORIES } from './model'
+import { CATEGORIES, DEFAULT_TIMEOUT_MS, normalizeTimeoutMs } from './model'
 import { DEFAULT_EXTRACTION_RULES, isLegacyDefaultRules } from './rules'
 import { resolveLocale } from './i18n'
 import {
@@ -383,7 +383,7 @@ export function defaultConfig(): GlobalConfig {
       baseUrl: 'http://127.0.0.1:11434/v1',
       model: '',
       agent: 'kimi',
-      timeoutMs: 60000
+      timeoutMs: DEFAULT_TIMEOUT_MS
     },
     schedule: {
       enabled: false,
@@ -445,7 +445,7 @@ function normalizeExecutionConfig(
     baseUrl: 'http://127.0.0.1:11434/v1',
     model: '',
     agent: 'kimi',
-    timeoutMs: 60000
+    timeoutMs: DEFAULT_TIMEOUT_MS
   }
   if (!isRecord(input)) return base
   const mode = input.mode === 'agent-cli' || input.mode === 'openai-http' ? input.mode : base.mode
@@ -462,7 +462,7 @@ function normalizeExecutionConfig(
   const agent = typeof input.agent === 'string' ? input.agent.trim() : base.agent
   const timeoutMs =
     typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
-      ? input.timeoutMs
+      ? normalizeTimeoutMs(input.timeoutMs)
       : base.timeoutMs
   return { mode, baseUrl, model, agent, timeoutMs }
 }
@@ -676,7 +676,7 @@ function normalizeProjectModelOverride(
   if (typeof input.model === 'string') out.model = input.model.trim()
   if (typeof input.agent === 'string') out.agent = input.agent.trim()
   if (typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
-    out.timeoutMs = input.timeoutMs
+    out.timeoutMs = normalizeTimeoutMs(input.timeoutMs)
   }
   return out
 }
@@ -1221,7 +1221,7 @@ export function saveNote(
     if (bytes > MAX_NOTE_BYTES) {
       throw new MemoryError(
         'NOTE_TOO_LARGE',
-        `Note is ${bytes} bytes; the limit is ${MAX_NOTE_BYTES} bytes. Shorten the note.`
+        `Note is ${bytes} bytes; the limit is ${MAX_NOTE_BYTES} bytes. Split it into single-topic notes or remove specific ticket IDs and large lists.`
       )
     }
     atomicWrite(path.join(projectDir, 'topics', `${existing.slug}.md`), content)
@@ -1258,7 +1258,7 @@ export function saveNote(
     if (bytes > MAX_NOTE_BYTES) {
       throw new MemoryError(
         'NOTE_TOO_LARGE',
-        `Note is ${bytes} bytes; the limit is ${MAX_NOTE_BYTES} bytes. Shorten the note.`
+        `Note is ${bytes} bytes; the limit is ${MAX_NOTE_BYTES} bytes. Split it into single-topic notes or remove specific ticket IDs and large lists.`
       )
     }
     atomicWrite(path.join(projectDir, 'topics', `${slug}.md`), content)
@@ -1589,6 +1589,7 @@ function normalizeRunRecord(raw: unknown): RunRecord | null {
   if (typeof raw.error === 'string') run.error = raw.error
   if (typeof raw.dryRun === 'boolean') run.dryRun = raw.dryRun
   if (typeof raw.skippedReason === 'string') run.skippedReason = raw.skippedReason
+  if (raw.auditExisting === true) run.auditExisting = true
   return run
 }
 
@@ -1777,6 +1778,7 @@ export function normalizeGlobalRunRecord(input: unknown): GlobalRunRecord | null
   else if (input.commit === null) record.commit = null
   if (typeof input.error === 'string') record.error = input.error
   else if (input.error === null) record.error = null
+  if (input.auditExisting === true) record.auditExisting = true
   return record
 }
 
