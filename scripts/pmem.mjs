@@ -87,8 +87,17 @@ function stripTrailingSeparators(input) {
   return out || root
 }
 
+function expandHomePath(input) {
+  const trimmed = String(input).trim()
+  if (trimmed === '~') return os.homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2))
+  }
+  return trimmed
+}
+
 function normalizeRepoPath(input) {
-  const resolved = path.resolve(String(input))
+  const resolved = path.resolve(expandHomePath(input))
   let normalized = resolved
   try {
     normalized = fs.realpathSync.native(resolved)
@@ -122,7 +131,7 @@ function resolveRoot(override) {
     (typeof override === 'string' && override.trim()) ||
     process.env.ORCA_PROJECT_MEMORY_HOME?.trim() ||
     path.join(os.homedir(), '.orca', 'project-memory')
-  return path.resolve(raw)
+  return path.resolve(expandHomePath(raw))
 }
 
 function atomicWriteFile(filePath, content) {
@@ -902,12 +911,13 @@ function cmdPromptBlock(flags) {
     if (!indexContent) indexContent = emptyPlaceholder
   }
 
-  const cliPath = path.join(project.root, 'bin', 'pmem.mjs')
+  const projectPath = path.resolve(project.projectPath)
+  const cliPath = path.resolve(project.root, 'bin', 'pmem.mjs')
   const block = [
-    `<project-memory-index project="${escapeXmlAttr(name)}" path="${escapeXmlAttr(project.projectPath)}" notes="${activeCount}">`,
+    `<project-memory-index project="${escapeXmlAttr(name)}" path="${escapeXmlAttr(projectPath)}" notes="${activeCount}">`,
     indexContent,
     '',
-    ...promptBlockGuidance(language, cliPath, project.projectPath),
+    ...promptBlockGuidance(language, cliPath, projectPath),
     '</project-memory-index>'
   ].join('\n')
   process.stdout.write(`${block}\n`)

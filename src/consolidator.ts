@@ -977,6 +977,111 @@ export function buildAgentCliArgs(
   throw new MemoryError('INVALID_INPUT', `Unsupported agent CLI: ${rawAgent || '(empty)'}`)
 }
 
+type ProcessPlatform = typeof process.platform
+
+export interface AgentCommandResolution {
+  command: string
+  shell: boolean
+}
+
+function envLookup(
+  env: Record<string, string | undefined>,
+  name: string
+): string | undefined {
+  const direct = env[name]
+  if (typeof direct === 'string' && direct.trim()) return direct.trim()
+  const lower = name.toLowerCase()
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === lower && typeof value === 'string' && value.trim()) {
+      return value.trim()
+    }
+  }
+  return undefined
+}
+
+function isExecutableFile(candidate: string, platform: ProcessPlatform): boolean {
+  try {
+    if (!fs.statSync(candidate).isFile()) return false
+    if (platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function windowsPathExtensions(env: Record<string, string | undefined>): string[] {
+  const raw = envLookup(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD'
+  const extensions = raw
+    .split(';')
+    .map((item) => item.trim())
+    .filter(Boolean)
+  return extensions.length > 0 ? [...new Set(extensions)] : ['.COM', '.EXE', '.BAT', '.CMD']
+}
+
+function splitEnvPathList(value: string, platform: ProcessPlatform): string[] {
+  if (platform === 'win32') {
+    if (value.includes(';')) return value.split(';')
+    if (/^[A-Za-z]:[\\/]/.test(value)) return [value]
+    if (value.includes(':')) return value.split(':')
+    return [value]
+  }
+  return value.split(path.delimiter)
+}
+
+function isBatchScriptPath(value: string): boolean {
+  const lower = value.toLowerCase()
+  return lower.endsWith('.cmd') || lower.endsWith('.bat')
+}
+
+/** Resolve an Agent CLI command on Windows: bare names are looked up on PATH using PATHEXT,
+ *  npm-style `.cmd`/`.bat` shims are reported so the caller can spawn them through a shell. */
+export function resolveAgentCommand(
+  command: string,
+  options?: { platform?: ProcessPlatform; env?: Record<string, string | undefined> }
+): AgentCommandResolution {
+  const platform = options?.platform ?? process.platform
+  const raw = typeof command === 'string' ? command.trim() : ''
+  if (!raw || platform !== 'win32') return { command: raw, shell: false }
+
+  const env = options?.env ?? process.env
+  if (raw.includes('/') || raw.includes('\\') || /^[A-Za-z]:/.test(raw)) {
+    const resolved = path.resolve(raw)
+    return { command: resolved, shell: isBatchScriptPath(resolved) }
+  }
+
+  const pathValue = envLookup(env, 'PATH') || ''
+  const dirs = splitEnvPathList(pathValue, platform).filter(Boolean)
+  const extensions = windowsPathExtensions(env)
+  const rawExtension = path.extname(raw).toLowerCase()
+  const hasKnownExtension =
+    Boolean(rawExtension) &&
+    (rawExtension === '.exe' ||
+      rawExtension === '.com' ||
+      rawExtension === '.cmd' ||
+      rawExtension === '.bat' ||
+      extensions.some((ext) => ext.toLowerCase() === rawExtension))
+
+  for (const dir of dirs) {
+    const cleaned = dir.trim().replace(/^"(.*)"$/, '$1')
+    if (!cleaned) continue
+    const baseDir = path.resolve(cleaned)
+    const candidates: string[] = []
+    if (hasKnownExtension) candidates.push(raw)
+    for (const extension of extensions) {
+      const lowerExtension = extension.toLowerCase()
+      candidates.push(`${raw}${lowerExtension}`)
+      if (lowerExtension !== extension) candidates.push(`${raw}${extension}`)
+    }
+    for (const candidateName of candidates) {
+      const candidate = path.join(baseDir, candidateName)
+      if (!isExecutableFile(candidate, platform)) continue
+      return { command: candidate, shell: isBatchScriptPath(candidate) }
+    }
+  }
+
+  return { command: raw, shell: isBatchScriptPath(raw) }
+}
+
 function runAgentProcess(input: {
   command: string
   args: string[]
@@ -987,11 +1092,16 @@ function runAgentProcess(input: {
   return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(input.command, Array.isArray(input.args) ? input.args : [], {
+      const resolved = resolveAgentCommand(input.command, {
+        platform: process.platform,
+        env: process.env
+      })
+      child = spawn(resolved.command, Array.isArray(input.args) ? input.args : [], {
         cwd: input.cwd,
         env: process.env,
         stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true
+        windowsHide: true,
+        shell: resolved.shell
       })
     } catch (error) {
       reject(error instanceof Error ? error : new Error(String(error)))

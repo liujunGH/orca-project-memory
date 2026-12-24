@@ -122,7 +122,8 @@ function runGit(dir: string, ...args: string[]): string {
     encoding: 'utf8',
     timeout: 15000,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    windowsHide: true
   }) as string
 }
 
@@ -384,6 +385,9 @@ testWithTemp('resolveRoot honors explicit root, environment override and default
     assert.equal(fs.existsSync(envRoot), false)
     delete process.env.ORCA_PROJECT_MEMORY_HOME
     assert.equal(resolveRoot(), path.join(os.homedir(), '.orca', 'project-memory'))
+    assert.equal(resolveRoot('~/orca-memory-tilde'), path.join(os.homedir(), 'orca-memory-tilde'))
+    assert.equal(resolveRoot('~'), path.resolve(os.homedir()))
+    assert.equal(normalizeRepoPath('~/demo-tilde'), path.join(os.homedir(), 'demo-tilde'))
   } finally {
     if (oldEnv === undefined) delete process.env.ORCA_PROJECT_MEMORY_HOME
     else process.env.ORCA_PROJECT_MEMORY_HOME = oldEnv
@@ -1673,6 +1677,23 @@ testWithTemp('buildPromptBlock renders index, active count, paths and escapes XM
     }).includes('## 开工先查')
   )
   assert.equal(fs.existsSync(root), true)
+})
+
+testWithTemp('buildPromptBlock resolves stored tilde paths to absolute command paths', (base) => {
+  const root = path.join(base, 'prompt-tilde-root')
+  const repo = path.join(base, 'prompt-tilde-repo')
+  fs.mkdirSync(repo, { recursive: true })
+  const meta = ensureProject({ path: repo, name: 'Tilde Demo' }, root)
+  const metaFile = path.join(getProjectDir(meta.id, root), 'project.json')
+  const raw = JSON.parse(fs.readFileSync(metaFile, 'utf8')) as Record<string, unknown>
+  raw.path = '~/demo-app'
+  fs.writeFileSync(metaFile, JSON.stringify(raw, null, 2))
+  const expectedProjectPath = path.join(os.homedir(), 'demo-app')
+  const expectedCliPath = path.resolve(root, 'bin', 'pmem.mjs')
+  const block = buildPromptBlock(meta.id, root, { language: 'en', env: {} })
+  assert.ok(block.includes(`  node ${expectedCliPath} index --project "${expectedProjectPath}"`), block)
+  assert.ok(block.includes(`  node ${expectedCliPath} read --project "${expectedProjectPath}" --slug <slug>`), block)
+  assert.equal(block.includes('~/'), false)
 })
 
 testWithTemp('errors use MemoryError codes, validation trims fields and writes are atomic', (base) => {

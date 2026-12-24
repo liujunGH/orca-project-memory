@@ -163,6 +163,14 @@ function isProcessed(processedIds: Set<string>, candidates: string[]): boolean {
 // ---------------------------------------------------------------------------
 // Path resolution and matching
 
+function localAppDataDir(home: string, env: EnvRecord): string {
+  const localAppData = envValue(env, 'LOCALAPPDATA')
+  if (localAppData) return path.resolve(localAppData)
+  const userProfile = envValue(env, 'USERPROFILE')
+  if (userProfile) return path.join(path.resolve(userProfile), 'AppData', 'Local')
+  return path.join(home, 'AppData', 'Local')
+}
+
 export function resolveOrcaDbPaths(homeDir: string, env: EnvRecord = process.env): string[] {
   const home = resolveHomeDir(homeDir)
   const candidates = [
@@ -182,6 +190,7 @@ export function resolveOrcaDbPaths(homeDir: string, env: EnvRecord = process.env
       candidates.push(path.join(home, 'AppData', 'Roaming', 'orca', 'orchestration.db'))
     }
   }
+  candidates.push(path.join(localAppDataDir(home, env), 'orca', 'orchestration.db'))
   return candidates
 }
 
@@ -252,6 +261,9 @@ export function resolveSessionDbPaths(
       )
     }
   }
+  candidates.push(
+    path.join(localAppDataDir(home, env), 'orca', 'agent-session-domain.db')
+  )
   return candidates
 }
 

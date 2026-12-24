@@ -25,6 +25,7 @@ import {
   parseAgentModelsOutput,
   parseModelOutput,
   probeModels,
+  resolveAgentCommand,
   type AgentCliRunner,
   type ConsolidateInput
 } from './consolidator'
@@ -1614,6 +1615,77 @@ test('buildAgentCliArgs constructs kimi, codex and opencode invocations', () => 
       'INVALID_INPUT'
     )
     assert.match(error.message, /Unsupported agent CLI/)
+  }
+})
+
+test('resolveAgentCommand resolves Windows npm .cmd/.bat shims and only shells batch files', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pmem-agent-cmd-'))
+  try {
+    const binOne = path.join(base, 'bin one')
+    const binTwo = path.join(base, 'bin2')
+    fs.mkdirSync(binOne, { recursive: true })
+    fs.mkdirSync(binTwo, { recursive: true })
+    const cmdPath = path.join(binOne, 'kimi.cmd')
+    const batPath = path.join(binTwo, 'codex.bat')
+    const exePath = path.join(binTwo, 'opencode.exe')
+    const extensionless = path.join(binOne, 'opencode')
+    fs.writeFileSync(cmdPath, '@echo off\r\n')
+    fs.writeFileSync(batPath, '@echo off\r\n')
+    fs.writeFileSync(exePath, 'MZ')
+    fs.writeFileSync(extensionless, '#!/bin/sh\n')
+
+    const envPath = `${binOne};${binTwo}`
+    const windowsEnv = { PATH: envPath, PATHEXT: '.EXE;.CMD;.BAT' }
+    assert.deepEqual(
+      resolveAgentCommand('kimi', { platform: 'win32', env: windowsEnv }),
+      { command: cmdPath, shell: true }
+    )
+    assert.deepEqual(
+      resolveAgentCommand('codex', { platform: 'win32', env: { PATH: envPath } }),
+      { command: batPath, shell: true }
+    )
+    // A real .exe wins over an extensionless shim and does not need a shell.
+    assert.deepEqual(
+      resolveAgentCommand('opencode', { platform: 'win32', env: windowsEnv }),
+      { command: exePath, shell: false }
+    )
+    // Case-insensitive env keys and PATHEXT order are honored on Windows.
+    assert.deepEqual(
+      resolveAgentCommand('kimi', {
+        platform: 'win32',
+        env: { Path: envPath, Pathext: '.CMD;.EXE' }
+      }),
+      { command: cmdPath, shell: true }
+    )
+    // Explicit paths keep their extension semantics.
+    assert.deepEqual(resolveAgentCommand(cmdPath, { platform: 'win32', env: {} }), {
+      command: path.resolve(cmdPath),
+      shell: true
+    })
+    assert.deepEqual(resolveAgentCommand(batPath, { platform: 'win32', env: {} }), {
+      command: path.resolve(batPath),
+      shell: true
+    })
+    assert.deepEqual(resolveAgentCommand(exePath, { platform: 'win32', env: {} }), {
+      command: path.resolve(exePath),
+      shell: false
+    })
+    // Missing commands stay bare so spawn reports the normal ENOENT failure.
+    assert.deepEqual(resolveAgentCommand('missing-agent', { platform: 'win32', env: windowsEnv }), {
+      command: 'missing-agent',
+      shell: false
+    })
+    // Non-Windows platforms keep the original command untouched.
+    assert.deepEqual(resolveAgentCommand('kimi', { platform: 'darwin', env: windowsEnv }), {
+      command: 'kimi',
+      shell: false
+    })
+    assert.deepEqual(resolveAgentCommand('kimi', { platform: 'linux', env: windowsEnv }), {
+      command: 'kimi',
+      shell: false
+    })
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true })
   }
 })
 

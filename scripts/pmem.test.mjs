@@ -23,13 +23,14 @@ function createEnv(t) {
   const project = path.join(base, 'project')
   fs.mkdirSync(home, { recursive: true })
   fs.mkdirSync(project, { recursive: true })
-  const env = { ...process.env, ORCA_PROJECT_MEMORY_HOME: root, HOME: home }
+  const env = { ...process.env, ORCA_PROJECT_MEMORY_HOME: root, HOME: home, USERPROFILE: home }
   const run = (args, options = {}) =>
     spawnSync(process.execPath, [scriptPath, ...args], {
       cwd: options.cwd || base,
       encoding: 'utf8',
       env: { ...env, ...(options.env || {}) },
-      timeout: 30000
+      timeout: 30000,
+      windowsHide: true
     })
   return { base, root, home, project, env, run }
 }
@@ -103,7 +104,8 @@ function git(dir, env, args) {
     cwd: dir,
     encoding: 'utf8',
     env: { ...env, GIT_TERMINAL_PROMPT: '0' },
-    timeout: 30000
+    timeout: 30000,
+    windowsHide: true
   })
 }
 
@@ -773,6 +775,44 @@ test('prompt-block outputs Simplified Chinese or English via --lang and LANG aut
   const invalid = env.run(['prompt-block', '--project', env.project, '--lang', 'fr'])
   assertFail(invalid)
   assert.match(invalid.stderr, /invalid --lang value/)
+})
+
+test('prompt-block expands ~ paths and prints resolved absolute command paths', (t) => {
+  const env = createEnv(t)
+  const homeProject = path.join(env.home, 'tilde-project')
+  fs.mkdirSync(homeProject, { recursive: true })
+  const real = normalizedProject(homeProject)
+  const cliPath = path.join(path.resolve(env.root), 'bin', 'pmem.mjs')
+  const res = env.run(['prompt-block', '--project', '~/tilde-project', '--lang', 'en'], {
+    env: { HOME: env.home, USERPROFILE: env.home }
+  })
+  assertOk(res)
+  assert.ok(path.isAbsolute(cliPath))
+  assert.ok(path.isAbsolute(real))
+  assert.ok(res.stdout.includes(`  node ${cliPath} index --project "${real}"`), res.stdout)
+  assert.ok(res.stdout.includes(`  node ${cliPath} read --project "${real}" --slug <slug>`), res.stdout)
+  assert.ok(
+    res.stdout.includes(
+      `  node ${cliPath} save --project "${real}" --title "<title>"`
+    ),
+    res.stdout
+  )
+  assert.equal(res.stdout.includes('~/'), false)
+
+  const rootRes = env.run(
+    ['prompt-block', '--project', '~/tilde-project', '--lang', 'zh-CN'],
+    {
+      env: {
+        HOME: env.home,
+        USERPROFILE: env.home,
+        ORCA_PROJECT_MEMORY_HOME: '~/custom-memory-root'
+      }
+    }
+  )
+  assertOk(rootRes)
+  const tildeCli = path.join(path.resolve(env.home), 'custom-memory-root', 'bin', 'pmem.mjs')
+  assert.ok(rootRes.stdout.includes(`  node ${tildeCli} index --project "${real}"`), rootRes.stdout)
+  assert.equal(rootRes.stdout.includes('~/'), false)
 })
 
 test('50 active-note limit blocks new notes but allows updates; expired temp notes do not count', (t) => {

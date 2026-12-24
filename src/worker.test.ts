@@ -390,6 +390,7 @@ test('manages projects, memories, keys, rules, git history and commands', async 
         `  node ${path.join(env.root, 'bin', 'pmem.mjs')} save --project "${normalizedProject}" --title "<标题>"`
       )
     )
+    assert.equal(prompt.block.includes('~/'), false)
     assert.match(prompt.block, /<\/project-memory-index>/)
 
     const promptEn = await worker.request('pm.getPromptBlock', {

@@ -177,10 +177,21 @@ function uniqueStrings(values: string[]): string[] {
 // Root, paths and project ids
 // ---------------------------------------------------------------------------
 
+function expandHomePath(value: string): string {
+  const trimmed = value.trim()
+  if (trimmed === '~') return os.homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2))
+  }
+  return trimmed
+}
+
 export function resolveRoot(root?: string): string {
   const explicit = typeof root === 'string' ? root.trim() : ''
   const fromEnv = process.env.ORCA_PROJECT_MEMORY_HOME?.trim()
-  return path.resolve(explicit || fromEnv || path.join(os.homedir(), '.orca', 'project-memory'))
+  return path.resolve(
+    expandHomePath(explicit || fromEnv || path.join(os.homedir(), '.orca', 'project-memory'))
+  )
 }
 
 export function normalizeRepoPath(repoPath: string): string {
@@ -189,7 +200,7 @@ export function normalizeRepoPath(repoPath: string): string {
   if (!trimmed || trimmed.includes('\0')) throw new MemoryError('INVALID_INPUT', 'Project path is required.')
   let resolved: string
   try {
-    resolved = path.resolve(trimmed)
+    resolved = path.resolve(expandHomePath(trimmed))
   } catch {
     throw new MemoryError('INVALID_INPUT', 'Project path is invalid.')
   }
@@ -1780,7 +1791,8 @@ function gitText(dir: string, args: string[]): string {
     timeout: GIT_TIMEOUT_MS,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-    maxBuffer: 32 * 1024 * 1024
+    maxBuffer: 32 * 1024 * 1024,
+    windowsHide: true
   }) as string
 }
 
@@ -1789,7 +1801,8 @@ function gitBytes(dir: string, args: string[]): Buffer {
     timeout: GIT_TIMEOUT_MS,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-    maxBuffer: 32 * 1024 * 1024
+    maxBuffer: 32 * 1024 * 1024,
+    windowsHide: true
   }) as Buffer
 }
 
@@ -2143,7 +2156,8 @@ export function buildPromptBlock(
   const meta = getProjectMeta(projectId, rootDir)
   const derivedName = projectId.replace(/-[0-9a-f]{8}$/i, '') || projectId || 'project'
   const name = meta?.name?.trim() || derivedName
-  const projectPath = meta?.path?.trim() || derivedName
+  const rawProjectPath = meta?.path?.trim() || ''
+  const projectPath = rawProjectPath ? path.resolve(expandHomePath(rawProjectPath)) : derivedName
   const notes = listNotes(projectId, rootDir)
   const nowMs = Date.now()
   const activeCount = notes.filter((note) => !noteExpiredAt(note, nowMs)).length
@@ -2152,7 +2166,7 @@ export function buildPromptBlock(
   if (!rawIndex.trim() && notes.length > 0) rawIndex = renderIndex(notes)
   const stripped = stripIndexComments(rawIndex)
   const body = stripped || (locale === 'zh-CN' ? '（暂无记忆）' : '(no memories yet)')
-  const cliPath = path.join(rootDir, 'bin', 'pmem.mjs')
+  const cliPath = path.resolve(rootDir, 'bin', 'pmem.mjs')
   const lines = [
     `<project-memory-index project="${escapeXmlAttribute(name)}" path="${escapeXmlAttribute(projectPath)}" notes="${activeCount}">`,
     body,

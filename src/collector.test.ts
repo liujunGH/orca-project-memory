@@ -10,7 +10,8 @@ import {
   resolveKimiPaths,
   resolveOrDefaultOrcaDbPath,
   resolveOrDefaultSessionDbPath,
-  resolveOrcaDbPaths
+  resolveOrcaDbPaths,
+  resolveSessionDbPaths
 } from './collector'
 
 async function withTempDir(fn: (dir: string) => Promise<void> | void): Promise<void> {
@@ -246,7 +247,8 @@ test('missing Orca DB and Kimi files return an empty result with skipped reasons
     assert.deepEqual(resolveOrcaDbPaths(homeDir, { APPDATA: path.join(dir, 'appdata') }), [
       path.join(homeDir, 'Library', 'Application Support', 'orca', 'orchestration.db'),
       path.join(homeDir, '.config', 'orca', 'orchestration.db'),
-      path.join(dir, 'appdata', 'orca', 'orchestration.db')
+      path.join(dir, 'appdata', 'orca', 'orchestration.db'),
+      path.join(homeDir, 'AppData', 'Local', 'orca', 'orchestration.db')
     ])
     assert.deepEqual(resolveKimiPaths(homeDir, {}), {
       home: path.join(homeDir, '.kimi-code'),
@@ -2018,5 +2020,51 @@ test('reserves item and byte quota for bot-chat so newer Orca tasks cannot starv
     for (let index = 1; index < timestamps.length; index += 1) {
       assert.ok(timestamps[index - 1] >= timestamps[index])
     }
+  })
+})
+test('includes Windows LOCALAPPDATA candidates for Orca and session databases', async () => {
+  await withTempDir(async (dir) => {
+    const homeDir = path.join(dir, 'home')
+    const appData = path.join(dir, 'Roaming')
+    const localAppData = path.join(dir, 'Local')
+    const env = { APPDATA: appData, LOCALAPPDATA: localAppData }
+    assert.deepEqual(resolveOrcaDbPaths(homeDir, env), [
+      path.join(homeDir, 'Library', 'Application Support', 'orca', 'orchestration.db'),
+      path.join(homeDir, '.config', 'orca', 'orchestration.db'),
+      path.join(appData, 'orca', 'orchestration.db'),
+      path.join(localAppData, 'orca', 'orchestration.db')
+    ])
+    assert.deepEqual(resolveSessionDbPaths(homeDir, env), [
+      path.join(homeDir, 'Library', 'Application Support', 'orca', 'agent-session-domain.db'),
+      path.join(homeDir, '.config', 'orca', 'agent-session-domain.db'),
+      path.join(appData, 'orca', 'agent-session-domain.db'),
+      path.join(localAppData, 'orca', 'agent-session-domain.db')
+    ])
+
+    const profile = path.join(dir, 'profile')
+    const fallbackOrca = resolveOrcaDbPaths(homeDir, { USERPROFILE: profile })
+    assert.equal(
+      fallbackOrca[fallbackOrca.length - 1],
+      path.join(profile, 'AppData', 'Local', 'orca', 'orchestration.db')
+    )
+    const fallbackSession = resolveSessionDbPaths(homeDir, { USERPROFILE: profile })
+    assert.equal(
+      fallbackSession[fallbackSession.length - 1],
+      path.join(profile, 'AppData', 'Local', 'orca', 'agent-session-domain.db')
+    )
+
+    const localRoot = path.join(dir, 'local-data')
+    const localOrcaDb = path.join(localRoot, 'orca', 'orchestration.db')
+    createOrcaDb(localOrcaDb, { tasks: [] })
+    assert.equal(
+      resolveOrDefaultOrcaDbPath({ homeDir, env: { LOCALAPPDATA: localRoot } }),
+      localOrcaDb
+    )
+    const localSessionDb = path.join(localRoot, 'orca', 'agent-session-domain.db')
+    fs.writeFileSync(localSessionDb, '')
+    assert.equal(
+      resolveOrDefaultSessionDbPath({ homeDir, env: { LOCALAPPDATA: localRoot } }),
+      localSessionDb
+    )
   })
 })
