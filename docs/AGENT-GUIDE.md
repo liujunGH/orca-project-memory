@@ -41,11 +41,12 @@ Default root: `~/.orca/project-memory/` (override with `ORCA_PROJECT_MEMORY_HOME
 Synced automatically to `~/.orca/project-memory/bin/pmem.mjs`:
 
 ```bash
-# 1) Read compact project memory index before starting work
+# 1) Read the project memory index before starting work ("list" is an alias of "index")
 node ~/.orca/project-memory/bin/pmem.mjs index --project '<repo-path>'
 
-# 2) Read a specific topic on demand
+# 2) Read a specific topic on demand (--slug or positional slug)
 node ~/.orca/project-memory/bin/pmem.mjs read --project '<repo-path>' --slug '<slug>'
+node ~/.orca/project-memory/bin/pmem.mjs read '<slug>' --project '<repo-path>'
 
 # 3) Search memories by keywords (multi-term, case-insensitive, weighted title/slug/summary/Why/How/body)
 node ~/.orca/project-memory/bin/pmem.mjs search --project '<repo-path>' --query '<keywords>' [--limit 10] [--json]
@@ -68,7 +69,7 @@ node ~/.orca/project-memory/bin/pmem.mjs prompt-block --project '<repo-path>' --
 node ~/.orca/project-memory/bin/pmem.mjs sweep --project '<repo-path>' --json
 ```
 
-`--project` may be omitted for `index`, `read`, `search`, `save` and `prompt-block` when the current directory is inside a stored project or worktree; `pmem` auto-detects the longest matching path.
+`--project` may be omitted for `index` (alias `list`), `read`, `search`, `save` and `prompt-block` when the current directory is inside a stored project or worktree; `pmem` auto-detects the longest matching path. `index` renders every active note when the effective `maxNotes` is `0` (unlimited, no 50-entry cap); with a positive `maxNotes` it lists that many and ends with a `Showing X of Y` line pointing to `search` for the rest.
 
 ### Admission Gate (Pitfall-Prevention Standard)
 - **Allow**: `reference` (authoritative architecture/files/commands/contracts), `convention` (branch rules, approved non-bug boundaries, recurring environment pitfalls), `temp` (short-term release/code gates with mandatory `expiresAt`).

@@ -962,6 +962,8 @@ Direct how ${n}
     fs.readdirSync(topicsDir).filter((name) => name.endsWith('.md')).length,
     51
   )
+  const storedIndex = fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf8')
+  assert.equal(storedIndex.split('\n').filter((line) => line.startsWith('- **')).length, 51)
 })
 
 test('project.json maxNotes overrides config.json maxNotes in pmem saves', (t) => {
@@ -1026,6 +1028,160 @@ Direct how ${n}
   const blockedByOverride = saveNote(env, env.project, { title: 'Blocked By Override', category: 'reference' })
   assertFail(blockedByOverride)
   assert.match(blockedByOverride.stderr, /20 active memories/)
+})
+
+test('index and list render all 60 active notes when maxNotes is unlimited', (t) => {
+  const env = createEnv(t)
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Seed note',
+      category: 'reference',
+      description: 'Seed note',
+      why: 'Seed why',
+      how: 'Seed how'
+    })
+  )
+  const { dir } = storageDir(env.root, env.project)
+  const topicsDir = path.join(dir, 'topics')
+  const makeTopic = (n) => `---
+id: "note_${String(n).padStart(12, '0')}"
+title: "Note ${n}"
+category: "reference"
+description: "Direct note ${n}"
+updated: "2026-01-01T00:00:${String(n % 60).padStart(2, '0')}.000Z"
+source: "manual"
+---
+
+# Note ${n}
+
+[Current Memory]
+Why:
+Direct why ${n}
+
+How to apply:
+Direct how ${n}
+`
+  for (let n = 2; n <= 60; n++) {
+    fs.writeFileSync(path.join(topicsDir, `note-${n}.md`), makeTopic(n))
+  }
+
+  const index = env.run(['index', '--project', env.project])
+  assertOk(index)
+  const entries = index.stdout.split('\n').filter((line) => line.startsWith('- **'))
+  assert.equal(entries.length, 60)
+  assert.ok(index.stdout.includes('`note-60`'))
+  assert.ok(index.stdout.includes('`seed-note`'))
+  assert.ok(!index.stdout.includes('Showing'))
+
+  const list = env.run(['list', '--project', env.project])
+  assertOk(list)
+  assert.equal(list.stdout, index.stdout)
+
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'After cap removal',
+      category: 'convention',
+      description: 'Written past the old 50-entry cap',
+      why: 'Index must list every active note',
+      how: 'Rebuild MEMORY.md with all entries'
+    })
+  )
+  const stored = fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf8')
+  const storedEntries = stored.split('\n').filter((line) => line.startsWith('- **'))
+  assert.equal(storedEntries.length, 61)
+  assert.ok(stored.includes('`after-cap-removal`'))
+})
+
+test('index respects maxNotes and appends a total + search hint when notes overflow', (t) => {
+  const env = createEnv(t)
+  fs.mkdirSync(env.root, { recursive: true })
+  fs.writeFileSync(path.join(env.root, 'config.json'), JSON.stringify({ version: 1, maxNotes: 20 }))
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Seed note',
+      category: 'reference',
+      description: 'Seed note',
+      why: 'Seed why',
+      how: 'Seed how'
+    })
+  )
+  const { dir } = storageDir(env.root, env.project)
+  const topicsDir = path.join(dir, 'topics')
+  const makeTopic = (n) => `---
+id: "note_${String(n).padStart(12, '0')}"
+title: "Note ${n}"
+category: "reference"
+description: "Direct note ${n}"
+updated: "2026-01-01T00:00:${String(n % 60).padStart(2, '0')}.000Z"
+source: "manual"
+---
+
+# Note ${n}
+
+[Current Memory]
+Why:
+Direct why ${n}
+
+How to apply:
+Direct how ${n}
+`
+  for (let n = 2; n <= 25; n++) {
+    fs.writeFileSync(path.join(topicsDir, `note-${n}.md`), makeTopic(n))
+  }
+
+  const index = env.run(['index', '--project', env.project])
+  assertOk(index)
+  const entries = index.stdout.split('\n').filter((line) => line.startsWith('- **'))
+  assert.equal(entries.length, 20)
+  assert.ok(index.stdout.includes('_Showing 20 of 25 memories (maxNotes=20).'))
+  assert.match(index.stdout, /pmem search --project <path> --query "<keywords>"/)
+  assert.ok(
+    index.stdout.indexOf('Showing 20 of 25') < index.stdout.indexOf('<!-- project-memory:index:end -->')
+  )
+})
+
+test('read accepts a positional slug and list aliases index', (t) => {
+  const env = createEnv(t)
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Positional read note',
+      category: 'reference',
+      description: 'Read by positional slug',
+      why: 'Avoid missing --slug friction',
+      how: 'Run pmem read <slug>'
+    })
+  )
+  const { dir } = storageDir(env.root, env.project)
+  const slug = 'positional-read-note'
+  const expected = fs.readFileSync(path.join(dir, 'topics', `${slug}.md`), 'utf8')
+
+  const positional = env.run(['read', slug, '--project', env.project])
+  assertOk(positional)
+  assert.equal(positional.stdout, expected)
+
+  const positionalJson = env.run(['read', slug, '--project', env.project, '--json'])
+  assertOk(positionalJson)
+  const payload = JSON.parse(positionalJson.stdout)
+  assert.equal(payload.found, true)
+  assert.equal(payload.slug, slug)
+
+  const fromCwd = env.run(['read', slug], { cwd: env.project })
+  assertOk(fromCwd)
+  assert.equal(fromCwd.stdout, expected)
+
+  const conflicting = env.run(['read', slug, '--project', env.project, '--slug', 'other-slug'])
+  assertFail(conflicting)
+  assert.match(conflicting.stderr, /unexpected argument/)
+
+  const list = env.run(['list', '--project', env.project])
+  assertOk(list)
+  const index = env.run(['index', '--project', env.project])
+  assertOk(index)
+  assert.equal(list.stdout, index.stdout)
+
+  const listJson = env.run(['list', '--project', env.project, '--json'])
+  assertOk(listJson)
+  assert.equal(JSON.parse(listJson.stdout).noteCount, 1)
 })
 
 test('search supports bilingual multi-word queries, weighting, --json and no-hit boundaries', (t) => {

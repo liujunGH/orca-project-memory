@@ -56,7 +56,6 @@ import type {
 
 export const MAX_NOTE_BYTES = 3072
 export const MAX_HISTORY_ENTRIES = 3
-export const MAX_INDEX_ENTRIES = 50
 export const MAX_PROCESSED_IDS = 500
 export const MAX_RUNS = 20
 export const MAX_GLOBAL_RUNS = 200
@@ -821,7 +820,10 @@ export function ensureProject(
     }
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     writeJsonAtomic(path.join(dir, 'project.json'), meta)
-    atomicWrite(path.join(dir, 'MEMORY.md'), renderIndex(listNotes(projectId, rootDir)))
+    atomicWrite(
+      path.join(dir, 'MEMORY.md'),
+      renderIndex(listNotes(projectId, rootDir), effectiveMaxNotesForProject(projectId, rootDir))
+    )
     return meta
   }
 
@@ -849,7 +851,10 @@ export function ensureProject(
     writeJsonAtomic(path.join(dir, 'project.json'), next)
   }
   if (!fs.existsSync(path.join(dir, 'MEMORY.md'))) {
-    atomicWrite(path.join(dir, 'MEMORY.md'), renderIndex(listNotes(projectId, rootDir)))
+    atomicWrite(
+      path.join(dir, 'MEMORY.md'),
+      renderIndex(listNotes(projectId, rootDir), effectiveMaxNotesForProject(projectId, rootDir))
+    )
   }
   return next
 }
@@ -1672,16 +1677,23 @@ function compareNotesForIndex(a: Note, b: Note): number {
   return compareStrings(a.slug, b.slug)
 }
 
-function renderIndex(notes: Note[]): string {
+function indexOverflowNote(shown: number, total: number, maxNotes: number): string {
+  return `_Showing ${shown} of ${total} memories (maxNotes=${maxNotes}). Use \`pmem search --project <path> --query "<keywords>"\` to find the rest._`
+}
+
+function renderIndex(notes: Note[], maxNotes: number = DEFAULT_MAX_NOTES): string {
   const buckets: Record<Category, Note[]> = { reference: [], convention: [], temp: [] }
   for (const note of notes) {
     if (isCategory(note.category)) buckets[note.category].push(note)
   }
+  const total = CATEGORIES.reduce((sum, category) => sum + buckets[category].length, 0)
+  const limit = normalizeMaxNotes(maxNotes)
+  const visible = limit > 0 ? Math.min(limit, total) : total
   const lines: string[] = [INDEX_START, '', '# Project Memory Index', '']
   let emitted = 0
   let emittedSection = false
   for (const category of CATEGORIES) {
-    const remaining = MAX_INDEX_ENTRIES - emitted
+    const remaining = visible - emitted
     if (remaining <= 0) break
     const entries = buckets[category].slice().sort(compareNotesForIndex).slice(0, remaining)
     if (entries.length === 0) continue
@@ -1695,6 +1707,7 @@ function renderIndex(notes: Note[]): string {
     emittedSection = true
   }
   if (!emittedSection) lines.push('_No memories yet._')
+  if (emitted < total) lines.push('', indexOverflowNote(emitted, total, limit))
   lines.push('', INDEX_END)
   return `${lines.join('\n')}\n`
 }
@@ -1705,7 +1718,7 @@ export function rebuildIndex(
 ): string {
   const rootDir = resolveRoot(options?.root)
   const notes = listNotes(projectId, rootDir)
-  const content = renderIndex(notes)
+  const content = renderIndex(notes, effectiveMaxNotesForProject(projectId, rootDir))
   const dir = getProjectDir(projectId, rootDir)
   atomicWrite(path.join(dir, 'MEMORY.md'), content)
   if (options?.commit === true) {
@@ -2677,7 +2690,9 @@ export function buildPromptBlock(
   const activeCount = notes.filter((note) => !noteExpiredAt(note, nowMs)).length
   const locale = resolvePromptBlockLocale(options)
   let rawIndex = readIndex(projectId, rootDir)
-  if (!rawIndex.trim() && notes.length > 0) rawIndex = renderIndex(notes)
+  if (!rawIndex.trim() && notes.length > 0) {
+    rawIndex = renderIndex(notes, effectiveMaxNotesForProject(projectId, rootDir))
+  }
   const stripped = stripIndexComments(rawIndex)
   const body = stripped || (locale === 'zh-CN' ? '（暂无记忆）' : '(no memories yet)')
   const cliPath = path.resolve(rootDir, 'bin', 'pmem.mjs')

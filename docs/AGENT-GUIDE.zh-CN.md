@@ -41,11 +41,12 @@
 `pmem.mjs` 由插件自动同步至 `~/.orca/project-memory/bin/pmem.mjs`，所有 Agent/Worker 均可直接调用（零常驻进程）：
 
 ```bash
-# 1) 查看项目记忆索引（开工先查）
+# 1) 查看项目记忆索引（开工先查；list 是 index 的别名）
 node ~/.orca/project-memory/bin/pmem.mjs index --project '<repo-path>'
 
-# 2) 按需读取单条主题详情
+# 2) 按需读取单条主题详情（--slug 或位置参数 slug 均可）
 node ~/.orca/project-memory/bin/pmem.mjs read --project '<repo-path>' --slug '<slug>'
+node ~/.orca/project-memory/bin/pmem.mjs read '<slug>' --project '<repo-path>'
 
 # 3) 按关键词检索记忆（多词、大小写不敏感，标题/slug/摘要/Why/How/正文加权打分）
 node ~/.orca/project-memory/bin/pmem.mjs search --project '<repo-path>' --query '<关键词>' [--limit 10] [--json]
@@ -68,7 +69,7 @@ node ~/.orca/project-memory/bin/pmem.mjs prompt-block --project '<repo-path>' --
 node ~/.orca/project-memory/bin/pmem.mjs sweep --project '<repo-path>' --json
 ```
 
-`index` / `read` / `search` / `save` / `prompt-block` 在当前目录位于已存储项目或 worktree 内时可省略 `--project`，`pmem` 会自动匹配最长前缀路径。
+`index`（别名 `list`）/ `read` / `search` / `save` / `prompt-block` 在当前目录位于已存储项目或 worktree 内时可省略 `--project`，`pmem` 会自动匹配最长前缀路径。生效的 `maxNotes` 为 `0`（默认不限）时 `index` 会列出全部活跃笔记、不再截断 50 条；正数上限按该值展示，并在末尾附 `Showing X of Y` 一行提示用 `search` 查其余条目。
 
 ### 3.1 写入准入门槛（防错价值原则）
 

@@ -49,7 +49,7 @@ Project Memory 面向希望长期沉淀、可审阅记忆，但**不想给每段
 ## 核心能力
 
 - **每项目一份轻量 Markdown 记忆**：默认不设活跃记忆硬上限（可在全局或单项目通过 `maxNotes` 配置：`0` 表示不限，正整数范围 20–1000；活跃达到 80 条后仅显示不阻塞的软提醒，存量巡检会合并去重），单篇渲染后不超过 3072 字节；纯文本保存，frontmatter 风格简洁清晰。每条都要求写清 `Why`（为什么重要）与 `How to apply`（如何应用）；更新时把旧的 `[Current Memory]` 折叠进 `[Memory History]`（保留最近 3 条）。
-- **自动生成索引**：每次变更后重建 `MEMORY.md`，顶部带固定边界注释，并按 `[reference]` / `[convention]` / `[temp]` 分类展示标题、slug、一句话简介与 `expiresAt`。
+- **自动生成索引**：每次变更后重建 `MEMORY.md`，顶部带固定边界注释，并按 `[reference]` / `[convention]` / `[temp]` 分类展示标题、slug、一句话简介与 `expiresAt`。索引条数跟随项目生效的 `maxNotes`：`0`（默认不限）列出全部活跃笔记、不再有 50 条硬上限；正数上限按该值展示，并在索引末尾附 `Showing X of Y` 一行，提示用 `pmem search` 查其余条目。
 - **0-Token 增量采集**：只读采集 Orca 编排库中与项目/工作树匹配的新已完成任务（`worker_done` 结论 + 截断的 spec）、Kimi Code 会话的轻量首尾元数据（绝不读完整日志），以及关联 Bot 与普通项目/worktree 手开 Chat 中配对的所有者拍板原话。首条 prompt 属于 Orca Worker 模板的 Kimi 会话直接跳过（权威记录已在 Orca 编排库）；按同 repoId 前缀与子 worktree 聚合采集；`worker_done` 严格按 payload 的 `taskId` / `dispatchId` 精确配对；剥离 `multi-agent-mode` 等子代理授权样板段并过滤「探针」「补发完整排查报告」等一次性噪点。没有新条目时直接跳过模型调用，零 Token 消耗；单批上限 30 条 / 32KB，Bot 与项目对话共享对话预算池（最多 10 条 / 8KB，按时间倒序混合分配）。
 - **双通道提炼执行器**：
   - `OpenAI HTTP`（默认推荐）：兼容任意 OpenAI `/chat/completions` 接口，实时解析并记录真实 `usage`（`prompt_tokens` / `completion_tokens` / `total_tokens`）。支持一键探测本地网关模型，如 Magpie（`http://127.0.0.1:3425/v1`）与 Ollama（`http://127.0.0.1:11434/v1`）。
@@ -129,14 +129,15 @@ orca plugin dev watch .
 
 ## 轻量 CLI 助手
 
-Worker 启动时会把 `scripts/pmem.mjs` 原子同步到 `~/.orca/project-memory/bin/pmem.mjs`。所有子命令都是一次性执行、秒退；`index` / `read` / `search` / `save` / `prompt-block` 未显式传 `--project` 时，会从当前目录向上匹配已存储项目路径（含 worktree），优先最长前缀匹配；笔记超过 3072 字节时会提示拆分为单主题笔记或删去具体单号与大段清单：
+Worker 启动时会把 `scripts/pmem.mjs` 原子同步到 `~/.orca/project-memory/bin/pmem.mjs`。所有子命令都是一次性执行、秒退；`index`（别名 `list`）会按项目生效的 `maxNotes` 从 topics 直接渲染完整索引，`read` 的 slug 既可位置传参（`pmem read <slug> --project <path>`）也可用 `--slug`；`index` / `read` / `search` / `save` / `prompt-block` 未显式传 `--project` 时，会从当前目录向上匹配已存储项目路径（含 worktree），优先最长前缀匹配；笔记超过 3072 字节时会提示拆分为单主题笔记或删去具体单号与大段清单：
 
 ```sh
-# 输出项目记忆索引
+# 输出项目记忆索引（list 是 index 的别名）
 node ~/.orca/project-memory/bin/pmem.mjs index --project /path/to/repo
 
-# 读取某条完整主题
+# 读取某条完整主题（--slug 或位置参数 slug 均可）
 node ~/.orca/project-memory/bin/pmem.mjs read --project /path/to/repo --slug some-topic
+node ~/.orca/project-memory/bin/pmem.mjs read some-topic --project /path/to/repo
 
 # 关键词检索标题、slug、摘要、Why/How 与正文（默认 --limit 10，可加 --json）
 node ~/.orca/project-memory/bin/pmem.mjs search --project /path/to/repo --query "构建 缓存" --limit 10

@@ -974,6 +974,57 @@ testWithTemp('rebuildIndex orders sections and entries deterministically', (base
   assert.equal(index.trimEnd().split('\n').pop(), '<!-- project-memory:index:end -->')
 })
 
+testWithTemp('rebuildIndex renders every active note when maxNotes is unlimited (no 50-entry cap)', (base) => {
+  const { root, id } = makeProject(base)
+  const now = new Date('2026-01-01T00:00:00.000Z')
+  for (let i = 0; i < 60; i++) {
+    saveNote(
+      id,
+      baseNote({
+        title: `Unlimited Note ${i}`,
+        category: i % 2 === 0 ? 'reference' : 'convention',
+        description: `Description ${i}`,
+        why: 'w',
+        how: 'h'
+      }),
+      { root, now: new Date(now.getTime() + i * 1000), commit: false }
+    )
+  }
+  assert.equal(effectiveMaxNotesForProject(id, root), 0)
+  const stored = readIndex(id, root)
+  const rebuilt = rebuildIndex(id, { root, now })
+  assert.equal(rebuilt, stored)
+  const entries = rebuilt.split('\n').filter((line) => line.startsWith('- **'))
+  assert.equal(entries.length, 60)
+  assert.ok(rebuilt.includes('`unlimited-note-0`'))
+  assert.ok(rebuilt.includes('`unlimited-note-59`'))
+  assert.equal(rebuilt.includes('Showing'), false)
+})
+
+testWithTemp('rebuildIndex caps entries at maxNotes and appends a search hint when notes overflow', (base) => {
+  const { root, id } = makeProject(base)
+  const now = new Date('2026-01-01T00:00:00.000Z')
+  for (let i = 0; i < 25; i++) {
+    saveNote(
+      id,
+      baseNote({ title: `Overflow Note ${i}`, description: `d${i}`, why: 'w', how: 'h' }),
+      { root, now: new Date(now.getTime() + i * 1000), commit: false }
+    )
+  }
+  saveConfig({ maxNotes: 20 } as unknown as Partial<GlobalConfig>, root)
+  assert.equal(effectiveMaxNotesForProject(id, root), 20)
+  const capped = rebuildIndex(id, { root, now })
+  assert.equal(capped.split('\n').filter((line) => line.startsWith('- **')).length, 20)
+  assert.ok(capped.includes('_Showing 20 of 25 memories (maxNotes=20).'))
+  assert.match(capped, /pmem search --project <path> --query "<keywords>"/)
+  assert.ok(capped.indexOf('Showing 20 of 25') < capped.indexOf('<!-- project-memory:index:end -->'))
+
+  saveProjectMeta(id, { maxNotes: 0 }, { root })
+  const unlimited = rebuildIndex(id, { root, now })
+  assert.equal(unlimited.split('\n').filter((line) => line.startsWith('- **')).length, 25)
+  assert.equal(unlimited.includes('Showing'), false)
+})
+
 testWithTemp('NOTE_LIMIT_REACHED applies to active notes and still allows updates', (base) => {
   const { root, id } = makeProject(base)
   saveConfig({ maxNotes: 50 } as unknown as Partial<GlobalConfig>, root)

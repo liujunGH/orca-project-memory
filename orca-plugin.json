@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "project-memory",
   "name": "Project Memory",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Zero-MCP long-term memory for Orca: Claude-style Markdown index, Codex-style offline consolidation, realtime debounce triggers, scheduled existing-memory audit, project/Bot chat capture, keyword search, Dry-Run review, Git diff rollback and exact token usage.",
   "icon": "assets/icon.png",
   "cover": {

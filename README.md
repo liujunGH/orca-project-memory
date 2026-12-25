@@ -49,7 +49,7 @@ Project Memory is built for teams that want durable, reviewable agent memory **w
 ## Features
 
 - **Small Markdown memory per project** — no hard cap on active notes by default (configurable globally or per project via `maxNotes`: `0` = unlimited, or 20–1000; a non-blocking soft reminder appears at 80+ notes and existing-memory audits merge duplicates), each at most 3072 UTF-8 bytes, stored as plain Markdown with YAML-style frontmatter. Every note carries `Why` and `How to apply`; updates fold the previous `[Current Memory]` into `[Memory History]` (last 3 kept).
-- **Auto-generated index** — `MEMORY.md` is rebuilt after every change, with a fixed boundary comment and `[reference]` / `[convention]` / `[temp]` sections showing title, slug, one-line description and `expiresAt`.
+- **Auto-generated index** — `MEMORY.md` is rebuilt after every change, with a fixed boundary comment and `[reference]` / `[convention]` / `[temp]` sections showing title, slug, one-line description and `expiresAt`. The index follows the effective `maxNotes` setting: `0` (unlimited) lists every active note with no 50-entry cap; a positive limit lists that many and appends a `Showing X of Y` line pointing to `pmem search` for the remaining notes.
 - **0-token incremental collection** — reads only new completed Orca orchestration tasks (`worker_done` conclusion + truncated spec), lightweight Kimi Code session metadata (first/last state, never full logs) and paired owner decisions from linked Orca Bots as well as ordinary project/worktree chats. Kimi sessions whose first prompt is an Orca worker template are skipped (they are already in the authoritative orchestration DB), same-repoId and child worktrees are aggregated, `worker_done` reports are paired strictly by payload `taskId`/`dispatchId`, and `multi-agent-mode` boilerplate plus probe/repost noise is stripped. When there are no new items, the model call is skipped at zero token cost. Incremental batches are capped at 30 items / 32 KB, and Bot + project chat turns share a reserved conversation budget (up to 10 items / 8 KB, mixed newest-first).
 - **Dual consolidation backends** —
   - `OpenAI HTTP` (default): any OpenAI-compatible `/chat/completions` endpoint, with real `usage` (`prompt_tokens` / `completion_tokens` / `total_tokens`) recorded. One-click probing discovers models from local gateways such as Magpie (`http://127.0.0.1:3425/v1`) and Ollama (`http://127.0.0.1:11434/v1`).
@@ -129,14 +129,15 @@ Every consolidation updates `MEMORY.md`, commits the change to the project's Git
 
 ## Using the lightweight CLI
 
-The worker atomically syncs `scripts/pmem.mjs` to `~/.orca/project-memory/bin/pmem.mjs` on startup. Commands are one-shot and exit immediately. When `--project` is omitted for `index`, `read`, `search`, `save` or `prompt-block`, `pmem` walks up from the current directory and matches stored project paths (including worktrees), preferring the longest prefix. Oversized notes return an actionable hint to split into single-topic notes or remove specific ticket IDs and large lists:
+The worker atomically syncs `scripts/pmem.mjs` to `~/.orca/project-memory/bin/pmem.mjs` on startup. Commands are one-shot and exit immediately. `index` (also available as the alias `list`) renders the index from topics for the effective `maxNotes` limit, so unlimited projects list every active note; `read` accepts the slug positionally (`pmem read <slug> --project <path>`) or via `--slug`. When `--project` is omitted for `index`, `read`, `search`, `save` or `prompt-block`, `pmem` walks up from the current directory and matches stored project paths (including worktrees), preferring the longest prefix. Oversized notes return an actionable hint to split into single-topic notes or remove specific ticket IDs and large lists:
 
 ```sh
-# Print the generated index for a project
+# Print the generated index for a project ("list" is an alias of "index")
 node ~/.orca/project-memory/bin/pmem.mjs index --project /path/to/repo
 
-# Read one full topic
+# Read one full topic (--slug or positional slug)
 node ~/.orca/project-memory/bin/pmem.mjs read --project /path/to/repo --slug some-topic
+node ~/.orca/project-memory/bin/pmem.mjs read some-topic --project /path/to/repo
 
 # Keyword search across titles, slugs, summaries, Why/How and bodies (--limit 10, --json optional)
 node ~/.orca/project-memory/bin/pmem.mjs search --project /path/to/repo --query "build cache" --limit 10

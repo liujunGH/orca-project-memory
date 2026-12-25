@@ -13,7 +13,6 @@ const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 const DEFAULT_MAX_NOTES = 0
 const MIN_MAX_NOTES = 20
 const MAX_MAX_NOTES = 1000
-const MAX_INDEX_ENTRIES = 50
 const MAX_NOTE_BYTES = 3072
 const MAX_HISTORY = 3
 const INDEX_START =
@@ -43,9 +42,11 @@ const USAGE = `Usage: pmem <command> [options]
 
 Commands:
   index --project <path> [--json]
-      Print the MEMORY.md index for a project (generated from topics when missing).
+      Print the project memory index rendered from topics for the effective maxNotes limit
+      (0 = unlimited). "list" is an alias of "index".
+  read --project <path> <slug> [--json]
   read --project <path> --slug <slug> [--json]
-      Print one topic markdown file.
+      Print one topic markdown file; the slug may be given positionally or with --slug.
   search --project <path> --query <keywords> [--limit 10] [--json]
       Search memories by keywords across title, slug, category, description, Why, How and body.
   save --project <path> --title <title> --category <reference|convention|temp>
@@ -555,38 +556,50 @@ function renderTopic(note) {
   return out
 }
 
-function renderIndex(notes) {
-  const sortable = notes.filter((n) => CATEGORIES.includes(n.category))
-  sortable.sort((a, b) => {
-    const ta = Date.parse(a.updated)
-    const tb = Date.parse(b.updated)
-    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
-    const ua = String(a.updated || '')
-    const ub = String(b.updated || '')
-    if (ua !== ub) return ua < ub ? 1 : -1
-    if (a.slug !== b.slug) return a.slug < b.slug ? -1 : 1
-    return 0
-  })
-  const limited = sortable.slice(0, MAX_INDEX_ENTRIES)
+function indexOverflowNote(shown, total, maxNotes) {
+  return `_Showing ${shown} of ${total} memories (maxNotes=${maxNotes}). Use \`pmem search --project <path> --query "<keywords>"\` to find the rest._`
+}
+
+function compareNotesForIndex(a, b) {
+  const ta = Date.parse(a.updated)
+  const tb = Date.parse(b.updated)
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
+  const ua = String(a.updated || '')
+  const ub = String(b.updated || '')
+  if (ua !== ub) return ua < ub ? 1 : -1
+  if (a.slug !== b.slug) return a.slug < b.slug ? -1 : 1
+  return 0
+}
+
+function renderIndex(notes, maxNotes = DEFAULT_MAX_NOTES) {
+  const buckets = { reference: [], convention: [], temp: [] }
+  for (const note of notes) {
+    if (CATEGORIES.includes(note.category)) buckets[note.category].push(note)
+  }
+  const total = CATEGORIES.reduce((sum, category) => sum + buckets[category].length, 0)
+  const limit = normalizeMaxNotes(maxNotes)
+  const visible = limit > 0 ? Math.min(limit, total) : total
 
   const lines = [INDEX_START, '', '# Project Memory Index', '']
-  if (limited.length === 0) {
-    lines.push('_No memories yet._')
-  } else {
-    let firstSection = true
-    for (const category of CATEGORIES) {
-      const entries = limited.filter((n) => n.category === category)
-      if (entries.length === 0) continue
-      if (!firstSection) lines.push('')
-      firstSection = false
-      lines.push(`## [${category}]`)
-      for (const note of entries) {
-        let entry = `- **${note.title}** — \`${note.slug}\` — ${note.description}`
-        if (note.expiresAt) entry += ` — expiresAt: ${note.expiresAt}`
-        lines.push(entry)
-      }
+  let emitted = 0
+  let firstSection = true
+  for (const category of CATEGORIES) {
+    const remaining = visible - emitted
+    if (remaining <= 0) break
+    const entries = buckets[category].slice().sort(compareNotesForIndex).slice(0, remaining)
+    if (entries.length === 0) continue
+    if (!firstSection) lines.push('')
+    firstSection = false
+    lines.push(`## [${category}]`)
+    for (const note of entries) {
+      let entry = `- **${note.title}** — \`${note.slug}\` — ${note.description}`
+      if (note.expiresAt) entry += ` — expiresAt: ${note.expiresAt}`
+      lines.push(entry)
+      emitted++
     }
   }
+  if (emitted === 0) lines.push('_No memories yet._')
+  if (emitted < total) lines.push('', indexOverflowNote(emitted, total, limit))
   lines.push('', INDEX_END)
   return `${lines.join('\n')}\n`
 }
@@ -787,12 +800,7 @@ function cmdIndex(flags) {
     )
   }
   const notes = listTopics(project.dir)
-  let index
-  try {
-    index = fs.readFileSync(path.join(project.dir, 'MEMORY.md'), 'utf8')
-  } catch {
-    index = renderIndex(notes)
-  }
+  const index = renderIndex(notes, resolveEffectiveMaxNotes(project))
   if (flags.json) {
     printJson({
       projectId: project.projectId,
@@ -1084,7 +1092,10 @@ function cmdSave(flags) {
   atomicWriteFile(topicPath, markdown)
 
   const updatedNotes = listTopics(project.dir)
-  writeIfChanged(path.join(project.dir, 'MEMORY.md'), renderIndex(updatedNotes))
+  writeIfChanged(
+    path.join(project.dir, 'MEMORY.md'),
+    renderIndex(updatedNotes, resolveEffectiveMaxNotes(project))
+  )
 
   const commit = gitCommit(project.dir, created ? `mem: add ${slug}` : `mem: update ${slug}`)
 
@@ -1187,16 +1198,8 @@ function cmdPromptBlock(flags) {
   if (notes.length === 0) {
     indexContent = emptyPlaceholder
   } else {
-    let rawIndex = null
-    try {
-      rawIndex = fs.readFileSync(path.join(project.dir, 'MEMORY.md'), 'utf8')
-    } catch {}
-    if (rawIndex === null) rawIndex = renderIndex(notes)
-    indexContent = stripIndexBoundary(rawIndex)
-    if (!/^## \[/m.test(indexContent)) {
-      indexContent = stripIndexBoundary(renderIndex(notes))
-    }
-    if (!indexContent) indexContent = emptyPlaceholder
+    const rendered = stripIndexBoundary(renderIndex(notes, resolveEffectiveMaxNotes(project)))
+    indexContent = /^## \[/m.test(rendered) ? rendered : emptyPlaceholder
   }
 
   const projectPath = path.resolve(project.projectPath)
@@ -1246,7 +1249,10 @@ function cmdSweep(flags) {
   const nowIso = new Date().toISOString()
   ensureProjectMeta(project.projectPath, project.projectId, project.dir, nowIso)
   const remaining = listTopics(project.dir)
-  writeIfChanged(path.join(project.dir, 'MEMORY.md'), renderIndex(remaining))
+  writeIfChanged(
+    path.join(project.dir, 'MEMORY.md'),
+    renderIndex(remaining, resolveEffectiveMaxNotes(project))
+  )
   const commit = gitCommit(project.dir, `mem: expire ${removed.join(', ')}`)
 
   if (flags.json) {
@@ -1270,9 +1276,20 @@ function main(argv) {
   }
   const { command, flags, positionals } = parseArgv(argv)
   if (!command) fail('missing command (run "pmem --help" for usage)')
-  if (positionals.length > 0) fail(`unexpected argument: ${positionals[0]}`)
+  const resolvedCommand = command === 'list' ? 'index' : command
+  const allowedPositionals = resolvedCommand === 'read' ? 1 : 0
+  if (positionals.length > allowedPositionals) {
+    fail(`unexpected argument: ${positionals[allowedPositionals]}`)
+  }
+  if (resolvedCommand === 'read' && positionals.length === 1) {
+    const positionalSlug = positionals[0].trim()
+    if (flags.slug === undefined) flags.slug = positionalSlug
+    else if (String(flags.slug).trim() !== positionalSlug) {
+      fail(`unexpected argument: ${positionals[0]}`)
+    }
+  }
 
-  switch (command) {
+  switch (resolvedCommand) {
     case 'index':
       cmdIndex(flags)
       break
