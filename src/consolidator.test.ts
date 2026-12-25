@@ -93,6 +93,7 @@ function makeConfig(
     agent?: string
     timeoutMs?: number
     rules?: string
+    maxNotes?: number
     auditAutoDelete?: boolean
   } = {}
 ): GlobalConfig {
@@ -114,6 +115,7 @@ function makeConfig(
       missedRunPolicy: 'catch-up'
     },
     collector: {},
+    maxNotes: options.maxNotes ?? 0,
     auditAutoDelete: options.auditAutoDelete === true,
     updatedAt: '2026-12-01T00:00:00.000Z'
   }
@@ -436,6 +438,18 @@ test('buildSystemPrompt includes rules, existing notes, rejected entries, limits
   })
   assert.match(fallback, /Project Memory Consolidator/)
   assert.match(fallback, /\(none\)/)
+
+  const unlimited = buildSystemPrompt('', {
+    existing: [],
+    rejected: [],
+    now,
+    maxNotes: 0,
+    maxNoteBytes: 3072
+  })
+  assert.match(unlimited, /no hard cap on active notes/i)
+  assert.match(unlimited, /0 = unlimited/)
+  assert.equal(unlimited.includes('at most 0 active notes'), false)
+  assert.match(unlimited, /3072/)
 })
 
 test('buildSystemPrompt audit mode includes full existing fields and audit instructions', () => {
@@ -1385,7 +1399,7 @@ test('consolidate enforces the 50 active note limit and counts planned deletes',
       projectId: env.projectId,
       root: env.root,
       now,
-      config: makeConfig(),
+      config: makeConfig({ maxNotes: 50 }),
       fetchImpl,
       collectImpl: collectOnce(workItem('task_limit_1'))
     })
@@ -1419,7 +1433,7 @@ test('consolidate enforces the 50 active note limit and counts planned deletes',
       root: env.root,
       now: new Date('2026-12-24T15:05:00.000Z'),
       auditExisting: true,
-      config: makeConfig(),
+      config: makeConfig({ maxNotes: 50 }),
       fetchImpl: replaceFetch,
       collectImpl: collectOnce(workItem('task_limit_2'))
     })
@@ -1430,6 +1444,133 @@ test('consolidate enforces the 50 active note limit and counts planned deletes',
     assert.equal(listNotes(env.projectId, env.root).length, 50)
     assert.equal(typeof replaced.commit, 'string')
     assert.ok(getRejected(env.projectId, env.root).some((entry) => entry.title === 'Tiny Note 1'))
+  })
+})
+
+test('maxNotes 0 (default) lets consolidation add beyond 50 active notes', async () => {
+  await withEnv(async (env) => {
+    const seedNow = new Date('2026-12-01T00:00:00.000Z')
+    for (let i = 1; i <= 55; i++) {
+      saveNote(
+        env.projectId,
+        {
+          title: `Seed Note ${i}`,
+          category: 'reference',
+          description: `Seed description ${i}`,
+          why: `Seed why ${i}`,
+          how: `Seed how ${i}`
+        },
+        { root: env.root, now: seedNow, commit: false }
+      )
+    }
+    assert.equal(listNotes(env.projectId, env.root).length, 55)
+    const reply = {
+      summary: 'Added beyond the legacy 50-note cap.',
+      actions: [
+        {
+          action: 'add',
+          slug: 'fifty-sixth-note',
+          title: '56th Note',
+          category: 'reference',
+          description: 'Allowed because maxNotes defaults to 0',
+          why: 'No hard cap should block it',
+          how: 'Keep adding with deduplication'
+        }
+      ]
+    }
+    const { fetchImpl } = fakeChatFetch(JSON.stringify(reply))
+    const result = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T15:10:00.000Z'),
+      config: makeConfig({ maxNotes: 0 }),
+      fetchImpl,
+      collectImpl: collectOnce(workItem('task_unlimited_1'))
+    })
+    assert.equal(result.status, 'completed')
+    assert.deepEqual(result.counts, { added: 1, updated: 0, deleted: 0, expired: 0, skipped: 0 })
+    assert.equal(result.actions[0].status, 'applied')
+    assert.equal(result.actions[0].reason, undefined)
+    assert.equal(listNotes(env.projectId, env.root).length, 56)
+    assert.equal(getNote(env.projectId, 'fifty-sixth-note', env.root)?.title, '56th Note')
+  })
+})
+
+test('project maxNotes override wins over global maxNotes during consolidation', async () => {
+  await withEnv(async (env) => {
+    const seedNow = new Date('2026-12-01T00:00:00.000Z')
+    for (let i = 1; i <= 30; i++) {
+      saveNote(
+        env.projectId,
+        {
+          title: `Override Seed ${i}`,
+          category: 'reference',
+          description: `Override description ${i}`,
+          why: `Override why ${i}`,
+          how: `Override how ${i}`
+        },
+        { root: env.root, now: seedNow, commit: false }
+      )
+    }
+    const makeReply = (title: string) =>
+      JSON.stringify({
+        summary: 'Override check.',
+        actions: [
+          {
+            action: 'add',
+            slug: title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+            title,
+            category: 'reference',
+            description: 'Override check description',
+            why: 'Project override should win',
+            how: 'Use the effective maxNotes'
+          }
+        ]
+      })
+
+    const { fetchImpl: blockedFetch } = fakeChatFetch(makeReply('Blocked By Global'))
+    const blocked = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T15:20:00.000Z'),
+      config: makeConfig({ maxNotes: 20 }),
+      projectMeta: { ...env.meta, maxNotes: null },
+      fetchImpl: blockedFetch,
+      collectImpl: collectOnce(workItem('task_override_global_block'))
+    })
+    assert.equal(blocked.actions[0].status, 'skip')
+    assert.equal(blocked.actions[0].reason, 'limit-reached')
+    assert.equal(listNotes(env.projectId, env.root).length, 30)
+
+    const { fetchImpl: allowedFetch } = fakeChatFetch(makeReply('Allowed By Project Override'))
+    const allowed = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T15:21:00.000Z'),
+      config: makeConfig({ maxNotes: 20 }),
+      projectMeta: { ...env.meta, maxNotes: 0 },
+      fetchImpl: allowedFetch,
+      collectImpl: collectOnce(workItem('task_override_project_allow'))
+    })
+    assert.equal(allowed.status, 'completed')
+    assert.deepEqual(allowed.counts, { added: 1, updated: 0, deleted: 0, expired: 0, skipped: 0 })
+    assert.equal(allowed.actions[0].status, 'applied')
+    assert.equal(listNotes(env.projectId, env.root).length, 31)
+    assert.equal(getNote(env.projectId, 'allowed-by-project-override', env.root)?.title, 'Allowed By Project Override')
+
+    const { fetchImpl: tightFetch } = fakeChatFetch(makeReply('Blocked By Project Override'))
+    const tight = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T15:22:00.000Z'),
+      config: makeConfig({ maxNotes: 0 }),
+      projectMeta: { ...env.meta, maxNotes: 20 },
+      fetchImpl: tightFetch,
+      collectImpl: collectOnce(workItem('task_override_project_block'))
+    })
+    assert.equal(tight.actions[0].status, 'skip')
+    assert.equal(tight.actions[0].reason, 'limit-reached')
+    assert.equal(listNotes(env.projectId, env.root).length, 31)
   })
 })
 

@@ -8,22 +8,27 @@ import * as model from '../panel/model.mjs'
 const {
   CATEGORIES,
   CATEGORY_FILTERS,
+  DEFAULT_MAX_NOTES,
   EN,
   EXECUTION_MODES,
   FREQUENCIES,
   LANGUAGE_SETTINGS,
+  MAX_MAX_NOTES,
   MESSAGES,
   MESSAGE_KEYS,
+  MIN_MAX_NOTES,
   MISSED_POLICIES,
   RUN_RANGES,
   RUN_STATUSES,
   RUN_TRIGGERS,
+  SOFT_NOTE_REMINDER_THRESHOLD,
   TABS,
   VIEWS,
   WEEKDAYS,
   ZH,
   actionLabel,
   buildApplyContext,
+  buildMaxNotesOverridePatch,
   buildModelOverridePatch,
   buildProjectUsageRows,
   buildRunsQuery,
@@ -39,6 +44,7 @@ const {
   consolidationJobResult,
   consolidationPollDelayMs,
   countDiffStats,
+  createMaxNotesOverrideDraft,
   createModelOverrideDraft,
   createScheduleOverrideDraft,
   describeGlobalScheduleStatus,
@@ -76,14 +82,20 @@ const {
   localizePlanReason,
   localizeRunSummary,
   markPlanIgnored,
+  maxNotesToInputValue,
+  maxNotesValueLabel,
   missedPolicyLabel,
   missingTranslations,
   modeLabel,
   modelsForAgent,
+  normalizeMaxNotesValue,
   normalizeRealtimeSchedule,
   normalizeSettingsTimeoutMs,
+  noteLimitStatus,
   parseDiffLines,
+  parseMaxNotesInput,
   planStatusLabel,
+  projectMaxNotesCurrentText,
   projectModelCurrentText,
   projectOptionLabel,
   projectRulesCurrentText,
@@ -789,7 +801,12 @@ test('localizeErrorMessage translates common validation and state errors to Chin
       'Note is 123 bytes; the limit is 3072 bytes. Shorten the note.',
       '记忆内容为 123 字节，超过 3072 字节上限，请精简后再保存。'
     ],
-    ['This project already has 50 active memories: foo', '该项目已有 50 条活跃记忆，请先删除或清理后再保存。']
+    ['This project already has 50 active memories: foo', '该项目已有 50 条活跃记忆，请先删除或清理后再保存。'],
+    ['This project already has 30 active memories; delete or expire some first.', '该项目已有 30 条活跃记忆，请先删除或清理后再保存。'],
+    [
+      'maxNotes must be 0 (unlimited) or an integer between 20 and 1000.',
+      '单项目记忆上限必须是 0（不限）或 20 到 1000 之间的整数。'
+    ]
   ]
   for (const [input, expected] of cases) {
     assert.equal(localizeErrorMessage('zh-CN', input), expected, `zh localization for ${JSON.stringify(input)}`)
@@ -1028,7 +1045,7 @@ test('localizePlanReason translates known plan reasons and falls back to error l
     ['invalid-expires-at', '过期时间格式无效'],
     ['secret-detected', '检测到疑似凭据'],
     ['rejected', '已在拒绝名单中'],
-    ['limit-reached', '已达到 50 条活跃记忆上限'],
+    ['limit-reached', '已达到活跃记忆上限'],
     ['note-too-large', '超过 3072 字节上限'],
     ['not-found', '未找到目标记忆'],
     ['missing-slug', '缺少目标 slug'],
@@ -2810,7 +2827,8 @@ test('settingsDraftFromConfig maps execution and schedule fields from a complete
       timeOfDay: '05:30',
       weekday: 3,
       missedRunPolicy: 'skip'
-    }
+    },
+    maxNotes: 60
   }
   assert.deepEqual(settingsDraftFromConfig(config), {
     mode: 'agent-cli',
@@ -2818,6 +2836,7 @@ test('settingsDraftFromConfig maps execution and schedule fields from a complete
     model: 'qwen2.5-coder:14b',
     agent: 'kimi',
     timeoutMs: '90000',
+    maxNotes: '60',
     scheduleEnabled: true,
     frequency: 'weekly',
     timeOfDay: '05:30',
@@ -2839,6 +2858,7 @@ test('settingsDraftFromConfig returns the documented defaults for missing or mal
     model: '',
     agent: '',
     timeoutMs: '120000',
+    maxNotes: '0',
     scheduleEnabled: false,
     frequency: 'daily',
     timeOfDay: '03:00',
@@ -2870,6 +2890,14 @@ test('settingsDraftFromConfig returns the documented defaults for missing or mal
 
 test('settingsDraftFromConfig stringifies timeout and weekday inputs with safe fallbacks', () => {
   assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 60000 } }).timeoutMs, '120000')
+  assert.equal(settingsDraftFromConfig({ maxNotes: 50 }).maxNotes, '50')
+  assert.equal(settingsDraftFromConfig({ maxNotes: 0 }).maxNotes, '0')
+  assert.equal(settingsDraftFromConfig({ maxNotes: 5 }).maxNotes, String(MIN_MAX_NOTES))
+  assert.equal(settingsDraftFromConfig({ maxNotes: 9999 }).maxNotes, String(MAX_MAX_NOTES))
+  assert.equal(settingsDraftFromConfig({ maxNotes: ' 60 ' }).maxNotes, '60')
+  for (const bad of [Number.NaN, '', '   ', null, undefined, {}, true, Number.POSITIVE_INFINITY]) {
+    assert.equal(settingsDraftFromConfig({ maxNotes: bad }).maxNotes, '0', `maxNotes fallback for ${String(bad)}`)
+  }
   assert.equal(
     settingsDraftFromConfig({ execution: { timeoutMs: 60000, timeoutExplicit: true } }).timeoutMs,
     '60000'
@@ -2914,6 +2942,7 @@ test('buildSettingsPayload trims strings and produces a valid nested payload', (
     model: '  qwen2.5  ',
     agent: '  kimi  ',
     timeoutMs: ' 90000 ',
+    maxNotes: ' 60 ',
     scheduleEnabled: true,
     frequency: 'weekly',
     timeOfDay: ' 05:30 ',
@@ -2929,6 +2958,7 @@ test('buildSettingsPayload trims strings and produces a valid nested payload', (
       agent: 'kimi',
       timeoutMs: 90000
     },
+    maxNotes: 60,
     schedule: {
       enabled: true,
       frequency: 'weekly',
@@ -2937,7 +2967,7 @@ test('buildSettingsPayload trims strings and produces a valid nested payload', (
       missedRunPolicy: 'skip'
     }
   })
-  assert.deepEqual(Object.keys(payload), ['execution', 'schedule'])
+  assert.deepEqual(Object.keys(payload), ['execution', 'schedule', 'maxNotes'].sort())
   assert.deepEqual(Object.keys(payload.execution).sort(), [
     'agent',
     'baseUrl',
@@ -2965,6 +2995,7 @@ test('buildSettingsPayload trims strings and produces a valid nested payload', (
 test('buildSettingsPayload returns safe defaults for empty or malformed drafts', () => {
   const defaults = {
     execution: { mode: 'openai-http', baseUrl: '', model: '', agent: '', timeoutMs: 120000 },
+    maxNotes: 0,
     schedule: {
       enabled: false,
       frequency: 'daily',
@@ -3024,6 +3055,97 @@ test('buildSettingsPayload keeps timeoutMs within 10000-300000, preserves explic
       `timeout fallback for ${String(bad)}`
     )
   }
+})
+
+test('maxNotes helpers validate 0 or 20-1000, normalize legacy input and label values', () => {
+  assert.equal(DEFAULT_MAX_NOTES, 0)
+  assert.equal(MIN_MAX_NOTES, 20)
+  assert.equal(MAX_MAX_NOTES, 1000)
+  assert.equal(SOFT_NOTE_REMINDER_THRESHOLD, 80)
+
+  for (const ok of [0, 20, 50, 1000]) {
+    assert.equal(parseMaxNotesInput(ok), ok)
+    assert.equal(parseMaxNotesInput(String(ok)), ok)
+  }
+  assert.equal(parseMaxNotesInput(' 50 '), 50)
+  for (const bad of [1, 19, 1001, -1, 50.5, '50.5', '1e2', '', '   ', 'abc', null, undefined, {}, true]) {
+    assert.equal(parseMaxNotesInput(bad), null, `invalid maxNotes ${String(bad)}`)
+  }
+
+  assert.equal(normalizeMaxNotesValue(0), 0)
+  assert.equal(normalizeMaxNotesValue('0'), 0)
+  assert.equal(normalizeMaxNotesValue(-5), 0)
+  assert.equal(normalizeMaxNotesValue('bad'), 0)
+  assert.equal(normalizeMaxNotesValue(5), 20)
+  assert.equal(normalizeMaxNotesValue('50'), 50)
+  assert.equal(normalizeMaxNotesValue(9999), 1000)
+  assert.equal(maxNotesToInputValue(undefined), '0')
+  assert.equal(maxNotesToInputValue(50), '50')
+  assert.equal(maxNotesValueLabel('en', 0), 'Unlimited')
+  assert.equal(maxNotesValueLabel('zh-CN', 0), '不限')
+  assert.equal(maxNotesValueLabel('en', 60), '60')
+  assert.equal(maxNotesValueLabel('zh-CN', 60), '60')
+})
+
+test('noteLimitStatus reports unlimited, hard-limit and soft-reminder states without blocking', () => {
+  const below = noteLimitStatus(79, 0)
+  assert.equal(below.softWarning, false)
+  assert.equal(below.unlimited, true)
+  assert.equal(below.atLimit, false)
+
+  const soft = noteLimitStatus(80, 0)
+  assert.equal(soft.noteCount, 80)
+  assert.equal(soft.unlimited, true)
+  assert.equal(soft.atLimit, false)
+  assert.equal(soft.softWarning, true)
+  assert.equal(soft.softWarningThreshold, 80)
+
+  assert.equal(noteLimitStatus(120, 0).softWarning, true)
+  assert.equal(noteLimitStatus(80, 200).softWarning, true)
+  assert.equal(noteLimitStatus(79, 200).softWarning, false)
+  assert.equal(noteLimitStatus(80, 80).softWarning, false)
+  assert.equal(noteLimitStatus(80, 80).atLimit, true)
+  assert.equal(noteLimitStatus(50, 50).atLimit, true)
+  assert.equal(noteLimitStatus(49, 50).atLimit, false)
+  assert.equal(noteLimitStatus(50, 50).softWarning, false)
+  assert.equal(noteLimitStatus('bad', 'bad').noteCount, 0)
+  assert.equal(noteLimitStatus(-3, -1).maxNotes, 0)
+})
+
+test('maxNotes override drafts, patches and labels stay independent and localized', () => {
+  const draftFromGlobal = createMaxNotesOverrideDraft(0, null)
+  assert.deepEqual(draftFromGlobal, { value: '0' })
+  const draftFromOverride = createMaxNotesOverrideDraft(0, 50)
+  assert.deepEqual(draftFromOverride, { value: '50' })
+  const draftWithZeroOverride = createMaxNotesOverrideDraft(100, 0)
+  assert.deepEqual(draftWithZeroOverride, { value: '0' })
+  const draftFromInvalid = createMaxNotesOverrideDraft('bad', 'bad')
+  assert.deepEqual(draftFromInvalid, { value: '0' })
+
+  assert.equal(buildMaxNotesOverridePatch(draftFromOverride, true), 50)
+  assert.equal(buildMaxNotesOverridePatch(draftWithZeroOverride, true), 0)
+  assert.equal(buildMaxNotesOverridePatch(draftFromOverride, false), null)
+  assert.equal(buildMaxNotesOverridePatch({ value: '5' }, true), null)
+  assert.equal(buildMaxNotesOverridePatch(null, true), null)
+
+  assert.equal(
+    projectMaxNotesCurrentText('en', { inherited: true, maxNotes: 0 }),
+    'Current: Inheriting global (Unlimited)'
+  )
+  assert.equal(
+    projectMaxNotesCurrentText('zh-CN', { inherited: true, maxNotes: 0 }),
+    '当前：继承全局（不限）'
+  )
+  assert.equal(
+    projectMaxNotesCurrentText('en', { inherited: false, maxNotes: 50 }),
+    'Current: Project override (50)'
+  )
+  assert.equal(
+    projectMaxNotesCurrentText('zh-CN', { inherited: false, maxNotes: 50 }),
+    '当前：本项目自定义（50）'
+  )
+  assert.equal(EN['note.limitSoftWarning'].includes('{n}'), true)
+  assert.equal(ZH['note.limitSoftWarning'].includes('{n}'), true)
 })
 
 test('timeout helpers normalize seconds, legacy default and explicit 60s values', () => {
@@ -3141,6 +3263,7 @@ test('settings draft and payload round-trip a valid config', () => {
       agent: 'kimi',
       timeoutMs: 45000
     },
+    maxNotes: 50,
     schedule: {
       enabled: true,
       frequency: 'every-2-days',
@@ -3157,6 +3280,7 @@ test('settings draft and payload round-trip a valid config', () => {
       agent: 'kimi',
       timeoutMs: 45000
     },
+    maxNotes: 50,
     schedule: {
       enabled: true,
       frequency: 'every-2-days',

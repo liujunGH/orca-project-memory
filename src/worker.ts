@@ -6,7 +6,14 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { normalizeTimeoutMs } from './model'
+import {
+  SOFT_NOTE_REMINDER_THRESHOLD,
+  evaluateNoteLimit,
+  isValidMaxNotes,
+  normalizeMaxNotes,
+  normalizeTimeoutMs,
+  resolveEffectiveMaxNotes
+} from './model'
 import type {
   AgentCliInfo,
   ApplyPlanContext,
@@ -481,6 +488,7 @@ function emptyProjectMeta(id: string, name: string, projectPath: string): Projec
     rulesOverride: null,
     scheduleOverride: null,
     modelOverride: null,
+    maxNotes: null,
     lastConsolidatedAt: null
   }
 }
@@ -492,6 +500,8 @@ function buildEffectiveSummary(
   const modelOverride = meta?.modelOverride ?? null
   const scheduleOverride = meta?.scheduleOverride ?? null
   const rulesOverride = meta?.rulesOverride ?? null
+  const hasMaxNotesOverride =
+    typeof meta?.maxNotes === 'number' && Number.isFinite(meta.maxNotes) && meta.maxNotes >= 0
   const safeMeta = meta ?? emptyProjectMeta('', '', '')
   const execution = resolveExecution(config, safeMeta)
   const hasRulesOverride = Boolean(
@@ -513,6 +523,11 @@ function buildEffectiveSummary(
     rules: {
       inherited: !hasRulesOverride,
       hasOverride: hasRulesOverride
+    },
+    limits: {
+      inherited: !hasMaxNotesOverride,
+      maxNotes: resolveEffectiveMaxNotes(config.maxNotes, meta?.maxNotes),
+      softWarningThreshold: SOFT_NOTE_REMINDER_THRESHOLD
     }
   }
 }
@@ -526,6 +541,7 @@ function clientConfig(root: string): OverviewResponse['config'] {
     globalRules: config.extractionRules,
     hasApiKey: Boolean(apiKey),
     apiKeyMasked: maskApiKey(apiKey),
+    maxNotes: config.maxNotes,
     root,
     cliPath: cliHelperPath(root)
   }
@@ -577,6 +593,8 @@ async function buildOverview(
         meta?.scheduleOverride && Object.keys(meta.scheduleOverride).length > 0
       ),
       hasModelOverride: Boolean(meta?.modelOverride && Object.keys(meta.modelOverride).length > 0),
+      hasMaxNotesOverride:
+        typeof meta?.maxNotes === 'number' && Number.isFinite(meta.maxNotes) && meta.maxNotes >= 0,
       lastConsolidatedAt: watermark?.lastConsolidatedAt ?? meta?.lastConsolidatedAt ?? null,
       source: orcaProject && meta ? 'both' : orcaProject ? 'orca' : 'stored',
       effective: buildEffectiveSummary(globalConfig, meta ?? null)
@@ -604,6 +622,7 @@ async function buildOverview(
         rulesOverride: null,
         scheduleOverride: null,
         modelOverride: null,
+        maxNotes: null,
         lastConsolidatedAt: null
       })
     : null
@@ -680,6 +699,7 @@ async function resolveProjectForRead(
       rulesOverride: null,
       scheduleOverride: null,
       modelOverride: null,
+      maxNotes: null,
       lastConsolidatedAt: null
     },
     stored: false
@@ -751,6 +771,8 @@ function buildProjectDetail(
     currentMeta.rulesOverride && currentMeta.rulesOverride.trim()
       ? currentMeta.rulesOverride
       : config.extractionRules
+  const activeCount = notes.filter((note) => note && !note.expired).length
+  const maxNotes = resolveEffectiveMaxNotes(config.maxNotes, currentMeta.maxNotes)
   return {
     project: currentMeta,
     stored: stored && exists,
@@ -768,6 +790,7 @@ function buildProjectDetail(
     effectiveRules,
     cliPath: cliHelperPath(root),
     effective: buildEffectiveSummary(config, currentMeta),
+    noteLimit: evaluateNoteLimit(activeCount, maxNotes),
     linkedBots: linkedBotsFor(currentMeta, lastOrcaSnapshot)
   }
 }
@@ -782,6 +805,13 @@ async function detailFor(
     ? await resolveProjectForWrite(orca, root, input, { enabled: options.enabled })
     : await resolveProjectForRead(orca, root, input)
   return buildProjectDetail(orca, root, resolved.meta, resolved.stored)
+}
+
+const MAX_NOTES_ERROR = 'maxNotes must be 0 (unlimited) or an integer between 20 and 1000.'
+
+function sanitizeMaxNotes(input: unknown): number {
+  if (!isValidMaxNotes(input)) throw hostError('invalid_params', MAX_NOTES_ERROR)
+  return normalizeMaxNotes(input)
 }
 
 function sanitizeExecution(input: unknown, current: GlobalConfig['execution']): GlobalConfig['execution'] {
@@ -1044,6 +1074,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.log(`cli helper install failed: ${error instanceof Error ? error.message : String(error)}`)
   }
 
+  if (orca.events && typeof orca.events.on === 'function') {
+    try {
+      orca.events.on('workspace.changed', () => {
+        // Wake-only event: activate() already starts the scheduler and catch-up tick. Ignore the
+        // payload without logging or writing so workspace switches never amplify writes.
+      })
+    } catch (error) {
+      orca.log(`event subscription failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   const wrap = <T>(handler: (input: any) => Promise<T> | T) => async (input: any): Promise<T> => {
     try {
       return await handler(input)
@@ -1113,6 +1154,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
       if (typeof input?.auditAutoDelete === 'boolean') patch.auditAutoDelete = input.auditAutoDelete
+      if (input?.maxNotes !== undefined) patch.maxNotes = sanitizeMaxNotes(input.maxNotes)
       if (Object.keys(patch).length > 0) saveConfig(patch, root)
       if (input?.apiKey !== undefined) {
         if (input.apiKey === null) {
@@ -1178,6 +1220,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         if (patch.modelOverride !== undefined) {
           metaPatch.modelOverride = sanitizeModelOverride(patch.modelOverride)
+        }
+        if (patch.maxNotes !== undefined) {
+          metaPatch.maxNotes = patch.maxNotes === null ? null : sanitizeMaxNotes(patch.maxNotes)
         }
         const meta =
           Object.keys(metaPatch).length > 0

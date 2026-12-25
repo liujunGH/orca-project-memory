@@ -741,7 +741,7 @@ export function localizePlanReason(locale: ResolvedLocale, reason: string | unde
     'invalid-expires-at': '过期时间格式无效',
     'secret-detected': '检测到疑似凭据',
     rejected: '已在拒绝名单中',
-    'limit-reached': '已达到 50 条活跃记忆上限',
+    'limit-reached': '已达到活跃记忆上限',
     'note-too-large': '超过 3072 字节上限',
     'not-found': '未找到目标记忆',
     'missing-slug': '缺少目标 slug',
@@ -905,8 +905,8 @@ export function localizeErrorMessage(locale: ResolvedLocale, message: string): s
   if (match) return `orca agent models 执行失败：${match[1]}`
   match = /^Note is (\d+) bytes; the limit is 3072 bytes.*$/.exec(value)
   if (match) return `记忆内容为 ${match[1]} 字节，超过 3072 字节上限，请精简后再保存。`
-  match = /^This project already has 50 active memories.*$/.exec(value)
-  if (match) return '该项目已有 50 条活跃记忆，请先删除或清理后再保存。'
+  match = /^This project already has (\d+) active memories.*$/.exec(value)
+  if (match) return `该项目已有 ${match[1]} 条活跃记忆，请先删除或清理后再保存。`
   match = /^Potential credential detected \((.*?)\).*$/.exec(value)
   if (match) {
     const kinds: Record<string, string> = {

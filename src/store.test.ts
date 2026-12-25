@@ -17,6 +17,7 @@ import {
   containsSecret,
   defaultConfig,
   deleteNote,
+  effectiveMaxNotesForProject,
   ensureProject,
   filterNotRejected,
   fingerprintText,
@@ -198,9 +199,17 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
   assert.equal(saved1.execution.agent, 'kimi')
   assert.equal(saved1.execution.mode, 'openai-http')
   assert.equal(saved1.extractionRules, DEFAULT_EXTRACTION_RULES)
+  assert.equal(saved1.maxNotes, 0)
   const disk1 = JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8'))
   assert.deepEqual(disk1.execution, saved1.execution)
+  assert.equal(disk1.maxNotes, 0)
   assert.equal(disk1.version, 1)
+  const savedMaxNotes = saveConfig({ maxNotes: 50 } as unknown as Partial<GlobalConfig>, root)
+  assert.equal(savedMaxNotes.maxNotes, 50)
+  assert.equal(loadConfig(root).maxNotes, 50)
+  assert.equal(saveConfig({ maxNotes: 5 } as unknown as Partial<GlobalConfig>, root).maxNotes, 20)
+  assert.equal(saveConfig({ maxNotes: 9999 } as unknown as Partial<GlobalConfig>, root).maxNotes, 1000)
+  assert.equal(saveConfig({ maxNotes: 0 } as unknown as Partial<GlobalConfig>, root).maxNotes, 0)
   const legacyTimeout = saveConfig(
     { execution: { timeoutMs: 60000 } } as unknown as Partial<GlobalConfig>,
     root
@@ -653,6 +662,7 @@ testWithTemp('ensureProject and saveProjectMeta maintain project metadata', (bas
   assert.equal(meta.rulesOverride, null)
   assert.equal(meta.scheduleOverride, null)
   assert.equal(meta.modelOverride, null)
+  assert.equal(meta.maxNotes, null)
   assert.equal(meta.createdAt, meta.updatedAt)
   assert.match(meta.createdAt, /^\d{4}-\d{2}-\d{2}T/)
   const dir = getProjectDir(meta.id, root)
@@ -962,6 +972,7 @@ testWithTemp('rebuildIndex orders sections and entries deterministically', (base
 
 testWithTemp('NOTE_LIMIT_REACHED applies to active notes and still allows updates', (base) => {
   const { root, id } = makeProject(base)
+  saveConfig({ maxNotes: 50 } as unknown as Partial<GlobalConfig>, root)
   const created = new Date('2026-01-01T00:00:00.000Z')
   const notes: Note[] = []
   for (let i = 0; i < 49; i++) {
@@ -1006,6 +1017,96 @@ testWithTemp('NOTE_LIMIT_REACHED applies to active notes and still allows update
   assert.equal(update.created, false)
   assert.equal(update.note.historyCount, 1)
   assert.equal(listNotes(id, root).length, 51)
+})
+
+testWithTemp('maxNotes defaults to 0 (unlimited) and allows more than 50 active notes', (base) => {
+  const { root, id, meta } = makeProject(base)
+  assert.equal(meta.maxNotes, null)
+  assert.equal(loadConfig(root).maxNotes, 0)
+  assert.equal(defaultConfig().maxNotes, 0)
+
+  // Legacy config.json without maxNotes parses as 0 (unlimited).
+  fs.writeFileSync(
+    path.join(root, 'config.json'),
+    JSON.stringify({
+      version: 1,
+      extractionRules: DEFAULT_EXTRACTION_RULES,
+      execution: { mode: 'openai-http' },
+      schedule: { enabled: false },
+      collector: {},
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    })
+  )
+  assert.equal(loadConfig(root).maxNotes, 0)
+
+  const now = new Date('2026-01-01T00:00:00.000Z')
+  for (let i = 0; i < 55; i++) {
+    const saved = saveNote(
+      id,
+      baseNote({ title: `Unlimited ${i}`, description: `d${i}`, why: 'w', how: 'h' }),
+      { root, now, commit: false }
+    )
+    assert.equal(saved.created, true)
+  }
+  assert.equal(listNotes(id, root).length, 55)
+  const extra = saveNote(
+    id,
+    baseNote({ title: 'Unlimited 55', description: 'd55', why: 'w', how: 'h' }),
+    { root, now, commit: false }
+  )
+  assert.equal(extra.created, true)
+  assert.equal(listNotes(id, root).length, 56)
+  assert.equal(effectiveMaxNotesForProject(id, root), 0)
+})
+
+testWithTemp('maxNotes caps globally, project override wins, and the error message uses the effective cap', (base) => {
+  const { root, id } = makeProject(base)
+  const now = new Date('2026-01-01T00:00:00.000Z')
+  saveConfig({ maxNotes: 30 } as unknown as Partial<GlobalConfig>, root)
+  assert.equal(loadConfig(root).maxNotes, 30)
+  for (let i = 0; i < 30; i++) {
+    saveNote(
+      id,
+      baseNote({ title: `Capped ${i}`, description: `d${i}`, why: 'w', how: 'h' }),
+      { root, now, commit: false }
+    )
+  }
+  expectMemoryError(
+    () => saveNote(id, baseNote({ title: 'Blocked By Global' }), { root, now, commit: false }),
+    'NOTE_LIMIT_REACHED',
+    /already has 30 active memories/
+  )
+
+  // Project override 0 explicitly lifts the global hard cap.
+  const overridden = saveProjectMeta(id, { maxNotes: 0 }, { root })
+  assert.equal(overridden.maxNotes, 0)
+  assert.equal(loadConfig(root).maxNotes, 30)
+  assert.equal(effectiveMaxNotesForProject(id, root), 0)
+  const allowed = saveNote(id, baseNote({ title: 'Allowed By Override' }), { root, now, commit: false })
+  assert.equal(allowed.created, true)
+  assert.equal(listNotes(id, root).length, 31)
+
+  // Project override 20 tightens below the global cap and blocks existing overflow.
+  saveProjectMeta(id, { maxNotes: 20 }, { root })
+  assert.equal(effectiveMaxNotesForProject(id, root), 20)
+  expectMemoryError(
+    () => saveNote(id, baseNote({ title: 'Blocked By Override' }), { root, now, commit: false }),
+    'NOTE_LIMIT_REACHED',
+    /already has 20 active memories/
+  )
+
+  // Clearing the override inherits the global cap again.
+  saveProjectMeta(id, { maxNotes: null }, { root })
+  assert.equal(getProjectMeta(id, root)?.maxNotes, null)
+  assert.equal(effectiveMaxNotesForProject(id, root), 30)
+
+  // Legacy project.json without maxNotes inherits the global cap.
+  const metaPath = path.join(getProjectDir(id, root), 'project.json')
+  const rawMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+  delete rawMeta.maxNotes
+  fs.writeFileSync(metaPath, JSON.stringify(rawMeta, null, 2))
+  assert.equal(getProjectMeta(id, root)?.maxNotes, null)
+  assert.equal(effectiveMaxNotesForProject(id, root), 30)
 })
 
 testWithTemp('note bytes limit is enforced at 3072 without writing', (base) => {

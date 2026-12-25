@@ -1119,7 +1119,8 @@ test('pm.overview and pm.getProject expose effective summaries that inherit or o
         timeoutMs: defaults.execution.timeoutMs
       },
       schedule: { inherited: true, schedule: defaults.schedule },
-      rules: { inherited: true, hasOverride: false }
+      rules: { inherited: true, hasOverride: false },
+      limits: { inherited: true, maxNotes: 0, softWarningThreshold: 80 }
     })
     assert.deepEqual(before.detail?.effective, beforeSummary.effective)
 
@@ -1164,7 +1165,8 @@ test('pm.overview and pm.getProject expose effective summaries that inherit or o
           realtime: DEFAULT_REALTIME_SCHEDULE
         }
       },
-      rules: { inherited: true, hasOverride: false }
+      rules: { inherited: true, hasOverride: false },
+      limits: { inherited: true, maxNotes: 0, softWarningThreshold: 80 }
     }
     assert.deepEqual(globalSummary.effective, expectedGlobalEffective)
     assert.deepEqual(globalOverview.detail?.effective, expectedGlobalEffective)
@@ -1204,7 +1206,8 @@ test('pm.overview and pm.getProject expose effective summaries that inherit or o
           realtime: DEFAULT_REALTIME_SCHEDULE
         }
       },
-      rules: { inherited: false, hasOverride: true }
+      rules: { inherited: false, hasOverride: true },
+      limits: { inherited: true, maxNotes: 0, softWarningThreshold: 80 }
     }
     assert.deepEqual(saved.effective, expectedOverrideEffective)
 
@@ -1233,6 +1236,188 @@ test('pm.overview and pm.getProject expose effective summaries that inherit or o
     assert.equal(reset.effective.model.inherited, true)
     assert.equal(reset.effective.schedule.inherited, true)
     assert.equal(reset.effective.rules.inherited, true)
+    assert.equal(reset.effective.limits.inherited, true)
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('pm.saveGlobalSettings and pm.saveProjectSettings support configurable maxNotes', async () => {
+  const env = makeTempEnv()
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const expectedId = projectIdFor(normalizeRepoPath(env.projectPath))
+    const initial = await worker.request('pm.overview', { projectId: expectedId })
+    assert.equal(initial.config.maxNotes, 0)
+    const initialSummary = initial.projects.find((project) => project.id === expectedId)
+    assert.ok(initialSummary)
+    assert.equal(initialSummary.hasMaxNotesOverride, false)
+    assert.equal(initialSummary.effective.limits.inherited, true)
+    assert.equal(initialSummary.effective.limits.maxNotes, 0)
+    assert.equal(initialSummary.effective.limits.softWarningThreshold, 80)
+
+    const savedGlobal = await worker.request('pm.saveGlobalSettings', { maxNotes: 60 })
+    assert.equal(savedGlobal.config.maxNotes, 60)
+    assert.equal(loadConfig(env.root).maxNotes, 60)
+    const globalSummary = savedGlobal.projects.find((project) => project.id === expectedId)
+    assert.ok(globalSummary)
+    assert.equal(globalSummary.effective.limits.inherited, true)
+    assert.equal(globalSummary.effective.limits.maxNotes, 60)
+
+    const savedProject = await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { maxNotes: 100 }
+    })
+    assert.equal(savedProject.project.maxNotes, 100)
+    assert.equal(savedProject.effective.limits.inherited, false)
+    assert.equal(savedProject.effective.limits.maxNotes, 100)
+    assert.equal(savedProject.noteLimit.maxNotes, 100)
+    assert.equal(savedProject.noteLimit.softWarningThreshold, 80)
+    assert.equal(getProjectMeta(expectedId, env.root)?.maxNotes, 100)
+
+    const withOverride = await worker.request('pm.overview', { projectId: expectedId })
+    const overridden = withOverride.projects.find((project) => project.id === expectedId)
+    assert.ok(overridden)
+    assert.equal(overridden.hasMaxNotesOverride, true)
+    assert.equal(overridden.effective.limits.maxNotes, 100)
+
+    const zeroOverride = await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { maxNotes: 0 }
+    })
+    assert.equal(zeroOverride.project.maxNotes, 0)
+    assert.equal(zeroOverride.effective.limits.inherited, false)
+    assert.equal(zeroOverride.effective.limits.maxNotes, 0)
+
+    const cleared = await worker.request('pm.saveProjectSettings', {
+      projectId: expectedId,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { maxNotes: null }
+    })
+    assert.equal(cleared.project.maxNotes, null)
+    assert.equal(cleared.effective.limits.inherited, true)
+    assert.equal(cleared.effective.limits.maxNotes, 60)
+
+    for (const bad of [1, 19, 1001, -5, 50.5, '50']) {
+      await assert.rejects(
+        () => worker.request('pm.saveGlobalSettings', { maxNotes: bad as number }),
+        (error: any) =>
+          error?.code === 'invalid_params' && /maxNotes/.test(String(error?.message))
+      )
+      await assert.rejects(
+        () =>
+          worker.request('pm.saveProjectSettings', {
+            projectId: expectedId,
+            path: env.projectPath,
+            name: 'Demo Repo',
+            patch: { maxNotes: bad as number }
+          }),
+        (error: any) =>
+          error?.code === 'invalid_params' && /maxNotes/.test(String(error?.message))
+      )
+    }
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('note limit soft reminder reports at 80 active notes without blocking additions', async () => {
+  const env = makeTempEnv()
+  const meta = ensureProject({ path: env.projectPath, name: 'Demo Repo' }, env.root)
+  const now = new Date('2026-01-01T00:00:00.000Z')
+  for (let i = 0; i < 80; i++) {
+    saveNote(
+      meta.id,
+      {
+        title: `Soft Reminder ${i}`,
+        category: 'reference',
+        description: `Soft description ${i}`,
+        why: `Soft why ${i}`,
+        how: `Soft how ${i}`
+      },
+      { root: env.root, now, commit: false }
+    )
+  }
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const before = await worker.request('pm.getProject', {
+      projectId: meta.id,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.equal(before.noteLimit.activeCount, 80)
+    assert.equal(before.noteLimit.maxNotes, 0)
+    assert.equal(before.noteLimit.unlimited, true)
+    assert.equal(before.noteLimit.atLimit, false)
+    assert.equal(before.noteLimit.softWarning, true)
+    assert.equal(before.noteLimit.softWarningThreshold, 80)
+
+    const saved = await worker.request('pm.saveNote', {
+      projectId: meta.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      note: {
+        title: 'Soft Reminder 80',
+        category: 'reference',
+        description: 'Adding beyond 80 is still allowed',
+        why: 'Soft reminder must not block',
+        how: 'Keep adding'
+      }
+    })
+    assert.equal(saved.created, true)
+    assert.equal(saved.detail.noteLimit.activeCount, 81)
+    assert.equal(saved.detail.noteLimit.softWarning, true)
+    assert.equal(saved.detail.noteLimit.atLimit, false)
+
+    const capped = await worker.request('pm.saveProjectSettings', {
+      projectId: meta.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      patch: { maxNotes: 50 }
+    })
+    assert.equal(capped.noteLimit.maxNotes, 50)
+    assert.equal(capped.noteLimit.atLimit, true)
+    assert.equal(capped.noteLimit.softWarning, false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('workspace.changed event is received as a lightweight no-op wake', async () => {
+  const env = makeTempEnv()
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const runsBefore = loadGlobalRuns(env.root).length
+    const logsBefore = worker.logs.length
+    await worker.emit('workspace.changed', { context: null })
+    await worker.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-demo',
+        branch: 'feature/test',
+        displayName: 'demo-worktree',
+        terminals: []
+      }
+    })
+    assert.equal(loadGlobalRuns(env.root).length, runsBefore)
+    assert.equal(worker.logs.length, logsBefore)
+    const overview = await worker.request('pm.overview')
+    assert.ok(overview.projects.length > 0)
     assert.deepEqual(worker.refusals, [])
     assert.deepEqual(host.refusals, [])
   } finally {

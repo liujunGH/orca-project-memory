@@ -31,7 +31,11 @@ import type {
   TokenUsage
 } from './model'
 import { DEFAULT_EXTRACTION_RULES } from './rules'
-import { normalizeTimeoutMs } from './model'
+import {
+  normalizeMaxNotes,
+  normalizeTimeoutMs,
+  resolveEffectiveMaxNotes
+} from './model'
 import { collectIncremental } from './collector'
 import {
   MemoryError,
@@ -120,7 +124,6 @@ const CLI_AGENTS = ['kimi', 'codex', 'opencode'] as const
 const DEFAULT_GATEWAY_URLS = ['http://127.0.0.1:3425/v1', 'http://127.0.0.1:11434/v1']
 
 const MAX_ACTION_COUNT = 25
-const MAX_ACTIVE_NOTES = 50
 const MAX_NOTE_BYTES = 3072
 const MAX_TITLE_LENGTH = 200
 const MAX_DESCRIPTION_LENGTH = 500
@@ -326,9 +329,9 @@ export function buildSystemPrompt(
   const now =
     context?.now instanceof Date && Number.isFinite(context.now.getTime()) ? context.now : new Date()
   const maxNotes =
-    typeof context?.maxNotes === 'number' && Number.isFinite(context.maxNotes) && context.maxNotes > 0
-      ? Math.trunc(context.maxNotes)
-      : MAX_ACTIVE_NOTES
+    typeof context?.maxNotes === 'number' && Number.isFinite(context.maxNotes) && context.maxNotes >= 0
+      ? normalizeMaxNotes(context.maxNotes)
+      : 0
   const maxNoteBytes =
     typeof context?.maxNoteBytes === 'number' &&
     Number.isFinite(context.maxNoteBytes) &&
@@ -362,7 +365,9 @@ export function buildSystemPrompt(
     '- noop: use when nothing new is worth saving; explain why in reason. Prefer noop over inventing low-value notes.'
   )
   lines.push(
-    `- Limits: at most ${maxNotes} active notes in total and at most ${maxNoteBytes} UTF-8 bytes per note.`
+    maxNotes > 0
+      ? `- Limits: at most ${maxNotes} active notes in total and at most ${maxNoteBytes} UTF-8 bytes per note.`
+      : `- Limits: no hard cap on active notes (0 = unlimited); keep the index deduplicated and at most ${maxNoteBytes} UTF-8 bytes per note.`
   )
   lines.push('- Never include secrets, tokens, passwords, cookies or private keys.')
   lines.push(`Current time: ${now.toISOString()}`)
@@ -1989,6 +1994,8 @@ interface PlanAndApplyInput {
   auditExisting?: boolean
   actions: RawModelAction[]
   existingNotes: Note[]
+  /** Effective active-note cap; 0 means unlimited. */
+  maxNotes: number
 }
 
 interface PlanAndApplyOutcome {
@@ -2002,6 +2009,7 @@ interface PlanAndApplyOutcome {
 function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
   const { projectId, root, now, dryRun, existingNotes } = input
   const auditExisting = input.auditExisting === true
+  const maxNotes = normalizeMaxNotes(input.maxNotes)
   const actions = Array.isArray(input.actions) ? input.actions : []
   const plan: Array<ConsolidationActionPlan | undefined> = new Array(actions.length)
   const updatedIso = now.toISOString()
@@ -2256,7 +2264,7 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
         }
         continue
       }
-      if (activeAtStart + plannedAdds - plannedDeletes >= MAX_ACTIVE_NOTES) {
+      if (maxNotes > 0 && activeAtStart + plannedAdds - plannedDeletes >= maxNotes) {
         plan[index] = {
           action: 'add',
           status: 'skip',
@@ -2328,7 +2336,7 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
             expiresAt,
             source: 'auto'
           },
-          { root, now, commit: false }
+          { root, now, commit: false, maxNotes }
         )
         plan[index] = {
           action: 'add',
@@ -2580,6 +2588,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
   const config = input.config ?? loadConfig(root)
   const meta = input.projectMeta ?? getProjectMeta(projectId, root)
   if (!meta) throw new MemoryError('PROJECT_NOT_FOUND', `Project not found: ${projectId}`)
+  const maxNotes = resolveEffectiveMaxNotes(config.maxNotes, meta.maxNotes)
   const now = resolveNow(input.now)
   const requestedDryRun = Boolean(input.dryRun)
   const requestedTrigger: GlobalRunTrigger =
@@ -2747,7 +2756,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       existing: existingNotes,
       rejected,
       now,
-      maxNotes: MAX_ACTIVE_NOTES,
+      maxNotes,
       maxNoteBytes: MAX_NOTE_BYTES,
       auditExisting
     })
@@ -2790,7 +2799,8 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       dryRun,
       auditExisting,
       actions: parsed.actions,
-      existingNotes
+      existingNotes,
+      maxNotes
     })
 
     if (!dryRun) {
@@ -3095,6 +3105,8 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
     const root = resolveRoot(input.root)
     const meta = getProjectMeta(projectId, root)
     if (!meta) throw new MemoryError('PROJECT_NOT_FOUND', `Project not found: ${projectId}`)
+    const config = loadConfig(root)
+    const maxNotes = resolveEffectiveMaxNotes(config.maxNotes, meta.maxNotes)
     const now = resolveNow(input.now)
     const planInput = Array.isArray(input.plan) ? input.plan : []
     const rawActions = planInput
@@ -3127,7 +3139,8 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
       dryRun: false,
       auditExisting,
       actions: rawActions,
-      existingNotes
+      existingNotes,
+      maxNotes
     })
     const swept = sweepExpired(projectId, now, { root, commit: false })
     const expired = Array.isArray(swept?.removed) ? swept.removed.length : 0

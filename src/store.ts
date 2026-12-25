@@ -5,7 +5,14 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import * as crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { CATEGORIES, DEFAULT_TIMEOUT_MS, normalizeTimeoutMs } from './model'
+import {
+  CATEGORIES,
+  DEFAULT_MAX_NOTES,
+  DEFAULT_TIMEOUT_MS,
+  normalizeMaxNotes,
+  normalizeTimeoutMs,
+  resolveEffectiveMaxNotes
+} from './model'
 import { DEFAULT_EXTRACTION_RULES, isLegacyDefaultRules } from './rules'
 import { resolveLocale } from './i18n'
 import {
@@ -44,7 +51,6 @@ import type {
 } from './model'
 
 export const MAX_NOTE_BYTES = 3072
-export const MAX_ACTIVE_NOTES = 50
 export const MAX_HISTORY_ENTRIES = 3
 export const MAX_INDEX_ENTRIES = 50
 export const MAX_PROCESSED_IDS = 500
@@ -113,6 +119,8 @@ export interface StoreWriteOptions {
   root?: string
   now?: Date
   commit?: boolean
+  /** Effective active-note cap resolved by the caller; 0 means unlimited. */
+  maxNotes?: number
 }
 
 type HistoryEntry = { updated: string; why: string; how: string }
@@ -396,6 +404,7 @@ export function defaultConfig(): GlobalConfig {
       realtime: { ...DEFAULT_REALTIME_SCHEDULE }
     },
     collector: {},
+    maxNotes: DEFAULT_MAX_NOTES,
     auditAutoDelete: false,
     updatedAt: new Date().toISOString()
   }
@@ -507,6 +516,7 @@ function normalizeConfig(raw: unknown): GlobalConfig {
     execution: normalizeExecutionConfig(executionInput),
     schedule: normalizeScheduleConfig(scheduleInput),
     collector: normalizeCollectorConfig(collectorInput),
+    maxNotes: normalizeMaxNotes(raw.maxNotes),
     auditAutoDelete: raw.auditAutoDelete === true,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : base.updatedAt
   }
@@ -542,6 +552,13 @@ export function loadConfig(root?: string): GlobalConfig {
   return normalized
 }
 
+export function effectiveMaxNotesForProject(projectId: string, root?: string): number {
+  const rootDir = resolveRoot(root)
+  const config = loadConfig(rootDir)
+  const meta = getProjectMeta(projectId, rootDir)
+  return resolveEffectiveMaxNotes(config.maxNotes, meta?.maxNotes)
+}
+
 export function saveConfig(patch: Partial<GlobalConfig>, root?: string): GlobalConfig {
   const rootDir = resolveRoot(root)
   const existing = loadConfig(rootDir)
@@ -560,6 +577,7 @@ export function saveConfig(patch: Partial<GlobalConfig>, root?: string): GlobalC
     execution: normalizeExecutionConfig(mergedExecution, { strictBaseUrl: true }),
     schedule: normalizeScheduleConfig({ ...existing.schedule, ...schedulePatch }),
     collector: normalizeCollectorConfig({ ...existing.collector, ...collectorPatch }),
+    maxNotes: record.maxNotes === undefined ? existing.maxNotes : normalizeMaxNotes(record.maxNotes),
     auditAutoDelete:
       typeof record.auditAutoDelete === 'boolean'
         ? record.auditAutoDelete
@@ -704,6 +722,13 @@ function normalizeProjectModelOverride(
   return out
 }
 
+function normalizeProjectMaxNotes(input: unknown): number | null {
+  if (typeof input === 'number' && Number.isFinite(input) && input >= 0) {
+    return normalizeMaxNotes(input)
+  }
+  return null
+}
+
 function normalizeProjectMeta(raw: unknown, fallbackId: string): ProjectMeta | null {
   if (!isRecord(raw)) return null
   const id = typeof raw.id === 'string' && raw.id ? raw.id : fallbackId
@@ -723,7 +748,8 @@ function normalizeProjectMeta(raw: unknown, fallbackId: string): ProjectMeta | n
     enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
     rulesOverride: typeof raw.rulesOverride === 'string' ? raw.rulesOverride : null,
     scheduleOverride: normalizeProjectScheduleOverride(raw.scheduleOverride),
-    modelOverride: normalizeProjectModelOverride(raw.modelOverride)
+    modelOverride: normalizeProjectModelOverride(raw.modelOverride),
+    maxNotes: normalizeProjectMaxNotes(raw.maxNotes)
   }
   if (typeof raw.lastConsolidatedAt === 'string') meta.lastConsolidatedAt = raw.lastConsolidatedAt
   else if (raw.lastConsolidatedAt === null) meta.lastConsolidatedAt = null
@@ -785,7 +811,8 @@ export function ensureProject(
       enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
       rulesOverride: null,
       scheduleOverride: null,
-      modelOverride: null
+      modelOverride: null,
+      maxNotes: null
     }
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     writeJsonAtomic(path.join(dir, 'project.json'), meta)
@@ -849,6 +876,9 @@ export function saveProjectMeta(
   }
   if (p.modelOverride !== undefined) {
     next.modelOverride = normalizeProjectModelOverride(p.modelOverride, { strictBaseUrl: true })
+  }
+  if (p.maxNotes !== undefined) {
+    next.maxNotes = p.maxNotes === null ? null : normalizeProjectMaxNotes(p.maxNotes)
   }
   if (typeof p.createdAt === 'string' && p.createdAt) next.createdAt = p.createdAt
   if (p.lastConsolidatedAt === null || typeof p.lastConsolidatedAt === 'string') {
@@ -1254,11 +1284,17 @@ export function saveNote(
     note = { ...base, content, historyCount: history.length }
     created = false
   } else {
+    const maxNotes =
+      typeof options?.maxNotes === 'number' &&
+      Number.isFinite(options.maxNotes) &&
+      options.maxNotes >= 0
+        ? normalizeMaxNotes(options.maxNotes)
+        : effectiveMaxNotesForProject(projectId, rootDir)
     const activeCount = notes.filter((candidate) => !noteExpiredAt(candidate, nowMs)).length
-    if (activeCount >= MAX_ACTIVE_NOTES) {
+    if (maxNotes > 0 && activeCount >= maxNotes) {
       throw new MemoryError(
         'NOTE_LIMIT_REACHED',
-        'This project already has 50 active memories; delete or expire some first.'
+        `This project already has ${maxNotes} active memories; delete or expire some first.`
       )
     }
     const baseSlug = explicitSlug ?? slugifyTitle(title)

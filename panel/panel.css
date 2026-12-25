@@ -2712,6 +2712,30 @@ option {
   overflow-wrap: anywhere;
 }
 
+.limit-soft-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.limit-soft-note svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.limit-soft-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .project-sources {
   margin: -2px 0 0;
   font-size: 11px;

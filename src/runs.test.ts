@@ -54,6 +54,7 @@ function makeConfig(scheduleOverrides: Partial<ScheduleConfig> = {}): GlobalConf
       ...scheduleOverrides
     },
     collector: {},
+    maxNotes: 0,
     updatedAt: '2026-01-01T00:00:00.000Z'
   }
 }
@@ -70,6 +71,7 @@ function project(id: string, name: string, overrides: Partial<ProjectMeta> = {})
     rulesOverride: null,
     scheduleOverride: null,
     modelOverride: null,
+    maxNotes: null,
     lastConsolidatedAt: null,
     ...overrides
   }

@@ -823,6 +823,11 @@ test('prompt-block expands ~ paths and prints resolved absolute command paths', 
 
 test('50 active-note limit blocks new notes but allows updates; expired temp notes do not count', (t) => {
   const env = createEnv(t)
+  fs.mkdirSync(env.root, { recursive: true })
+  fs.writeFileSync(
+    path.join(env.root, 'config.json'),
+    JSON.stringify({ version: 1, maxNotes: 50 })
+  )
   assertOk(
     saveNote(env, env.project, {
       title: 'Note 1',
@@ -898,6 +903,129 @@ Direct how ${n}
   const entries = indexText.split('\n').filter((line) => line.startsWith('- **'))
   assert.ok(entries.length > 0)
   assert.ok(entries.length <= 50, `index must have at most 50 entries, got ${entries.length}`)
+})
+
+test('default maxNotes 0 allows saving the 51st memory; legacy config without maxNotes is unlimited', (t) => {
+  const env = createEnv(t)
+  fs.mkdirSync(env.root, { recursive: true })
+  fs.writeFileSync(
+    path.join(env.root, 'config.json'),
+    JSON.stringify({ version: 1, extractionRules: 'legacy rules without maxNotes' })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Note 1',
+      category: 'reference',
+      description: 'Note one',
+      why: 'Why one',
+      how: 'How one'
+    })
+  )
+  const { dir } = storageDir(env.root, env.project)
+  const topicsDir = path.join(dir, 'topics')
+  const makeTopic = (n) => `---
+id: "note_${String(n).padStart(12, '0')}"
+title: "Note ${n}"
+category: "reference"
+description: "Direct note ${n}"
+updated: "2026-01-01T00:00:${String(n % 60).padStart(2, '0')}.000Z"
+source: "manual"
+---
+
+# Note ${n}
+
+[Current Memory]
+Why:
+Direct why ${n}
+
+How to apply:
+Direct how ${n}
+`
+  for (let n = 2; n <= 50; n++) {
+    fs.writeFileSync(path.join(topicsDir, `note-${n}.md`), makeTopic(n))
+  }
+  assert.equal(
+    fs.readdirSync(topicsDir).filter((name) => name.endsWith('.md')).length,
+    50
+  )
+
+  const saved = saveNote(env, env.project, {
+    title: 'Note 51',
+    category: 'reference',
+    description: 'Fifty-first note',
+    why: 'Unlimited by default',
+    how: 'Save without a hard cap'
+  })
+  assertOk(saved)
+  assert.equal(saved.stdout.trim(), 'Saved note-51 (created)')
+  assert.equal(
+    fs.readdirSync(topicsDir).filter((name) => name.endsWith('.md')).length,
+    51
+  )
+})
+
+test('project.json maxNotes overrides config.json maxNotes in pmem saves', (t) => {
+  const env = createEnv(t)
+  fs.mkdirSync(env.root, { recursive: true })
+  fs.writeFileSync(
+    path.join(env.root, 'config.json'),
+    JSON.stringify({ version: 1, maxNotes: 50 })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Note 1',
+      category: 'reference',
+      description: 'Note one',
+      why: 'Why one',
+      how: 'How one'
+    })
+  )
+  const { dir } = storageDir(env.root, env.project)
+  const topicsDir = path.join(dir, 'topics')
+  const makeTopic = (n) => `---
+id: "note_${String(n).padStart(12, '0')}"
+title: "Note ${n}"
+category: "reference"
+description: "Direct note ${n}"
+updated: "2026-01-01T00:00:${String(n % 60).padStart(2, '0')}.000Z"
+source: "manual"
+---
+
+# Note ${n}
+
+[Current Memory]
+Why:
+Direct why ${n}
+
+How to apply:
+Direct how ${n}
+`
+  for (let n = 2; n <= 50; n++) {
+    fs.writeFileSync(path.join(topicsDir, `note-${n}.md`), makeTopic(n))
+  }
+
+  const blocked = saveNote(env, env.project, { title: 'Blocked By Global', category: 'reference' })
+  assertFail(blocked)
+  assert.match(blocked.stderr, /50 active memories/)
+
+  const metaPath = path.join(dir, 'project.json')
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+  meta.maxNotes = 0
+  fs.writeFileSync(metaPath, `${JSON.stringify(meta, null, 2)}\n`)
+
+  const allowed = saveNote(env, env.project, { title: 'Allowed By Override', category: 'reference' })
+  assertOk(allowed)
+  assert.equal(allowed.stdout.trim(), 'Saved allowed-by-override (created)')
+  assert.equal(
+    fs.readdirSync(topicsDir).filter((name) => name.endsWith('.md')).length,
+    51
+  )
+
+  meta.maxNotes = 20
+  fs.writeFileSync(metaPath, `${JSON.stringify(meta, null, 2)}\n`)
+  const blockedByOverride = saveNote(env, env.project, { title: 'Blocked By Override', category: 'reference' })
+  assertFail(blockedByOverride)
+  assert.match(blockedByOverride.stderr, /20 active memories/)
 })
 
 test('search supports bilingual multi-word queries, weighting, --json and no-hit boundaries', (t) => {

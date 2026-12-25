@@ -48,7 +48,7 @@ Project Memory 面向希望长期沉淀、可审阅记忆，但**不想给每段
 
 ## 核心能力
 
-- **每项目一份轻量 Markdown 记忆**：最多 50 条活跃笔记，单篇渲染后不超过 3072 字节；纯文本保存，frontmatter 风格简洁清晰。每条都要求写清 `Why`（为什么重要）与 `How to apply`（如何应用）；更新时把旧的 `[Current Memory]` 折叠进 `[Memory History]`（保留最近 3 条）。
+- **每项目一份轻量 Markdown 记忆**：默认不设活跃记忆硬上限（可在全局或单项目通过 `maxNotes` 配置：`0` 表示不限，正整数范围 20–1000；活跃达到 80 条后仅显示不阻塞的软提醒，存量巡检会合并去重），单篇渲染后不超过 3072 字节；纯文本保存，frontmatter 风格简洁清晰。每条都要求写清 `Why`（为什么重要）与 `How to apply`（如何应用）；更新时把旧的 `[Current Memory]` 折叠进 `[Memory History]`（保留最近 3 条）。
 - **自动生成索引**：每次变更后重建 `MEMORY.md`，顶部带固定边界注释，并按 `[reference]` / `[convention]` / `[temp]` 分类展示标题、slug、一句话简介与 `expiresAt`。
 - **0-Token 增量采集**：只读采集 Orca 编排库中与项目/工作树匹配的新已完成任务（`worker_done` 结论 + 截断的 spec）、Kimi Code 会话的轻量首尾元数据（绝不读完整日志），以及关联 Bot 与普通项目/worktree 手开 Chat 中配对的所有者拍板原话。首条 prompt 属于 Orca Worker 模板的 Kimi 会话直接跳过（权威记录已在 Orca 编排库）；按同 repoId 前缀与子 worktree 聚合采集；`worker_done` 严格按 payload 的 `taskId` / `dispatchId` 精确配对；剥离 `multi-agent-mode` 等子代理授权样板段并过滤「探针」「补发完整排查报告」等一次性噪点。没有新条目时直接跳过模型调用，零 Token 消耗；单批上限 30 条 / 32KB，Bot 与项目对话共享对话预算池（最多 10 条 / 8KB，按时间倒序混合分配）。
 - **双通道提炼执行器**：
@@ -60,12 +60,12 @@ Project Memory 面向希望长期沉淀、可审阅记忆，但**不想给每段
 - **模型超时前后端可配置**：全局设置页提供「模型超时（秒）」数字输入（范围 30–300，默认 120，自动保存）；后端超时范围夹紧在 10–300 秒，旧默认 60 秒可平滑升级为 120 秒；后台定时与防抖整理在 Worker 内部保留最长 300 秒模型超时。手动面板调用 `pm.consolidate` / `pm.applyPlan` 的 RPC `timeoutMs` 统一夹紧到 Orca Host 上限 **120 秒**，绝不向宿主传递超限值。
 - **拒绝名单**：记忆卡片与预览建议上的「忽略并拒绝」会保存标题/摘要指纹，离线提炼时强过滤，防止换个说法又被重新提炼回来。
 - **本地 Git 历史与安全回滚**：每个项目目录懒初始化独立仓库，配置局部 `user.name`/`user.email`（不依赖全局 git config）；每次保存、删除、离线提炼后自动提交。支持查看提交与 Diff，并通过恢复文件内容产生一条新的回滚提交——绝不使用 `git reset --hard` 丢失历史。
-- **内置硬性护栏**：写入前拦截常见凭据（`sk-...`、`ghp_...`、`AKIA...`、`Bearer ...`、私钥头等）；中文安全 slug（模型 `add` 需提供语义化英文 kebab-case slug；纯中文标题回退 `topic-<8位hash>`，中英混合标题若 ASCII 主干 ≤ 8 字符则自动拼接 `<主干>-<6位hash>`，撞名自动避让）；50 条与 3072 字节上限；`temp` 到期自动清理；原子写文件。
+- **内置硬性护栏**：写入前拦截常见凭据（`sk-...`、`ghp_...`、`AKIA...`、`Bearer ...`、私钥头等）；中文安全 slug（模型 `add` 需提供语义化英文 kebab-case slug；纯中文标题回退 `topic-<8位hash>`，中英混合标题若 ASCII 主干 ≤ 8 字符则自动拼接 `<主干>-<6位hash>`，撞名自动避让）；可配置记忆上限（默认不限，80 条起软提醒）与 3072 字节上限；`temp` 到期自动清理；原子写文件。
 - **感知休眠的定时调度**：支持 `daily` / `every-2-days` / `weekly`、本地时区 `HH:MM`、`weekday`（0~6），以及 Mac 休眠醒来后的 `catch-up` / `skip` 策略；插件停用时彻底清理定时器。
 - **准实时防抖整理（可选，0-Token 轻探针）**：全局或单项目可开启 `realtime`，配置新增条数阈值（`minItems`，默认 3）、空闲静默分钟（`idleMinutes`，默认 20）与冷却分钟（`cooldownMinutes`，默认 30）。后台每 2 分钟只读统计一次新增条数（0 Token，绝不调模型），仅在攒够阈值或空闲满足时触发；未达条件的安静探针绝不向 `runs.json` 写入 `skipped` 刷屏，真正触发时记为 `debounce`，并继续受项目级互斥锁保护。
 - **`pmem` 关键词检索**：`pmem.mjs search --project <path> --query "<关键词>"` 按标题/slug/摘要/Why/How/正文权重打分排序，支持中英文大小写不敏感多词检索，输出含命中词的精简摘录（或 `--json` 结构化结果），并同步写入生成的提示词块指引。
 - **全局运行记录与消耗账单**：每次整理（手动、预览、定时、休眠补跑、准实时 `debounce`、0-Token 跳过或失败）都会向 `<root>/runs.json` 追加一条 `GlobalRunRecord`（保留最近 200 条、按时间倒序），记录触发源、状态、耗时、采集条数、HTTP 精确 Token（CLI 无法统计时为 `null`）、变更计数、commit、摘要，以及存量巡检时的可选 `auditExisting` 标记。**记录** 视图汇总真实调用次数、0-Token 跳过、Token 消耗、平均耗时/失败、按项目消耗分布、含下次预计时间的调度态势与可筛选的异步流水；`pm.applyPlan` 落盘不会重复记一次模型调用。
-- **原生 Orca HTML 面板（项目视角与全局视角清晰分层）**：Linear / Raycast 风格的精致自定义面板（`panel/index.html`、`panel/panel.css`、`panel/panel.js` 与纯视图模型 `panel/model.mjs`，并由 `src/panel-model.test.ts` 覆盖），通过明暗双主题 Token 适配 320–360px 窄侧栏。主界面 100% 当前项目视角：Sticky 顶栏含 `+`、**记录**、**全局** 与刷新操作；纯净项目下拉；状态行显示记忆条数 + 继承全局/本项目/仅手动摘要与「定时整理」开关；分段胶囊为 **记忆 / 整理 / 本项目**（English: Notes / Sync / Project）三个纯项目 Tab。记忆页保留可展开 Why/How 卡片、内联编辑与删除/拒绝；整理页保留 Dry Run 审阅勾选卡、紧凑的「巡检存量（预览）」按钮、Sticky「应用已选落盘」（不重复调模型）、全局记录快捷入口与红绿 Diff/内联回滚；本项目页只放当前项目级覆写（模型、定时频率、提炼规则）、拒绝名单与过期清理。**记录** 与 **全局** 为物理隔离的独立视图，彻底隐藏项目下拉与项目 Tab：记录页展示时间范围、含下次预计的调度态势、2×2 指标卡、按项目消耗分布、项目/触发源筛选（含 **准实时**）与异步流水时间线；全局默认设置页编辑执行引擎（OpenAI 兼容接口探测/模型/脱敏 API Key，或本机已安装 Agent CLI 且无 Claude）、「模型超时（秒）」输入（30–300，默认 120）、全局定时调度（含下次预计）、全局默认提炼规则与界面语言（自动 / 简体中文 / English）。全局与本项目的定时调度卡片均内置「准实时防抖整理」子区块：开关、新增条数阈值、空闲静默分钟、冷却分钟与自然语言摘要（如 `准实时已开：满 3 条或空闲 20 分钟触发（冷却 30 分钟）`）。界面内置简体中文与 English 双语，默认自动跟随 Orca / 系统语言。
+- **原生 Orca HTML 面板（项目视角与全局视角清晰分层）**：Linear / Raycast 风格的精致自定义面板（`panel/index.html`、`panel/panel.css`、`panel/panel.js` 与纯视图模型 `panel/model.mjs`，并由 `src/panel-model.test.ts` 覆盖），通过明暗双主题 Token 适配 320–360px 窄侧栏。主界面 100% 当前项目视角：Sticky 顶栏含 `+`、**记录**、**全局** 与刷新操作；纯净项目下拉；状态行显示记忆条数 + 继承全局/本项目/仅手动摘要与「定时整理」开关；分段胶囊为 **记忆 / 整理 / 本项目**（English: Notes / Sync / Project）三个纯项目 Tab。记忆页保留可展开 Why/How 卡片、内联编辑与删除/拒绝；整理页保留 Dry Run 审阅勾选卡、紧凑的「巡检存量（预览）」按钮、Sticky「应用已选落盘」（不重复调模型）、全局记录快捷入口与红绿 Diff/内联回滚；本项目页只放当前项目级覆写（模型、定时频率、记忆上限、提炼规则）、拒绝名单与过期清理。**记录** 与 **全局** 为物理隔离的独立视图，彻底隐藏项目下拉与项目 Tab：记录页展示时间范围、含下次预计的调度态势、2×2 指标卡、按项目消耗分布、项目/触发源筛选（含 **准实时**）与异步流水时间线；全局默认设置页编辑执行引擎（OpenAI 兼容接口探测/模型/脱敏 API Key，或本机已安装 Agent CLI 且无 Claude）、「模型超时（秒）」输入（30–300，默认 120）、「单项目记忆上限（0 = 不限）」输入、全局定时调度（含下次预计）、全局默认提炼规则与界面语言（自动 / 简体中文 / English）。全局与本项目的定时调度卡片均内置「准实时防抖整理」子区块：开关、新增条数阈值、空闲静默分钟、冷却分钟与自然语言摘要（如 `准实时已开：满 3 条或空闲 20 分钟触发（冷却 30 分钟）`）。界面内置简体中文与 English 双语，默认自动跟随 Orca / 系统语言。
 
 ## 截图画廊
 
@@ -160,14 +160,14 @@ node ~/.orca/project-memory/bin/pmem.mjs sweep --project /path/to/repo
 
 ```
 ~/.orca/project-memory/
-├── config.json                 # 全局规则、执行器、调度配置（绝不放 API Key）
+├── config.json                 # 全局规则、执行器、调度与记忆上限配置（绝不放 API Key）
 ├── secrets.json                # 可选 API Key，权限 0600
 ├── runs.json                   # 全局异步运行记录（最近 200 条，按时间倒序）
 ├── bin/pmem.mjs                # 同步的轻量 CLI 助手
 └── <projectId>/                # <safe-ascii-name>-<sha256(repoPath)[0:8]>
     ├── .git/                   # 独立本地历史，局部 user 配置
     ├── project.json            # 项目元信息、启用开关、单项目覆盖
-    ├── MEMORY.md               # 自动生成的索引（≤50 条）
+    ├── MEMORY.md               # 自动生成的精简索引
     ├── rejected.json           # 拒绝名单（标题/摘要指纹）
     ├── watermark.json          # 已处理 ID（保留最近 500）+ 最近 20 次运行记录
     └── topics/<slug>.md        # 单主题笔记
@@ -185,7 +185,7 @@ node ~/.orca/project-memory/bin/pmem.mjs sweep --project /path/to/repo
 
 ### 硬性限制
 
-- 每项目最多 **50 条活跃**笔记。
+- **默认不设活跃记忆硬上限**：可在全局 `config.json` 或单项目 `project.json` 配置 `maxNotes`（`0` 表示不限，正整数范围 20–1000）。设为不限或远大于 80 时，活跃达到 80 条后仅显示不阻塞的软提醒；可运行存量巡检合并去重。
 - 单篇渲染后最多 **3072 UTF-8 字节**，超限会明确报错拒绝。
 - 写入前拦截明显凭据（`sk-...`、`ghp_...`、`gho_...`、`AKIA...`、`Bearer ...`、`-----BEGIN ... PRIVATE KEY-----` 等），错误信息绝不回显密钥原文。
 - 模型 `add` 提供语义化英文 kebab-case slug；本地兜底：纯中文标题生成 `topic-<8位sha256>`，中英混合标题若 ASCII 主干 ≤ 8 字符自动拼接 `-<6位sha256>`，撞名自动追加 `-2`、`-3`……
@@ -193,7 +193,7 @@ node ~/.orca/project-memory/bin/pmem.mjs sweep --project /path/to/repo
 
 ## 权限与隐私说明
 
-- **申请的权限**：仅 `storage:own`（插件自身的 `~/.orca/project-memory/` 目录）与 `workspace:read`（列出已注册 Orca 项目及其名称/路径，用于按项目隔离记忆）；不启动任何 MCP 服务或网络服务。
+- **申请的权限**：仅 `storage:own`（插件自身的 `~/.orca/project-memory/` 目录）与 `workspace:read`（列出已注册 Orca 项目及其名称/路径，用于按项目隔离记忆，并接收启动/切换工作区时的轻量 `workspace.changed` 唤醒事件）；不启动任何 MCP 服务或网络服务。
 - **本地 SQLite 只读访问**：为采集最近工作，Worker 会通过 Node 内置 `node:sqlite` 的 `DatabaseSync(..., { readOnly: true })` 严格只读打开 Orca 的两个本地数据库——`orchestration.db`（已完成任务与 `worker_done` 结论）与 `agent-session-domain.db`（配对的所有者拍板与项目/Bot 对话）。之所以直接读取，是因为 Orca 目前暂无公开的 Host API 暴露这部分数据；待官方公开任务与对话历史的 Host API 后，采集器将迁移至公开 API 并移除直接数据库读取。
 - **本地子进程清单**：插件只会启动以下本地子进程，均带 `windowsHide: true`，除不携带不可信参数的已验证 Windows `.cmd`/`.bat` 包装脚本外不经过 shell：
   - `git`：在 `~/.orca/project-memory/<projectId>/` 内维护单项目记忆版本历史与无损回滚提交（绝不使用 `git reset --hard`）。
@@ -214,7 +214,7 @@ Worker 每 60 秒轮询一次，调度默认关闭。可配置周期（`daily` /
 - `catch-up`：Mac 休眠醒来后补跑一次，即使错过原定时间点。
 - `skip`：错过时间点（超过 15 分钟宽限窗口）后跳过本次，等待下一个周期。
 
-调度仅处理已存储且 `enabled` 的项目，按顺序依次执行；`project.json` 中的单项目调度覆盖或模型覆盖仍可进一步细化或关闭。插件 `deactivate` 时会清理所有定时器。
+调度仅处理已存储且 `enabled` 的项目，按顺序依次执行；`project.json` 中的单项目调度覆盖、模型覆盖或记忆上限覆盖仍可进一步细化或关闭。插件 `deactivate` 时会清理所有定时器。Orca 启动或切换工作区时，声明的 `workspace.changed` 事件会唤醒 Worker，确保重启后 60 秒定时器（含定时巡检补跑与准实时防抖）继续运行。
 
 ### 存量记忆健康巡检
 

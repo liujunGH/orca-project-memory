@@ -10,7 +10,10 @@ import { execFileSync } from 'node:child_process'
 
 const CATEGORIES = ['reference', 'convention', 'temp']
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
-const MAX_ACTIVE_NOTES = 50
+const DEFAULT_MAX_NOTES = 0
+const MIN_MAX_NOTES = 20
+const MAX_MAX_NOTES = 1000
+const MAX_INDEX_ENTRIES = 50
 const MAX_NOTE_BYTES = 3072
 const MAX_HISTORY = 3
 const INDEX_START =
@@ -348,6 +351,30 @@ function findStoredProjectByGitCommonDir(rootDir, targetPath) {
   return findStoredProjectForPath(rootDir, mainRepoPath)
 }
 
+function normalizeMaxNotes(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return DEFAULT_MAX_NOTES
+  return Math.min(MAX_MAX_NOTES, Math.max(MIN_MAX_NOTES, Math.trunc(value)))
+}
+
+function readRootConfig(rootDir) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(rootDir, 'config.json'), 'utf8'))
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+  } catch {}
+  return {}
+}
+
+function resolveEffectiveMaxNotes(project) {
+  const meta = readProjectMeta(project.dir)
+  if (meta && typeof meta === 'object') {
+    const override = meta.maxNotes
+    if (typeof override === 'number' && Number.isFinite(override) && override >= 0) {
+      return normalizeMaxNotes(override)
+    }
+  }
+  return normalizeMaxNotes(readRootConfig(project.root).maxNotes)
+}
+
 function resolveProject(flags) {
   const root = resolveRoot(flags.root)
   if (flags.project !== undefined) {
@@ -540,7 +567,7 @@ function renderIndex(notes) {
     if (a.slug !== b.slug) return a.slug < b.slug ? -1 : 1
     return 0
   })
-  const limited = sortable.slice(0, MAX_ACTIVE_NOTES)
+  const limited = sortable.slice(0, MAX_INDEX_ENTRIES)
 
   const lines = [INDEX_START, '', '# Project Memory Index', '']
   if (limited.length === 0) {
@@ -629,6 +656,7 @@ function defaultProjectMeta(projectPath, projectId, nowIso) {
     rulesOverride: null,
     scheduleOverride: null,
     modelOverride: null,
+    maxNotes: null,
     lastConsolidatedAt: null
   }
 }
@@ -1006,11 +1034,14 @@ function cmdSave(flags) {
   }
 
   if (created) {
-    const activeCount = existingNotes.filter((n) => !isExpiredNote(n, nowMs)).length
-    if (activeCount >= MAX_ACTIVE_NOTES) {
-      fail(
-        `note limit reached: ${MAX_ACTIVE_NOTES} active memories (delete or expire one before saving a new memory)`
-      )
+    const maxNotes = resolveEffectiveMaxNotes(project)
+    if (maxNotes > 0) {
+      const activeCount = existingNotes.filter((n) => !isExpiredNote(n, nowMs)).length
+      if (activeCount >= maxNotes) {
+        fail(
+          `note limit reached: ${maxNotes} active memories (delete or expire one before saving a new memory)`
+        )
+      }
     }
   }
 

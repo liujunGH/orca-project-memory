@@ -6,16 +6,20 @@
 import {
   CATEGORIES,
   CATEGORY_FILTERS,
+  DEFAULT_MAX_NOTES,
   FREQUENCIES,
   LANGUAGE_SETTINGS,
+  MAX_MAX_NOTES,
   MISSED_POLICIES,
   RUN_RANGES,
   RUN_TRIGGERS,
   TABS,
   VIEWS,
   WEEKDAYS,
+  SOFT_NOTE_REMINDER_THRESHOLD,
   actionLabel,
   buildApplyContext,
+  buildMaxNotesOverridePatch,
   buildModelOverridePatch,
   buildProjectUsageRows,
   buildRunsQuery,
@@ -27,6 +31,7 @@ import {
   consolidationJobError,
   consolidationJobResult,
   consolidationPollDelayMs,
+  createMaxNotesOverrideDraft,
   createModelOverrideDraft,
   createScheduleOverrideDraft,
   describeGlobalScheduleStatus,
@@ -59,9 +64,13 @@ import {
   missedPolicyLabel,
   modeLabel,
   modelsForAgent,
+  normalizeMaxNotesValue,
   normalizeRealtimeSchedule,
+  noteLimitStatus,
   parseDiffLines,
+  parseMaxNotesInput,
   planStatusLabel,
+  projectMaxNotesCurrentText,
   projectModelCurrentText,
   projectOptionLabel,
   projectRulesCurrentText,
@@ -165,6 +174,9 @@ const state = {
   scheduleEditing: false,
   scheduleSaving: false,
   scheduleDraft: null,
+  maxNotesEditing: false,
+  maxNotesSaving: false,
+  maxNotesDraft: null,
   rulesEditing: false,
   rulesDraft: '',
   rulesDirty: false,
@@ -809,6 +821,9 @@ function resetOverrideEditingState() {
   state.scheduleEditing = false
   state.scheduleSaving = false
   state.scheduleDraft = null
+  state.maxNotesEditing = false
+  state.maxNotesSaving = false
+  state.maxNotesDraft = null
   state.rulesEditing = false
   state.rulesDraft = ''
   state.rulesDirty = false
@@ -853,6 +868,11 @@ function globalScheduleConfig() {
   return schedule && typeof schedule === 'object' ? schedule : {}
 }
 
+function globalMaxNotesConfig() {
+  const value = state.overview && state.overview.config ? state.overview.config.maxNotes : null
+  return normalizeMaxNotesValue(value)
+}
+
 function modelOverrideActive(detail) {
   if (!detail || typeof detail !== 'object') return false
   const effective = detail.effective && typeof detail.effective === 'object' ? detail.effective : null
@@ -874,6 +894,14 @@ function rulesOverrideActive(detail) {
   if (effective && effective.rules && effective.rules.hasOverride === true) return true
   const raw = detail.project ? detail.project.rulesOverride : null
   return Boolean(typeof raw === 'string' && raw.trim())
+}
+
+function maxNotesOverrideActive(detail) {
+  if (!detail || typeof detail !== 'object') return false
+  const effective = detail.effective && typeof detail.effective === 'object' ? detail.effective : null
+  if (effective && effective.limits && effective.limits.inherited === false) return true
+  const raw = detail.project ? detail.project.maxNotes : null
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
 }
 
 function effectiveModelSummary(detail) {
@@ -939,6 +967,28 @@ function effectiveRulesSummary(detail) {
   return { inherited: !hasOverride, hasOverride }
 }
 
+function effectiveLimitsSummary(detail) {
+  const effective = detail && detail.effective && typeof detail.effective === 'object' ? detail.effective : null
+  const raw = detail && detail.project ? detail.project.maxNotes : null
+  const hasOverride = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
+  if (effective && effective.limits && typeof effective.limits === 'object') {
+    const source = effective.limits
+    return {
+      inherited: typeof source.inherited === 'boolean' ? source.inherited : !hasOverride,
+      maxNotes: normalizeMaxNotesValue(source.maxNotes),
+      softWarningThreshold:
+        typeof source.softWarningThreshold === 'number' && Number.isFinite(source.softWarningThreshold)
+          ? source.softWarningThreshold
+          : SOFT_NOTE_REMINDER_THRESHOLD
+    }
+  }
+  return {
+    inherited: !hasOverride,
+    maxNotes: normalizeMaxNotesValue(hasOverride ? raw : globalMaxNotesConfig()),
+    softWarningThreshold: SOFT_NOTE_REMINDER_THRESHOLD
+  }
+}
+
 function mergeDetailEffective(detail, patch) {
   if (!detail || typeof detail !== 'object') return detail
   const current = detail.effective && typeof detail.effective === 'object' ? detail.effective : {}
@@ -956,6 +1006,8 @@ function syncOverrideDraftsFromDetail(detail, { force = false } = {}) {
     state.modelDraft = null
     state.scheduleEditing = false
     state.scheduleDraft = null
+    state.maxNotesEditing = false
+    state.maxNotesDraft = null
     state.rulesEditing = false
     state.rulesDirty = false
     state.rulesProjectId = pid
@@ -971,6 +1023,12 @@ function syncOverrideDraftsFromDetail(detail, { force = false } = {}) {
     const override = detail.project ? detail.project.scheduleOverride : null
     state.scheduleDraft = scheduleOverrideHasValues(override)
       ? createScheduleOverrideDraft(globalScheduleConfig(), override ?? null)
+      : null
+  }
+  if (!state.maxNotesEditing) {
+    const override = typeof detail.project?.maxNotes === 'number' ? detail.project.maxNotes : null
+    state.maxNotesDraft = maxNotesOverrideActive(detail)
+      ? createMaxNotesOverrideDraft(globalMaxNotesConfig(), override)
       : null
   }
   if (!state.rulesEditing) {
@@ -1500,15 +1558,44 @@ function goBackToProject() {
 // Memories tab
 // ---------------------------------------------------------------------------------------------
 
+function buildNoteLimitNotice(detail) {
+  if (!detail || typeof detail !== 'object') return null
+  let status = null
+  if (detail.noteLimit && typeof detail.noteLimit === 'object') {
+    const raw = detail.noteLimit
+    status = {
+      activeCount:
+        typeof raw.activeCount === 'number' && Number.isFinite(raw.activeCount)
+          ? Math.max(0, Math.floor(raw.activeCount))
+          : 0,
+      softWarning: raw.softWarning === true
+    }
+  } else {
+    const notes = Array.isArray(detail.notes) ? detail.notes : []
+    const activeCount = notes.filter((note) => note && !note.expired).length
+    const limits = effectiveLimitsSummary(detail)
+    const computed = noteLimitStatus(activeCount, limits.maxNotes)
+    status = { activeCount: computed.noteCount, softWarning: computed.softWarning }
+  }
+  if (!status.softWarning) return null
+  return el(
+    'div',
+    { class: 'limit-soft-note', role: 'status' },
+    svgIcon('alert'),
+    el('span', { class: 'limit-soft-text' }, t('note.limitSoftWarning', { n: status.activeCount }))
+  )
+}
+
 function renderMemoriesTab() {
   const host = $id('tab-memories')
   if (!host) return
   const toolbar = buildNotesToolbar()
   const pills = buildCategoryPills()
+  const limitNotice = buildNoteLimitNotice(currentDetail())
   const editorNode =
     state.editor && state.selectedProjectId && currentDetail() ? buildNoteEditor() : null
   const content = el('div', { id: 'notes-content' }, ...buildNotesContentNodes())
-  host.replaceChildren(...[toolbar, pills, editorNode, content].filter(Boolean))
+  host.replaceChildren(...[toolbar, pills, limitNotice, editorNode, content].filter(Boolean))
 }
 
 function buildNotesToolbar() {
@@ -3522,6 +3609,7 @@ function renderProjectTab() {
     el('p', { class: 'project-sources' }, projectSourcesText(state.locale, detail.linkedBots)),
     buildModelOverrideCard(detail),
     buildScheduleOverrideCard(detail),
+    buildMaxNotesOverrideCard(detail),
     buildRulesOverrideCard(detail),
     buildProjectRejectedCard(detail)
   )
@@ -4291,6 +4379,198 @@ function cancelScheduleOverrideEdit() {
   } else {
     state.scheduleEditing = false
     state.scheduleDraft = null
+  }
+  renderPreservingFocus()
+}
+
+function buildMaxNotesOverrideCard(detail) {
+  const overrideActive = maxNotesOverrideActive(detail)
+  const checked = overrideActive || state.maxNotesEditing
+  const saving = state.maxNotesSaving
+  const statusText = projectMaxNotesCurrentText(state.locale, effectiveLimitsSummary(detail))
+  let draft = state.maxNotesDraft
+  if (!draft) {
+    draft = createMaxNotesOverrideDraft(
+      globalMaxNotesConfig(),
+      detail.project && typeof detail.project.maxNotes === 'number' ? detail.project.maxNotes : null
+    )
+    if (checked) state.maxNotesDraft = draft
+  }
+  const toggle = buildOverrideToggle('project-max-notes-toggle', checked, saving, (next) => {
+    void onMaxNotesOverrideToggle(next)
+  })
+  const children = [
+    buildOverrideHead(t('project.maxNotesCard'), toggle),
+    el('p', { class: 'card-desc' }, t('project.maxNotesDesc')),
+    el('div', { class: 'override-status' }, statusText)
+  ]
+  if (checked) children.push(buildMaxNotesOverrideBody(draft, saving))
+  return el(
+    'section',
+    { class: 'card override-card', 'aria-label': t('project.maxNotesCard') },
+    ...children
+  )
+}
+
+function buildMaxNotesOverrideBody(draft, saving) {
+  return el(
+    'div',
+    { class: 'override-body' },
+    el(
+      'div',
+      { class: 'field' },
+      el('label', { class: 'field-label', for: 'project-max-notes' }, t('settings.maxNotesLabel')),
+      el('input', {
+        id: 'project-max-notes',
+        class: 'input',
+        type: 'number',
+        min: '0',
+        max: String(MAX_MAX_NOTES),
+        step: '1',
+        inputmode: 'numeric',
+        value: draft && draft.value !== undefined ? String(draft.value) : '0',
+        placeholder: '0',
+        disabled: saving,
+        onchange: (event) => onMaxNotesDraftChange(event.currentTarget.value)
+      }),
+      el('p', { class: 'field-help' }, t('settings.maxNotesHelp'))
+    ),
+    el(
+      'div',
+      { class: 'override-actions' },
+      el(
+        'button',
+        {
+          type: 'button',
+          id: 'btn-project-max-notes-save',
+          class: 'btn outline sm',
+          disabled: saving,
+          onclick: () => void saveProjectMaxNotesOverride()
+        },
+        saving ? spinnerEl() : svgIcon('check'),
+        saving ? t('common.saving') : t('common.save')
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          id: 'btn-project-max-notes-cancel',
+          class: 'btn ghost sm',
+          disabled: saving,
+          onclick: cancelMaxNotesOverrideEdit
+        },
+        t('common.cancel')
+      )
+    )
+  )
+}
+
+function ensureMaxNotesDraft(detail) {
+  if (!state.maxNotesDraft) {
+    state.maxNotesDraft = createMaxNotesOverrideDraft(
+      globalMaxNotesConfig(),
+      detail && detail.project && typeof detail.project.maxNotes === 'number'
+        ? detail.project.maxNotes
+        : null
+    )
+  }
+  return state.maxNotesDraft
+}
+
+function onMaxNotesDraftChange(rawValue) {
+  const detail = currentDetail()
+  const draft = ensureMaxNotesDraft(detail)
+  clearMessages()
+  state.maxNotesEditing = true
+  state.maxNotesDraft = {
+    ...draft,
+    value: typeof rawValue === 'string' ? rawValue.trim() : String(rawValue ?? '')
+  }
+}
+
+async function onMaxNotesOverrideToggle(checked) {
+  const projectId = state.selectedProjectId
+  const detail = currentDetail()
+  if (!projectId || !detail || state.maxNotesSaving) {
+    renderPreservingFocus()
+    return
+  }
+  clearMessages()
+  if (checked) {
+    ensureMaxNotesDraft(detail)
+    state.maxNotesEditing = true
+    renderPreservingFocus()
+    return
+  }
+  if (!maxNotesOverrideActive(detail)) {
+    state.maxNotesEditing = false
+    state.maxNotesDraft = null
+    renderPreservingFocus()
+    return
+  }
+  state.maxNotesSaving = true
+  renderPreservingFocus()
+  try {
+    const response = await withMutation(() =>
+      req('pm.saveProjectSettings', { ...projectRef(projectId), patch: { maxNotes: null } })
+    )
+    if (state.selectedProjectId !== projectId) return
+    if (response) absorbDetail(response)
+    state.maxNotesEditing = false
+    state.maxNotesDraft = null
+    showToast(t('notice.projectMaxNotesCleared'))
+    await refreshOverviewSnapshot()
+  } catch {
+    // req already displayed the error banner; keep the persisted override.
+  } finally {
+    state.maxNotesSaving = false
+    if (state.selectedProjectId === projectId) renderPreservingFocus()
+  }
+}
+
+async function saveProjectMaxNotesOverride() {
+  const projectId = state.selectedProjectId
+  const detail = currentDetail()
+  if (!projectId || !detail || state.maxNotesSaving) return
+  const draft = ensureMaxNotesDraft(detail)
+  const value = buildMaxNotesOverridePatch(draft, true)
+  if (value === null) {
+    showError(t('settings.maxNotesError'))
+    return
+  }
+  clearMessages()
+  state.maxNotesSaving = true
+  renderPreservingFocus()
+  try {
+    const response = await withMutation(() =>
+      req('pm.saveProjectSettings', { ...projectRef(projectId), patch: { maxNotes: value } })
+    )
+    if (state.selectedProjectId !== projectId) return
+    if (response) absorbDetail(response)
+    state.maxNotesEditing = false
+    state.maxNotesDraft = null
+    showToast(t('notice.projectMaxNotesSaved'))
+    await refreshOverviewSnapshot()
+  } catch {
+    // Keep the draft so the user can retry.
+  } finally {
+    state.maxNotesSaving = false
+    if (state.selectedProjectId === projectId) renderPreservingFocus()
+  }
+}
+
+function cancelMaxNotesOverrideEdit() {
+  const detail = currentDetail()
+  if (!detail || state.maxNotesSaving) return
+  if (maxNotesOverrideActive(detail)) {
+    state.maxNotesDraft = createMaxNotesOverrideDraft(
+      globalMaxNotesConfig(),
+      typeof detail.project?.maxNotes === 'number' ? detail.project.maxNotes : null
+    )
+    state.maxNotesEditing = false
+  } else {
+    state.maxNotesEditing = false
+    state.maxNotesDraft = null
   }
   renderPreservingFocus()
 }
@@ -5090,6 +5370,7 @@ function renderGlobalSettingsView() {
   host.replaceChildren(
     el('p', { class: 'scope-note global-scope-note' }, t('global.intro')),
     buildExecutionCard(),
+    buildLimitsCard(),
     buildScheduleCard(),
     buildGlobalRulesCard(),
     buildLanguageCard()
@@ -5167,6 +5448,34 @@ function buildExecutionCard() {
     seg,
     timeoutField,
     mode === 'agent-cli' ? buildAgentBody() : buildHttpBody()
+  )
+}
+
+function buildLimitsCard() {
+  const settings = state.settings
+  const field = el(
+    'div',
+    { class: 'field' },
+    el('label', { class: 'field-label', for: 'settings-max-notes' }, t('settings.maxNotesLabel')),
+    el('input', {
+      id: 'settings-max-notes',
+      class: 'input',
+      type: 'number',
+      min: '0',
+      max: String(MAX_MAX_NOTES),
+      step: '1',
+      inputmode: 'numeric',
+      value: String(settings.maxNotes ?? String(DEFAULT_MAX_NOTES)),
+      placeholder: '0',
+      onchange: (event) => onSettingsMaxNotesChange(event.currentTarget.value)
+    }),
+    el('p', { class: 'field-help' }, t('settings.maxNotesHelp'))
+  )
+  return el(
+    'section',
+    { class: 'card settings-group', 'aria-label': t('global.limitsHeading') },
+    el('h2', { class: 'group-title' }, t('global.limitsHeading')),
+    field
   )
 }
 
@@ -5713,6 +6022,22 @@ function onSettingsTimeoutSecondsChange(rawValue) {
     return
   }
   state.settings.timeoutMs = String(ms)
+  state.settingsDirty = true
+  renderPreservingFocus()
+  void persistSettings()
+}
+
+function onSettingsMaxNotesChange(rawValue) {
+  if (!state.settings) return
+  clearMessages()
+  const parsed = parseMaxNotesInput(rawValue)
+  if (parsed === null) {
+    showError(t('settings.maxNotesError'))
+    const input = $id('settings-max-notes')
+    if (input) input.value = String(state.settings.maxNotes ?? String(DEFAULT_MAX_NOTES))
+    return
+  }
+  state.settings.maxNotes = String(parsed)
   state.settingsDirty = true
   renderPreservingFocus()
   void persistSettings()

@@ -31,6 +31,10 @@ export const LEGACY_DEFAULT_TIMEOUT_MS = 60000
 export const SETTINGS_TIMEOUT_MIN_SECONDS = 30
 export const SETTINGS_TIMEOUT_MAX_SECONDS = 300
 export const SETTINGS_TIMEOUT_DEFAULT_SECONDS = 120
+export const DEFAULT_MAX_NOTES = 0
+export const MIN_MAX_NOTES = 20
+export const MAX_MAX_NOTES = 1000
+export const SOFT_NOTE_REMINDER_THRESHOLD = 80
 
 // ---------------------------------------------------------------------------------------------
 // Dictionaries
@@ -143,6 +147,9 @@ const EN = {
   'note.editTitle': 'Edit memory',
   'note.editTitleWithSlug': 'Edit memory · {slug}',
   'note.slugReadOnly': 'Slug: {slug} (read-only)',
+  'note.limitUnlimited': 'Unlimited',
+  'note.limitSoftWarning':
+    'You currently have {n} memories. Consider running an existing-memory audit to merge duplicates.',
   'note.titleLabel': 'Title',
   'note.titlePlaceholder': 'Short, specific title',
   'note.descriptionLabel': 'Summary',
@@ -328,6 +335,8 @@ const EN = {
   'notice.projectModelCleared': 'Restored global model inheritance.',
   'notice.projectScheduleSaved': 'Project schedule override saved.',
   'notice.projectScheduleCleared': 'Restored global schedule inheritance.',
+  'notice.projectMaxNotesSaved': 'Project memory limit override saved.',
+  'notice.projectMaxNotesCleared': 'Restored global memory limit inheritance.',
   'notice.projectSweepDone': 'Removed {n} expired memories from this project.',
   'notice.rejectedRemoved': 'Removed "{title}" from rejected entries.',
   'notice.settingsSaved': 'Settings saved',
@@ -380,6 +389,11 @@ const EN = {
   'settings.timeoutPlaceholder': '120',
   'settings.timeoutHelp': 'Model request timeout, 30–300 seconds (default 120). Applies to HTTP requests and Agent CLI runs. Background runs support up to 300s; manual panel sync waits at most 120s per RPC.',
   'settings.timeoutError': 'Timeout must be a whole number between 30 and 300 seconds.',
+  'settings.maxNotesLabel': 'Max memories per project (0 = unlimited)',
+  'settings.maxNotesHelp':
+    '0 means no hard limit on active memories. A positive value between 20 and 1000 becomes a hard cap. When unlimited or far above 80, 80+ active memories show a soft reminder only and never block new additions.',
+  'settings.maxNotesError':
+    'Max memories must be 0 (unlimited) or a whole number between 20 and 1000.',
   'settings.openaiCard': 'OpenAI-compatible API',
   'settings.baseUrlLabel': 'Base URL',
   'settings.baseUrlPlaceholder': 'http://127.0.0.1:11434/v1',
@@ -501,6 +515,9 @@ const EN = {
   'project.rulesCard': 'Extraction rules override',
   'project.rulesDesc':
     'Use separate extraction rules for this project; turn off or leave empty to inherit the global default rules.',
+  'project.maxNotesCard': 'Memory limit override',
+  'project.maxNotesDesc':
+    'Set a separate active-memory limit for this project; turn off to inherit the global limit. 0 means unlimited.',
   'project.rejectedCard': 'Rejected entries & maintenance',
   'project.rejectedDesc':
     'Manage memories this project will not recreate, and sweep expired temp memories.',
@@ -576,6 +593,7 @@ const EN = {
   'global.intro': 'These are the global defaults. Projects without an override inherit them.',
   'global.executionHeading': 'Execution engine & default model',
   'global.scheduleHeading': 'Global schedule',
+  'global.limitsHeading': 'Memory limits',
   'global.rulesHeading': 'Global extraction rules',
   'global.languageHeading': 'Language',
   'global.defaultModelLabel': 'Default model',
@@ -701,6 +719,8 @@ const ZH = {
   'note.editTitle': '编辑记忆',
   'note.editTitleWithSlug': '编辑记忆 · {slug}',
   'note.slugReadOnly': '标识：{slug}（只读）',
+  'note.limitUnlimited': '不限',
+  'note.limitSoftWarning': '当前已有 {n} 条记忆，建议定期运行存量巡检合并去重。',
   'note.titleLabel': '标题',
   'note.titlePlaceholder': '简洁、具体的标题',
   'note.descriptionLabel': '一句话摘要',
@@ -880,6 +900,8 @@ const ZH = {
   'notice.projectModelCleared': '已恢复继承全局模型。',
   'notice.projectScheduleSaved': '已保存本项目的定时覆写。',
   'notice.projectScheduleCleared': '已恢复继承全局定时。',
+  'notice.projectMaxNotesSaved': '已保存本项目的记忆上限覆写。',
+  'notice.projectMaxNotesCleared': '已恢复继承全局记忆上限。',
   'notice.projectSweepDone': '已清理本项目 {n} 条过期记忆。',
   'notice.rejectedRemoved': '已将“{title}”移出拒绝名单。',
   'notice.settingsSaved': '设置已保存',
@@ -930,6 +952,10 @@ const ZH = {
   'settings.timeoutPlaceholder': '120',
   'settings.timeoutHelp': '模型请求超时时间，范围 30–300 秒（默认 120 秒），适用于 HTTP 请求与 Agent CLI；后台整理支持最长 300 秒，手动面板同步单次 RPC 最多等待 120 秒。',
   'settings.timeoutError': '模型超时必须是 30 到 300 之间的整数（秒）。',
+  'settings.maxNotesLabel': '单项目记忆上限（0 = 不限）',
+  'settings.maxNotesHelp':
+    '0 表示不设活跃记忆硬上限；填写 20–1000 的正整数会作为硬性上限。设为不限或远大于 80 时，活跃记忆达到 80 条后仅显示不阻塞的软提醒，绝不拦截新增。',
+  'settings.maxNotesError': '单项目记忆上限必须是 0（不限）或 20 到 1000 之间的整数。',
   'settings.openaiCard': 'OpenAI 兼容接口',
   'settings.baseUrlLabel': '接口地址（Base URL）',
   'settings.baseUrlPlaceholder': 'http://127.0.0.1:11434/v1',
@@ -1045,6 +1071,8 @@ const ZH = {
   'project.scheduleDesc': '为本项目单独指定整理周期、时间与休眠策略；关闭即恢复继承全局。',
   'project.rulesCard': '提炼规则覆写',
   'project.rulesDesc': '为本项目单独指定提炼规则；关闭或留空时继承全局默认规则。',
+  'project.maxNotesCard': '记忆上限覆写',
+  'project.maxNotesDesc': '为本项目单独设置活跃记忆上限；关闭即继承全局上限。0 表示不限。',
   'project.rejectedCard': '拒绝名单与维护',
   'project.rejectedDesc': '管理本项目不再生成的记忆，并清理到期的临时记忆。',
   'project.overrideToggle': '自定义覆写',
@@ -1116,6 +1144,7 @@ const ZH = {
   'global.intro': '以下配置为全局默认，对所有未单独覆写的项目生效。',
   'global.executionHeading': '执行引擎与默认模型',
   'global.scheduleHeading': '全局定时调度',
+  'global.limitsHeading': '记忆上限',
   'global.rulesHeading': '全局默认提炼规则',
   'global.languageHeading': '界面语言',
   'global.defaultModelLabel': '默认模型',
@@ -1413,6 +1442,8 @@ const ERROR_EXACT_ZH = {
   'Project id is required.': '需要项目 ID。',
   'scheduleOverride must be an object or null': '定时覆盖必须是对象或 null。',
   'modelOverride must be an object or null': '模型覆盖必须是对象或 null。',
+  'maxNotes must be 0 (unlimited) or an integer between 20 and 1000.':
+    '单项目记忆上限必须是 0（不限）或 20 到 1000 之间的整数。',
   'No applicable plan actions selected.': '请至少选择一条可执行的建议。',
   'Apply plan input is required.': '需要应用计划的参数。',
   'No models found. Check the Base URL or start a local OpenAI-compatible gateway.':
@@ -1530,8 +1561,8 @@ function localizeErrorMessageInner(locale, message, depth) {
   match = /^Note is (\d+) bytes; the limit is 3072 bytes.*$/.exec(trimmed)
   if (match) return `记忆内容为 ${match[1]} 字节，超过 3072 字节上限，请精简后再保存。`
 
-  match = /^This project already has 50 active memories.*$/.exec(trimmed)
-  if (match) return '该项目已有 50 条活跃记忆，请先删除或清理后再保存。'
+  match = /^This project already has (\d+) active memories.*$/.exec(trimmed)
+  if (match) return `该项目已有 ${match[1]} 条活跃记忆，请先删除或清理后再保存。`
 
   match = /^Potential credential detected \((.*?)\).*$/.exec(trimmed)
   if (match) {
@@ -1599,7 +1630,7 @@ const PLAN_REASON_EXACT_ZH = {
   'invalid-expires-at': '过期时间格式无效',
   'secret-detected': '检测到疑似凭据',
   rejected: '已在拒绝名单中',
-  'limit-reached': '已达到 50 条活跃记忆上限',
+  'limit-reached': '已达到活跃记忆上限',
   'note-too-large': '超过 3072 字节上限',
   'not-found': '未找到目标记忆',
   'missing-slug': '缺少目标 slug',
@@ -2520,6 +2551,57 @@ export function timeoutSecondsToMs(value) {
   return parsed * 1000
 }
 
+export function normalizeMaxNotesValue(value) {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value.trim())
+        : Number.NaN
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MAX_NOTES
+  return Math.min(MAX_MAX_NOTES, Math.max(MIN_MAX_NOTES, Math.trunc(parsed)))
+}
+
+export function maxNotesToInputValue(value) {
+  return String(normalizeMaxNotesValue(value))
+}
+
+export function parseMaxNotesInput(value) {
+  let parsed
+  if (typeof value === 'number') parsed = value
+  else if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) parsed = Number(value.trim())
+  else return null
+  if (!Number.isInteger(parsed)) return null
+  if (parsed === 0) return 0
+  if (parsed < MIN_MAX_NOTES || parsed > MAX_MAX_NOTES) return null
+  return parsed
+}
+
+export function maxNotesValueLabel(locale, value) {
+  const normalized = normalizeMaxNotesValue(value)
+  return normalized === 0 ? translate(locale, 'note.limitUnlimited') : String(normalized)
+}
+
+export function noteLimitStatus(noteCount, maxNotes) {
+  const count =
+    typeof noteCount === 'number' && Number.isFinite(noteCount) && noteCount > 0
+      ? Math.floor(noteCount)
+      : 0
+  const limit = normalizeMaxNotesValue(maxNotes)
+  const unlimited = limit === 0
+  const atLimit = !unlimited && count >= limit
+  const softWarning =
+    count >= SOFT_NOTE_REMINDER_THRESHOLD && (unlimited || limit > SOFT_NOTE_REMINDER_THRESHOLD)
+  return {
+    noteCount: count,
+    maxNotes: limit,
+    unlimited,
+    atLimit,
+    softWarning,
+    softWarningThreshold: SOFT_NOTE_REMINDER_THRESHOLD
+  }
+}
+
 export function settingsDraftFromConfig(config) {
   const source = config && typeof config === 'object' ? config : {}
   const execution = source.execution && typeof source.execution === 'object' ? source.execution : {}
@@ -2549,6 +2631,7 @@ export function settingsDraftFromConfig(config) {
     model: stringOrEmpty(execution.model),
     agent: stringOrEmpty(execution.agent),
     timeoutMs,
+    maxNotes: maxNotesToInputValue(source.maxNotes),
     scheduleEnabled: schedule.enabled === true,
     frequency,
     timeOfDay,
@@ -2608,6 +2691,7 @@ export function buildSettingsPayload(draft) {
       agent: typeof source.agent === 'string' ? source.agent.trim() : '',
       timeoutMs
     },
+    maxNotes: normalizeMaxNotesValue(source.maxNotes),
     schedule
   }
 }
@@ -2862,6 +2946,27 @@ export function projectRulesCurrentText(locale, effectiveRules) {
   const source = effectiveRules && typeof effectiveRules === 'object' ? effectiveRules : {}
   const inherited = source.inherited === true || source.hasOverride !== true
   return translate(locale, inherited ? 'project.rulesInherited' : 'project.rulesOverride')
+}
+
+export function projectMaxNotesCurrentText(locale, effectiveLimits) {
+  const source = effectiveLimits && typeof effectiveLimits === 'object' ? effectiveLimits : {}
+  const value = maxNotesValueLabel(locale, source.maxNotes)
+  const key = source.inherited === true ? 'project.currentInherited' : 'project.currentOverride'
+  return translate(locale, key, { value })
+}
+
+export function createMaxNotesOverrideDraft(globalMaxNotes, override) {
+  const hasOverride =
+    typeof override === 'number' && Number.isFinite(override) && override >= 0
+  const value = hasOverride ? override : globalMaxNotes
+  return { value: maxNotesToInputValue(value) }
+}
+
+export function buildMaxNotesOverridePatch(draft, enabled) {
+  if (enabled !== true) return null
+  const raw = draft && typeof draft === 'object' && !Array.isArray(draft) ? draft.value : draft
+  const parsed = parseMaxNotesInput(raw)
+  return parsed === null ? null : parsed
 }
 
 export function projectSourcesText(locale, linkedBots) {

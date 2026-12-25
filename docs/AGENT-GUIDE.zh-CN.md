@@ -21,13 +21,13 @@
 
 ```text
 ~/.orca/project-memory/
-├── config.json                # 全局默认配置（执行引擎、默认调度、全局规则）
+├── config.json                # 全局默认配置（执行引擎、默认调度、记忆上限、全局规则）
 ├── secrets.json               # 脱敏受限存储的 API 密钥（0600，绝不输出或入库）
 ├── runs.json                  # 跨项目全局异步运行与 Token 消耗账单（最近 200 条）
 ├── bin/pmem.mjs               # 零依赖一次性 CLI（用完即退，非 MCP 常驻进程）
 └── <projectId>/               # 按项目隔离（自带独立 .git 版本库）
-    ├── project.json           # 单项目开关与模型/调度/规则覆写
-    ├── MEMORY.md              # 自动生成的精简索引（≤50 条，勿手工编辑）
+    ├── project.json           # 单项目开关与模型/调度/规则/记忆上限覆写
+    ├── MEMORY.md              # 自动生成的精简索引（勿手工编辑）
     ├── topics/<slug>.md       # 单主题笔记（≤3KB，含 Why / How to apply）
     ├── rejected.json          # 拒绝名单（离线整理永不重提）
     └── watermark.json         # 增量采集水位线（被本地 .git 忽略）

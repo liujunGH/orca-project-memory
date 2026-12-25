@@ -44,6 +44,60 @@ export const MAX_TIMEOUT_MS = 300_000
 export const DEFAULT_TIMEOUT_MS = 120_000
 export const LEGACY_DEFAULT_TIMEOUT_MS = 60_000
 
+export const DEFAULT_MAX_NOTES = 0
+export const MIN_MAX_NOTES = 20
+export const MAX_MAX_NOTES = 1000
+export const SOFT_NOTE_REMINDER_THRESHOLD = 80
+
+export function isValidMaxNotes(value: unknown): value is number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) return false
+  return value === 0 || (value >= MIN_MAX_NOTES && value <= MAX_MAX_NOTES)
+}
+
+export function normalizeMaxNotes(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return DEFAULT_MAX_NOTES
+  return Math.min(MAX_MAX_NOTES, Math.max(MIN_MAX_NOTES, Math.trunc(value)))
+}
+
+export function resolveEffectiveMaxNotes(
+  globalMaxNotes: unknown,
+  projectMaxNotes: unknown
+): number {
+  if (typeof projectMaxNotes === 'number' && Number.isFinite(projectMaxNotes) && projectMaxNotes >= 0) {
+    return normalizeMaxNotes(projectMaxNotes)
+  }
+  return normalizeMaxNotes(globalMaxNotes)
+}
+
+export interface NoteLimitSummary {
+  activeCount: number
+  maxNotes: number
+  unlimited: boolean
+  atLimit: boolean
+  softWarning: boolean
+  softWarningThreshold: number
+}
+
+export function evaluateNoteLimit(activeCount: unknown, maxNotes: unknown): NoteLimitSummary {
+  const count =
+    typeof activeCount === 'number' && Number.isFinite(activeCount) && activeCount > 0
+      ? Math.floor(activeCount)
+      : 0
+  const limit = normalizeMaxNotes(maxNotes)
+  const unlimited = limit === 0
+  const atLimit = !unlimited && count >= limit
+  const softWarning =
+    count >= SOFT_NOTE_REMINDER_THRESHOLD && (unlimited || limit > SOFT_NOTE_REMINDER_THRESHOLD)
+  return {
+    activeCount: count,
+    maxNotes: limit,
+    unlimited,
+    atLimit,
+    softWarning,
+    softWarningThreshold: SOFT_NOTE_REMINDER_THRESHOLD
+  }
+}
+
 export function clampTimeoutMs(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return DEFAULT_TIMEOUT_MS
   return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.round(value)))
@@ -73,6 +127,8 @@ export interface GlobalConfig {
   execution: ExecutionConfig
   schedule: ScheduleConfig
   collector: CollectorConfig
+  /** Max active notes per project; 0 means no hard cap (default 0). */
+  maxNotes: number
   /** Explicit opt-in for automatic hard deletes during scheduled/catch-up audits (default false). */
   auditAutoDelete?: boolean
   updatedAt: string
@@ -106,6 +162,8 @@ export interface ProjectMeta {
   rulesOverride: string | null
   scheduleOverride: ProjectScheduleOverride | null
   modelOverride: ProjectModelOverride | null
+  /** Project active-note limit override; null inherits the global maxNotes, 0 means unlimited. */
+  maxNotes: number | null
   lastConsolidatedAt?: string | null
 }
 
@@ -258,10 +316,17 @@ export interface EffectiveRulesSummary {
   hasOverride: boolean
 }
 
+export interface EffectiveLimitsSummary {
+  inherited: boolean
+  maxNotes: number
+  softWarningThreshold: number
+}
+
 export interface ProjectEffectiveSummary {
   model: EffectiveModelSummary
   schedule: EffectiveScheduleSummary
   rules: EffectiveRulesSummary
+  limits: EffectiveLimitsSummary
 }
 
 export interface RunRecord {
@@ -436,6 +501,7 @@ export interface ClientConfig {
   globalRules: string
   hasApiKey: boolean
   apiKeyMasked: string
+  maxNotes: number
   root: string
   cliPath: string
 }
@@ -470,6 +536,7 @@ export interface ProjectSummary {
   hasRulesOverride: boolean
   hasScheduleOverride: boolean
   hasModelOverride: boolean
+  hasMaxNotesOverride: boolean
   lastConsolidatedAt: string | null
   source: 'orca' | 'stored' | 'both'
   /** Effective model / schedule / rules for this project (inherited or overridden). */
@@ -502,8 +569,10 @@ export interface ProjectDetailResponse {
   consolidating: boolean
   effectiveRules: string
   cliPath: string
-  /** Effective model / schedule / rules for this project (inherited or overridden). */
+  /** Effective model / schedule / rules / limits for this project (inherited or overridden). */
   effective: ProjectEffectiveSummary
+  /** Non-blocking soft reminder and hard-limit state for this project's active notes. */
+  noteLimit: NoteLimitSummary
   /** Orca Bots automatically linked to this project as owner-decision sources. */
   linkedBots: LinkedBotSummary[]
 }
@@ -526,6 +595,7 @@ export interface GlobalSettingsInput {
   execution?: Partial<ExecutionConfig>
   schedule?: Partial<ScheduleConfig>
   apiKey?: string | null
+  maxNotes?: number
   auditAutoDelete?: boolean
 }
 
@@ -534,6 +604,7 @@ export interface ProjectSettingsInput {
   rulesOverride?: string | null
   scheduleOverride?: ProjectScheduleOverride | null
   modelOverride?: ProjectModelOverride | null
+  maxNotes?: number | null
 }
 
 export interface ProbeModelsResponse {

@@ -21,13 +21,13 @@ Default root: `~/.orca/project-memory/` (override with `ORCA_PROJECT_MEMORY_HOME
 
 ```text
 ~/.orca/project-memory/
-├── config.json                # Global defaults (execution engine, schedule, global rules)
+├── config.json                # Global defaults (execution engine, schedule, max notes, global rules)
 ├── secrets.json               # Restricted API key store (0600; never log or commit)
 ├── runs.json                  # Cross-project async run & token ledger (latest 200 entries)
 ├── bin/pmem.mjs               # Zero-dependency one-shot CLI (not a persistent MCP server)
 └── <projectId>/               # Per-project isolation (with local .git history)
-    ├── project.json           # Per-project toggle and model/schedule/rules overrides
-    ├── MEMORY.md              # Auto-generated compact index (≤50 entries; do not hand-edit)
+    ├── project.json           # Per-project toggle and model/schedule/rules/memory-limit overrides
+    ├── MEMORY.md              # Auto-generated compact index (do not hand-edit)
     ├── topics/<slug>.md       # Topic notes (≤3KB each, with Why / How to apply)
     ├── rejected.json          # Blocklist preventing consolidation from re-adding deleted notes
     └── watermark.json         # Incremental collection watermark (ignored by local .git)

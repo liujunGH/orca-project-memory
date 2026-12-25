@@ -52,6 +52,7 @@ function config(scheduleOverrides: Partial<ScheduleConfig> = {}): GlobalConfig {
     },
     schedule: schedule(scheduleOverrides),
     collector: {},
+    maxNotes: 0,
     updatedAt: localIso(2026, 11, 24)
   }
 }
@@ -68,6 +69,7 @@ function project(id: string, overrides: Partial<ProjectMeta> = {}): ProjectMeta 
     rulesOverride: null,
     scheduleOverride: null,
     modelOverride: null,
+    maxNotes: null,
     lastConsolidatedAt: null,
     ...overrides
   }
