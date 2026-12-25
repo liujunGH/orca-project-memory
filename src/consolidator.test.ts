@@ -194,6 +194,44 @@ function systemMessage(call: ChatCall): string {
   return messages.find((message) => message.role === 'system')?.content ?? ''
 }
 
+function scriptedChatFetch(
+  replies: Array<string | { content: string; usage?: Record<string, unknown>; status?: number }>
+): { fetchImpl: typeof fetch; calls: ChatCall[] } {
+  const calls: ChatCall[] = []
+  let index = 0
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : String(input)
+    const safeInit = init ?? {}
+    let body: ChatCall['body'] = {}
+    try {
+      body = JSON.parse(String(safeInit.body ?? '{}')) as ChatCall['body']
+    } catch {
+      body = {}
+    }
+    calls.push({
+      url,
+      headers: (safeInit.headers ?? {}) as Record<string, string>,
+      body
+    })
+    const scripted = replies[Math.min(index, replies.length - 1)]
+    index++
+    if (typeof scripted === 'string') {
+      return fakeResponse({
+        choices: [{ index: 0, message: { role: 'assistant', content: scripted } }]
+      })
+    }
+    return fakeResponse(
+      {
+        choices: [{ index: 0, message: { role: 'assistant', content: scripted.content } }],
+        ...(scripted.usage ? { usage: scripted.usage } : {})
+      },
+      scripted.status ?? 200
+    )
+  }) as typeof fetch
+  return { fetchImpl, calls }
+}
+
 function userMessage(call: ChatCall): string {
   const messages = call.body.messages ?? []
   return messages.find((message) => message.role === 'user')?.content ?? ''
@@ -227,6 +265,34 @@ function makeRejected(overrides: Partial<RejectedEntry> = {}): RejectedEntry {
     rejectedAt: '2026-12-01T00:00:00.000Z',
     ...overrides
   }
+}
+
+function seedNote(
+  env: TestEnv,
+  slug: string,
+  overrides: Partial<{
+    title: string
+    category: Note['category']
+    description: string
+    why: string
+    how: string
+    expiresAt: string | null
+  }> = {},
+  now = new Date('2026-12-01T00:00:00.000Z')
+): void {
+  saveNote(
+    env.projectId,
+    {
+      slug,
+      title: `Note ${slug}`,
+      category: 'reference',
+      description: `Description for ${slug}`,
+      why: `Why for ${slug}`,
+      how: `How for ${slug}`,
+      ...overrides
+    },
+    { root: env.root, now, commit: false }
+  )
 }
 
 async function captureError(promise: Promise<unknown>): Promise<unknown> {
@@ -453,7 +519,7 @@ test('buildSystemPrompt includes rules, existing notes, rejected entries, limits
   assert.match(unlimited, /16384/)
 })
 
-test('buildSystemPrompt audit mode trims long fields and aligns delete criteria with the restrained rules', () => {
+test('buildSystemPrompt audit mode exposes only the thin index and planning contract', () => {
   const now = new Date('2026-12-24T08:00:00.000Z')
   const prompt = buildSystemPrompt('CUSTOM AUDIT RULES', {
     existing: [
@@ -472,32 +538,31 @@ test('buildSystemPrompt audit mode trims long fields and aligns delete criteria 
     auditExisting: true
   })
   assert.ok(prompt.startsWith('CUSTOM AUDIT RULES'))
-  // Long existing-note fields are truncated to keep large audits fast.
+  // Stage 1 only carries the thin index: description <= 160 chars, never why/how bodies.
   assert.equal(prompt.includes('DESCTAIL'), false)
   assert.equal(prompt.includes('WHYTAIL'), false)
   assert.equal(prompt.includes('HOWTAIL'), false)
-  assert.ok(prompt.includes('d'.repeat(199) + '…'))
-  assert.ok(prompt.includes('w'.repeat(239) + '…'))
-  assert.ok(prompt.includes('h'.repeat(359) + '…'))
+  assert.ok(prompt.includes('d'.repeat(159) + '…'))
+  assert.equal(prompt.includes('w'.repeat(50)), false)
+  assert.equal(prompt.includes('h'.repeat(50)), false)
+  assert.equal(prompt.includes('why:'), false)
+  assert.equal(prompt.includes('how:'), false)
   assert.match(prompt, /auditExisting=true/)
+  assert.match(prompt, /"deletes"/)
+  assert.match(prompt, /"mergeGroups"/)
+  assert.match(prompt, /2-8 notes/)
   assert.match(prompt, /acceptance batches/)
   assert.match(prompt, /Lane numbers/)
   assert.match(prompt, /OP\.\.\., EXP\.\.\., FC\.\.\., TC-\.\.\./)
   assert.match(prompt, /artifact\/report paths/)
-  assert.match(prompt, /MERGE duplicate/)
-  assert.match(prompt, /contradictory/)
-  assert.match(prompt, /return a single "noop"/)
-  assert.ok(prompt.includes('single-point details that source code, SQL, config or docs already answer'))
-  assert.ok(prompt.includes('single metric/formula/threshold'))
-  assert.ok(prompt.includes("single column's color/header/blank/style"))
-  assert.ok(prompt.includes("single button's normal business logic"))
-  assert.ok(prompt.includes('one-off bug-fix log'))
-  assert.ok(prompt.includes('redundant old notes already merged into a module-level high-level topic'))
-  assert.ok(prompt.includes('Every delete goes to the 7-day trash and can be restored'))
-  assert.ok(prompt.includes('clean up all violating single-point fragments and redundant notes in one run'))
+  assert.match(prompt, /single-point details that source code, SQL, config or docs already answer/)
+  assert.match(prompt, /single metric\/formula\/threshold/)
+  assert.match(prompt, /single column's color\/header\/blank\/style/)
+  assert.match(prompt, /single button's normal business logic/)
+  assert.match(prompt, /one-off bug-fix log/)
+  assert.match(prompt, /7-day trash/)
   assert.equal(prompt.includes('at most 5 notes'), false)
   assert.equal(prompt.includes('20% of existing notes'), false)
-  assert.equal(prompt.includes('per-run delete cap'), false)
 })
 
 test('extractUsage normalizes OpenAI and Responses usage payloads', () => {
@@ -2408,11 +2473,12 @@ test('consolidate lists existing notes in the prompt and skips missing update/de
       fetchImpl,
       collectImpl: collectOnce(workItem('task_existing'))
     })
-    assert.equal(calls.length, 1)
+    assert.equal(calls.length, 2)
     const system = systemMessage(calls[0])
     assert.match(system, /existing-note/)
     assert.match(system, /Existing Note/)
     assert.match(system, /Original description/)
+    assert.match(systemMessage(calls[1]), /auditExisting=true/)
 
     assert.equal(result.status, 'completed')
     assert.deepEqual(result.counts, { added: 0, updated: 1, deleted: 0, expired: 0, skipped: 2 })
@@ -2730,11 +2796,13 @@ test('preview carries full suggestion fields and applyConsolidationPlan applies 
         { action: 'noop', reason: 'nothing else' }
       ]
     }
-    const { fetchImpl, calls } = fakeChatFetch(JSON.stringify(reply), {
-      prompt_tokens: 40,
-      completion_tokens: 20,
-      total_tokens: 60
-    })
+    const { fetchImpl, calls } = scriptedChatFetch([
+      {
+        content: JSON.stringify(reply),
+        usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 }
+      },
+      JSON.stringify({ summary: '', deletes: [], mergeGroups: [] })
+    ])
     const preview = await consolidate({
       projectId: env.projectId,
       root: env.root,
@@ -2745,7 +2813,7 @@ test('preview carries full suggestion fields and applyConsolidationPlan applies 
       fetchImpl,
       collectImpl: collectOnce(workItem('task_apply_plan'))
     })
-    assert.equal(calls.length, 1)
+    assert.equal(calls.length, 2)
     assert.equal(preview.status, 'preview')
     assert.equal(preview.collectedIds?.includes('task_apply_plan'), true)
     const addPlan = preview.actions.find((entry) => entry.action === 'add')
@@ -2788,7 +2856,7 @@ test('preview carries full suggestion fields and applyConsolidationPlan applies 
         auditExisting: preview.auditExisting
       }
     })
-    assert.equal(calls.length, 1)
+    assert.equal(calls.length, 2)
     assert.equal(applied.status, 'completed')
     assert.equal(applied.dryRun, false)
     assert.deepEqual(applied.counts, { added: 1, updated: 0, deleted: 1, expired: 0, skipped: 0 })
@@ -3313,7 +3381,7 @@ test('applyConsolidationPlan does not append a duplicate global run record', asy
 // ---------------------------------------------------------------------------
 // Existing-memory audit (scheduled default, explicit preview and apply)
 
-test('scheduled consolidation audits existing notes and auto-applies add, update and compliant delete by default', async () => {
+test('scheduled consolidation audits existing notes and auto-applies compliant deletes by default', async () => {
   await withEnv(async (env) => {
     const seedNow = new Date('2026-12-01T00:00:00.000Z')
     saveNote(
@@ -3354,23 +3422,10 @@ test('scheduled consolidation audits existing notes and auto-applies add, update
             message: {
               content: JSON.stringify({
                 summary: 'Auto-applied audit cleanup.',
-                actions: [
-                  { action: 'delete', slug: 'polluted-note', reason: 'acceptance batch pollution' },
-                  {
-                    action: 'update',
-                    slug: 'healthy-note',
-                    description: 'Updated healthy description by audit'
-                  },
-                  {
-                    action: 'add',
-                    slug: 'audit-added-note',
-                    title: 'Audit Added Note',
-                    category: 'reference',
-                    description: 'Added by the scheduled audit',
-                    why: 'Audit auto apply',
-                    how: 'Written automatically without manual review'
-                  }
-                ]
+                deletes: [
+                  { slug: 'polluted-note', reason: 'acceptance batch pollution' }
+                ],
+                mergeGroups: []
               })
             }
           }
@@ -3392,7 +3447,7 @@ test('scheduled consolidation audits existing notes and auto-applies add, update
     assert.equal(scheduled.dryRun, false)
     assert.equal(scheduled.auditExisting, true)
     assert.equal(scheduled.collected, 0)
-    assert.deepEqual(scheduled.counts, { added: 1, updated: 1, deleted: 1, expired: 0, skipped: 0 })
+    assert.deepEqual(scheduled.counts, { added: 0, updated: 0, deleted: 1, expired: 0, skipped: 0 })
     assert.equal(scheduled.previewId, undefined)
     assert.equal(typeof scheduled.commit, 'string')
     assert.equal(prompts.length, 1)
@@ -3409,9 +3464,8 @@ test('scheduled consolidation audits existing notes and auto-applies add, update
     assert.equal(getNote(env.projectId, 'polluted-note', env.root), null)
     assert.equal(
       getNote(env.projectId, 'healthy-note', env.root)?.description,
-      'Updated healthy description by audit'
+      'SQL only lives in the execution layer'
     )
-    assert.equal(getNote(env.projectId, 'audit-added-note', env.root)?.title, 'Audit Added Note')
     assert.ok(
       getRejected(env.projectId, env.root).some((entry) => entry.title.includes('验收批次')),
       'audit deletes must record a rejected fingerprint by default'
@@ -3482,18 +3536,30 @@ test('scheduled and catch-up audits fall back to a preview only when auditAutoDe
       },
       { root: env.root, now: new Date('2026-12-01T00:00:00.000Z'), commit: false }
     )
-    const reply = JSON.stringify({
-      summary: 'Preview cleanup only.',
-      actions: [
-        { action: 'delete', slug: 'old-polluted-note', reason: 'polluted' },
-        {
-          action: 'update',
-          slug: 'old-healthy-note',
-          description: 'Updated only in preview'
-        }
-      ]
-    })
-    const { fetchImpl: scheduledFetch } = fakeChatFetch(reply)
+    const { fetchImpl: scheduledFetch } = scriptedChatFetch([
+      JSON.stringify({
+        summary: 'Preview cleanup only.',
+        deletes: [],
+        mergeGroups: [
+          {
+            targetSlug: 'old-healthy-note',
+            sourceSlugs: ['old-polluted-note'],
+            goal: 'merge the polluted duplicate into the healthy canonical note'
+          }
+        ]
+      }),
+      JSON.stringify({
+        action: 'update',
+        slug: 'old-healthy-note',
+        title: 'Old healthy note',
+        category: 'reference',
+        description: 'Updated only in preview',
+        why: 'Healthy why',
+        how: 'Healthy how',
+        expiresAt: null,
+        reason: 'merged duplicate into old-healthy-note'
+      })
+    ])
     const scheduled = await consolidate({
       projectId: env.projectId,
       root: env.root,
@@ -3524,12 +3590,13 @@ test('scheduled and catch-up audits fall back to a preview only when auditAutoDe
     let watermark = loadWatermark(env.projectId, env.root)
     assert.equal(watermark.runs[0].dryRun, true)
 
-    const { fetchImpl: catchUpFetch } = fakeChatFetch(
+    const { fetchImpl: catchUpFetch } = scriptedChatFetch([
       JSON.stringify({
         summary: 'Catch-up preview only.',
-        actions: [{ action: 'delete', slug: 'old-polluted-note', reason: 'polluted' }]
+        deletes: [{ slug: 'old-polluted-note', reason: 'polluted' }],
+        mergeGroups: []
       })
-    )
+    ])
     const catchUp = await consolidate({
       projectId: env.projectId,
       root: env.root,
@@ -3553,7 +3620,7 @@ test('scheduled and catch-up audits fall back to a preview only when auditAutoDe
   })
 })
 
-test('catch-up triggers default to auto-applying add, update and compliant delete', async () => {
+test('catch-up triggers default to auto-applying merges and compliant deletes', async () => {
   await withEnv(async (env) => {
     const seedNow = new Date('2026-12-01T00:00:00.000Z')
     saveNote(
@@ -3580,24 +3647,30 @@ test('catch-up triggers default to auto-applying add, update and compliant delet
       },
       { root: env.root, now: seedNow, commit: false }
     )
-    const { fetchImpl, calls } = fakeChatFetch(
+    const { fetchImpl, calls } = scriptedChatFetch([
       JSON.stringify({
         summary: 'Catch-up audit auto-applied.',
-        actions: [
-          { action: 'delete', slug: 'old-polluted-note', reason: 'polluted old note' },
-          { action: 'update', slug: 'old-healthy-note', description: 'Updated by catch-up audit' },
+        deletes: [],
+        mergeGroups: [
           {
-            action: 'add',
-            slug: 'catch-up-added-note',
-            title: 'Catch-up Added Note',
-            category: 'convention',
-            description: 'Added during catch-up audit',
-            why: 'Catch-up applies automatically',
-            how: 'No manual confirmation required'
+            targetSlug: 'old-healthy-note',
+            sourceSlugs: ['old-polluted-note'],
+            goal: 'merge the old duplicate into the canonical note'
           }
         ]
+      }),
+      JSON.stringify({
+        action: 'update',
+        slug: 'old-healthy-note',
+        title: 'Old healthy note',
+        category: 'reference',
+        description: 'Updated by catch-up audit',
+        why: 'Healthy why',
+        how: 'Healthy how',
+        expiresAt: null,
+        reason: 'merged old-polluted-note into old-healthy-note'
       })
-    )
+    ])
     const result = await consolidate({
       projectId: env.projectId,
       root: env.root,
@@ -3607,22 +3680,23 @@ test('catch-up triggers default to auto-applying add, update and compliant delet
       fetchImpl,
       collectImpl: collectOnce()
     })
-    assert.equal(calls.length, 1)
+    assert.equal(calls.length, 2)
     assert.equal(result.status, 'completed')
     assert.equal(result.dryRun, false)
     assert.equal(result.auditExisting, true)
-    assert.deepEqual(result.counts, { added: 1, updated: 1, deleted: 1, expired: 0, skipped: 0 })
+    assert.deepEqual(result.counts, { added: 0, updated: 1, deleted: 1, expired: 0, skipped: 0 })
     assert.equal(typeof result.commit, 'string')
     assert.match(systemMessage(calls[0]), /auditExisting=true/)
+    assert.match(systemMessage(calls[1]), /Merge output contract/)
     assert.equal(getNote(env.projectId, 'old-polluted-note', env.root), null)
     assert.equal(
       getNote(env.projectId, 'old-healthy-note', env.root)?.description,
       'Updated by catch-up audit'
     )
-    assert.equal(getNote(env.projectId, 'catch-up-added-note', env.root)?.title, 'Catch-up Added Note')
     const trash = listTrash(env.projectId, env.root, new Date('2026-12-24T03:30:00.000Z'))
     assert.equal(trash.length, 1)
     assert.equal(trash[0].slug, 'old-polluted-note')
+    assert.equal(trash[0].reason, 'merged into old-healthy-note')
     assert.equal(trash[0].trigger, 'audit')
     const runs = loadGlobalRuns(env.root)
     assert.equal(runs[0].trigger, 'catch-up')
@@ -3648,7 +3722,8 @@ test('auditExisting dry run previews existing-memory cleanup and applies the sel
     )
     const reply = {
       summary: 'Audit found one polluted note.',
-      actions: [{ action: 'delete', slug: 'polluted-note', reason: 'acceptance report pollution' }]
+      deletes: [{ slug: 'polluted-note', reason: 'acceptance report pollution' }],
+      mergeGroups: []
     }
     const { fetchImpl } = fakeChatFetch(JSON.stringify(reply), {
       prompt_tokens: 80,
@@ -3766,14 +3841,15 @@ test('audit deletes enforce non-empty reasons and temp protection without a coun
 
     const reply = {
       summary: 'Audit cleanup with safety skips.',
-      actions: [
-        { action: 'delete', slug: 'temp-future', reason: 'cleanup' },
-        { action: 'delete', slug: 'recent-note', reason: 'cleanup' },
-        { action: 'delete', slug: 'old-no-reason' },
-        { action: 'delete', slug: 'old-note-1', reason: 'polluted 1' },
-        { action: 'delete', slug: 'old-note-2', reason: 'polluted 2' },
-        { action: 'delete', slug: 'old-note-3', reason: 'polluted 3' }
-      ]
+      deletes: [
+        { slug: 'temp-future', reason: 'cleanup' },
+        { slug: 'recent-note', reason: 'cleanup' },
+        { slug: 'old-no-reason' },
+        { slug: 'old-note-1', reason: 'polluted 1' },
+        { slug: 'old-note-2', reason: 'polluted 2' },
+        { slug: 'old-note-3', reason: 'polluted 3' }
+      ],
+      mergeGroups: []
     }
     const { fetchImpl } = fakeChatFetch(JSON.stringify(reply))
     const result = await consolidate({
@@ -3855,15 +3931,16 @@ test('a single audit run deletes more than 5 compliant notes into the 7-day tras
     assert.equal(listNotes(env.projectId, env.root).length, 13)
 
     const now = new Date('2026-12-24T07:00:00.000Z')
-    const actions = [
-      { action: 'delete', slug: 'temp-future', reason: 'cleanup' },
+    const deletes = [
+      { slug: 'temp-future', reason: 'cleanup' },
       ...Array.from({ length: 12 }, (_, index) => ({
-        action: 'delete',
         slug: `bulk-${index + 1}`,
         reason: `bulk cleanup ${index + 1}`
       }))
     ]
-    const { fetchImpl } = fakeChatFetch(JSON.stringify({ summary: 'Bulk audit cleanup.', actions }))
+    const { fetchImpl } = fakeChatFetch(
+      JSON.stringify({ summary: 'Bulk audit cleanup.', deletes, mergeGroups: [] })
+    )
     const result = await consolidate({
       projectId: env.projectId,
       root: env.root,
@@ -3889,6 +3966,526 @@ test('a single audit run deletes more than 5 compliant notes into the 7-day tras
     assert.equal(getRejected(env.projectId, env.root).length, 12)
     const history = getHistory(env.projectId, 5, env.root)
     assert.equal(history[0].subject, 'consolidate: +0 ~0 -12 !0')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Two-stage existing-memory audit (thin global planning + per-group local merge)
+
+test('two-stage audit stage 1 only sends the thin index and never why/how bodies', async () => {
+  await withEnv(async (env) => {
+    seedNote(env, 'thin-index-note', {
+      title: 'Thin Index Note',
+      description: `description-prefix-${'d'.repeat(220)}-DESCRIPTION-TAIL`,
+      why: 'WHY_BODY_SECRET_MARKER',
+      how: 'HOW_BODY_SECRET_MARKER'
+    })
+    const { fetchImpl, calls } = scriptedChatFetch([
+      JSON.stringify({ summary: 'Everything healthy.', deletes: [], mergeGroups: [] })
+    ])
+    const result = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      dryRun: true,
+      auditExisting: true,
+      now: new Date('2026-12-24T15:00:00.000Z'),
+      config: makeConfig(),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(result.status, 'preview')
+    assert.equal(calls.length, 1)
+    const system = systemMessage(calls[0])
+    const user = userMessage(calls[0])
+    assert.match(system, /thin-index-note/)
+    assert.match(system, /Thin Index Note/)
+    assert.ok(system.includes('description-prefix-'))
+    assert.ok(system.includes('…'))
+    assert.equal(system.includes('DESCRIPTION-TAIL'), false)
+    assert.equal(system.includes('WHY_BODY_SECRET_MARKER'), false)
+    assert.equal(system.includes('HOW_BODY_SECRET_MARKER'), false)
+    assert.equal(user.includes('WHY_BODY_SECRET_MARKER'), false)
+    assert.equal(user.includes('HOW_BODY_SECRET_MARKER'), false)
+    assert.match(system, /slug: thin-index-note \| category: reference \| title: Thin Index Note \| description: /)
+    assert.match(system, /\| expiresAt: null/)
+    assert.match(user, /Existing notes under audit: 1/)
+  })
+})
+
+test('two-stage audit merges each group locally, soft-deletes sources into trash, sums tokens and commits once', async () => {
+  await withEnv(async (env) => {
+    seedNote(env, 'auth-boundary', {
+      title: 'Auth boundary',
+      category: 'convention',
+      description: 'Canonical auth boundary rule',
+      why: 'CANONICAL_WHY',
+      how: 'CANONICAL_HOW'
+    })
+    seedNote(env, 'auth-boundary-dup', {
+      title: 'Auth duplicate one',
+      category: 'convention',
+      description: 'Duplicate auth rule one',
+      why: 'DUP1_WHY',
+      how: 'DUP1_HOW'
+    })
+    seedNote(env, 'auth-boundary-dup-2', {
+      title: 'Auth duplicate two',
+      category: 'convention',
+      description: 'Duplicate auth rule two',
+      why: 'DUP2_WHY',
+      how: 'DUP2_HOW'
+    })
+    seedNote(env, 'polluted-log', {
+      title: 'One-off bug fix log 2026-12-01',
+      description: 'Polluted bug log',
+      why: 'Polluted why',
+      how: 'Polluted how'
+    })
+    const now = new Date('2026-12-24T03:00:00.000Z')
+    const { fetchImpl, calls } = scriptedChatFetch([
+      {
+        content: JSON.stringify({
+          summary: 'Audit planned one delete and one merge.',
+          deletes: [{ slug: 'polluted-log', reason: 'one-off bug-fix log' }],
+          mergeGroups: [
+            {
+              targetSlug: 'auth-boundary',
+              sourceSlugs: ['auth-boundary-dup', 'auth-boundary-dup-2'],
+              goal: 'merge auth boundary duplicates into one canonical rule'
+            }
+          ]
+        }),
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 }
+      },
+      {
+        content: JSON.stringify({
+          action: 'update',
+          slug: 'auth-boundary',
+          title: 'Auth boundary rules',
+          category: 'convention',
+          description: 'Merged auth boundary rule',
+          why: 'Merged why avoiding duplicate mistakes',
+          how: 'Merged how keeping CANONICAL_HOW and DUP1_HOW',
+          expiresAt: null,
+          reason: 'merged 3 auth notes'
+        }),
+        usage: { prompt_tokens: 200, completion_tokens: 40, total_tokens: 240 }
+      }
+    ])
+    const result = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now,
+      trigger: 'scheduled',
+      config: makeConfig(),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(calls.length, 2)
+    const stage1System = systemMessage(calls[0])
+    assert.match(stage1System, /auditExisting=true/)
+    assert.equal(stage1System.includes('CANONICAL_WHY'), false)
+    assert.equal(stage1System.includes('DUP1_HOW'), false)
+    const mergeSystem = systemMessage(calls[1])
+    const mergeUser = userMessage(calls[1])
+    assert.match(mergeSystem, /Merge output contract/)
+    assert.match(mergeSystem, /auth-boundary/)
+    assert.ok(mergeUser.includes('CANONICAL_WHY'))
+    assert.ok(mergeUser.includes('CANONICAL_HOW'))
+    assert.ok(mergeUser.includes('DUP1_WHY'))
+    assert.ok(mergeUser.includes('DUP1_HOW'))
+    assert.ok(mergeUser.includes('DUP2_WHY'))
+    assert.ok(mergeUser.includes('DUP2_HOW'))
+
+    assert.equal(result.status, 'completed')
+    assert.equal(result.auditExisting, true)
+    assert.deepEqual(result.counts, { added: 0, updated: 1, deleted: 3, expired: 0, skipped: 0 })
+    assert.deepEqual(result.tokens, { prompt: 300, completion: 60, total: 360 })
+    const target = getNote(env.projectId, 'auth-boundary', env.root)
+    assert.equal(target?.title, 'Auth boundary rules')
+    assert.equal(target?.description, 'Merged auth boundary rule')
+    assert.equal(target?.why, 'Merged why avoiding duplicate mistakes')
+    assert.equal(target?.how, 'Merged how keeping CANONICAL_HOW and DUP1_HOW')
+    assert.equal(getNote(env.projectId, 'auth-boundary-dup', env.root), null)
+    assert.equal(getNote(env.projectId, 'auth-boundary-dup-2', env.root), null)
+    assert.equal(getNote(env.projectId, 'polluted-log', env.root), null)
+
+    const trash = listTrash(env.projectId, env.root, now)
+    assert.equal(trash.length, 3)
+    const bySlug = new Map(trash.map((entry) => [entry.slug, entry]))
+    assert.equal(bySlug.get('polluted-log')?.reason, 'one-off bug-fix log')
+    assert.equal(bySlug.get('auth-boundary-dup')?.reason, 'merged into auth-boundary')
+    assert.equal(bySlug.get('auth-boundary-dup-2')?.reason, 'merged into auth-boundary')
+    assert.ok(trash.every((entry) => entry.trigger === 'audit'))
+    assert.ok(trash.every((entry) => entry.expiresAt === '2026-12-31T03:00:00.000Z'))
+    assert.equal(getRejected(env.projectId, env.root).length, 3)
+    const history = getHistory(env.projectId, 10, env.root)
+    assert.equal(history.length, 1)
+    assert.equal(history[0].subject, 'consolidate: +0 ~1 -3 !0')
+    const watermark = loadWatermark(env.projectId, env.root)
+    assert.equal(watermark.runs[0].tokens.total, 360)
+    assert.equal(watermark.runs[0].updated, 1)
+    assert.equal(watermark.runs[0].deleted, 3)
+  })
+})
+
+test('two-stage audit keeps source notes when a merge group fails or exceeds 16KB and continues other groups', async () => {
+  await withEnv(async (env) => {
+    seedNote(env, 'group-one-target', { why: 'G1_TARGET_WHY', how: 'G1_TARGET_HOW' })
+    seedNote(env, 'group-one-source', { why: 'G1_SOURCE_WHY', how: 'G1_SOURCE_HOW' })
+    seedNote(env, 'group-two-target', { why: 'G2_TARGET_WHY', how: 'G2_TARGET_HOW' })
+    seedNote(env, 'group-two-source', { why: 'G2_SOURCE_WHY', how: 'G2_SOURCE_HOW' })
+    seedNote(env, 'group-three-target', { why: 'G3_TARGET_WHY', how: 'G3_TARGET_HOW' })
+    seedNote(env, 'group-three-source', { why: 'G3_SOURCE_WHY', how: 'G3_SOURCE_HOW' })
+    const now = new Date('2026-12-24T03:10:00.000Z')
+    const { fetchImpl, calls } = scriptedChatFetch([
+      {
+        content: JSON.stringify({
+          summary: 'Planned three merge groups.',
+          deletes: [],
+          mergeGroups: [
+            {
+              targetSlug: 'group-one-target',
+              sourceSlugs: ['group-one-source'],
+              goal: 'merge group one'
+            },
+            {
+              targetSlug: 'group-two-target',
+              sourceSlugs: ['group-two-source'],
+              goal: 'merge group two'
+            },
+            {
+              targetSlug: 'group-three-target',
+              sourceSlugs: ['group-three-source'],
+              goal: 'merge group three'
+            }
+          ]
+        }),
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+      },
+      {
+        content: 'model exploded',
+        status: 500
+      },
+      {
+        content: JSON.stringify({
+          action: 'update',
+          slug: 'group-two-target',
+          title: 'Oversized merge',
+          category: 'reference',
+          description: 'Too large to save',
+          why: 'Why oversized',
+          how: 'x'.repeat(20000),
+          expiresAt: null,
+          reason: 'oversized merge'
+        }),
+        usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 }
+      },
+      {
+        content: JSON.stringify({
+          action: 'update',
+          slug: 'group-three-target',
+          title: 'Merged group three',
+          category: 'reference',
+          description: 'Group three merged successfully',
+          why: 'G3 merged why',
+          how: 'G3 merged how',
+          expiresAt: null,
+          reason: 'merged group three'
+        }),
+        usage: { prompt_tokens: 30, completion_tokens: 15, total_tokens: 45 }
+      }
+    ])
+    const result = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now,
+      trigger: 'scheduled',
+      config: makeConfig(),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(calls.length, 4)
+    assert.equal(result.status, 'completed')
+    assert.deepEqual(result.counts, { added: 0, updated: 1, deleted: 1, expired: 0, skipped: 2 })
+    assert.deepEqual(result.tokens, { prompt: 60, completion: 30, total: 90 })
+    assert.ok(
+      result.actions.some((entry) => entry.status === 'skip' && entry.reason === 'merge-failed'),
+      JSON.stringify(result.actions)
+    )
+    assert.ok(
+      result.actions.some((entry) => entry.status === 'skip' && entry.reason === 'note-too-large'),
+      JSON.stringify(result.actions)
+    )
+
+    assert.ok(getNote(env.projectId, 'group-one-target', env.root))
+    assert.ok(getNote(env.projectId, 'group-one-source', env.root))
+    assert.equal(getNote(env.projectId, 'group-one-target', env.root)?.how, 'G1_TARGET_HOW')
+    assert.equal(getNote(env.projectId, 'group-one-source', env.root)?.how, 'G1_SOURCE_HOW')
+    assert.ok(getNote(env.projectId, 'group-two-target', env.root))
+    assert.ok(getNote(env.projectId, 'group-two-source', env.root))
+    assert.equal(getNote(env.projectId, 'group-two-target', env.root)?.description, 'Description for group-two-target')
+    assert.equal(getNote(env.projectId, 'group-three-target', env.root)?.description, 'Group three merged successfully')
+    assert.equal(getNote(env.projectId, 'group-three-source', env.root), null)
+    const trash = listTrash(env.projectId, env.root, now)
+    assert.equal(trash.length, 1)
+    assert.equal(trash[0].slug, 'group-three-source')
+    assert.equal(trash[0].reason, 'merged into group-three-target')
+    assert.equal(getHistory(env.projectId, 10, env.root).length, 1)
+  })
+})
+
+test('stage 1 hard-exempts unexpired temp deletes and filters delete/merge overlaps and unknown slugs', async () => {
+  await withEnv(async (env) => {
+    seedNote(env, 'temp-future', {
+      title: 'Future Temp',
+      category: 'temp',
+      description: 'Not expired yet',
+      why: 'Temporary gate',
+      how: 'Wait until expiry',
+      expiresAt: '2027-01-01T00:00:00.000Z'
+    })
+    seedNote(env, 'keep-a', { why: 'KEEP_A_WHY', how: 'KEEP_A_HOW' })
+    seedNote(env, 'keep-b', { why: 'KEEP_B_WHY', how: 'KEEP_B_HOW' })
+    seedNote(env, 'polluted-overlap', { why: 'POLLUTED_WHY', how: 'POLLUTED_HOW' })
+    const now = new Date('2026-12-24T04:00:00.000Z')
+    const { fetchImpl, calls } = scriptedChatFetch([
+      JSON.stringify({
+        summary: 'Plan with temp, overlap and unknown slugs.',
+        deletes: [
+          { slug: 'temp-future', reason: 'cleanup' },
+          { slug: 'polluted-overlap', reason: 'polluted' },
+          { slug: 'missing-note', reason: 'not there' },
+          { slug: 'keep-b' }
+        ],
+        mergeGroups: [
+          {
+            targetSlug: 'keep-a',
+            sourceSlugs: ['keep-b', 'polluted-overlap', 'missing-source'],
+            goal: 'merge valid sources only'
+          }
+        ]
+      })
+    ])
+    const result = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now,
+      trigger: 'scheduled',
+      config: makeConfig(),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(calls.length, 1)
+    assert.equal(result.status, 'completed')
+    assert.equal(result.counts.updated, 0)
+    assert.equal(result.counts.deleted, 1)
+    assert.equal(result.counts.skipped, 5)
+    const skipReasons = result.actions.filter((entry) => entry.status === 'skip').map((entry) => entry.reason)
+    assert.equal(skipReasons.filter((reason) => reason === 'protected-temp').length, 1)
+    assert.equal(skipReasons.filter((reason) => reason === 'missing-reason').length, 1)
+    assert.equal(skipReasons.filter((reason) => reason === 'not-found').length, 2)
+    assert.ok(skipReasons.includes('no-sources'))
+    assert.ok(getNote(env.projectId, 'temp-future', env.root))
+    assert.equal(getNote(env.projectId, 'polluted-overlap', env.root), null)
+    assert.ok(getNote(env.projectId, 'keep-a', env.root))
+    assert.ok(getNote(env.projectId, 'keep-b', env.root))
+    assert.equal(getNote(env.projectId, 'keep-a', env.root)?.why, 'KEEP_A_WHY')
+    const trash = listTrash(env.projectId, env.root, now)
+    assert.deepEqual(trash.map((entry) => entry.slug), ['polluted-overlap'])
+  })
+})
+
+test('two-stage audit dryRun returns the full plan without touching disk and applies selected actions without re-calling the model', async () => {
+  await withEnv(async (env) => {
+    seedNote(env, 'dry-target', { why: 'DRY_TARGET_WHY', how: 'DRY_TARGET_HOW' })
+    seedNote(env, 'dry-source', { why: 'DRY_SOURCE_WHY', how: 'DRY_SOURCE_HOW' })
+    seedNote(env, 'dry-polluted', { why: 'DRY_POLLUTED_WHY', how: 'DRY_POLLUTED_HOW' })
+    const now = new Date('2026-12-24T05:00:00.000Z')
+    const { fetchImpl, calls } = scriptedChatFetch([
+      {
+        content: JSON.stringify({
+          summary: 'Dry run two-stage plan.',
+          deletes: [{ slug: 'dry-polluted', reason: 'polluted note' }],
+          mergeGroups: [
+            { targetSlug: 'dry-target', sourceSlugs: ['dry-source'], goal: 'merge dry duplicate' }
+          ]
+        }),
+        usage: { prompt_tokens: 11, completion_tokens: 4, total_tokens: 15 }
+      },
+      {
+        content: JSON.stringify({
+          action: 'update',
+          slug: 'dry-target',
+          title: 'Dry merged target',
+          category: 'reference',
+          description: 'Dry merged description',
+          why: 'Dry merged why',
+          how: 'Dry merged how',
+          expiresAt: null,
+          reason: 'merged dry source'
+        }),
+        usage: { prompt_tokens: 22, completion_tokens: 8, total_tokens: 30 }
+      }
+    ])
+    const preview = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      dryRun: true,
+      auditExisting: true,
+      now,
+      config: makeConfig(),
+      fetchImpl,
+      collectImpl: collectOnce()
+    })
+    assert.equal(calls.length, 2)
+    assert.equal(preview.status, 'preview')
+    assert.equal(preview.auditExisting, true)
+    assert.deepEqual(preview.counts, { added: 0, updated: 1, deleted: 2, expired: 0, skipped: 0 })
+    assert.deepEqual(preview.tokens, { prompt: 33, completion: 12, total: 45 })
+    assert.equal(preview.actions.length, 3)
+    const updateAction = preview.actions.find((entry) => entry.action === 'update')
+    const deleteActions = preview.actions.filter((entry) => entry.action === 'delete')
+    assert.ok(updateAction)
+    assert.equal(updateAction.status, 'apply')
+    assert.equal(updateAction.targetSlug, 'dry-target')
+    assert.equal(updateAction.description, 'Dry merged description')
+    assert.deepEqual(deleteActions.map((entry) => entry.slug).sort(), ['dry-polluted', 'dry-source'])
+    assert.ok(deleteActions.every((entry) => entry.status === 'apply'))
+
+    // Nothing changed on disk during the dry run.
+    assert.equal(getNote(env.projectId, 'dry-target', env.root)?.description, 'Description for dry-target')
+    assert.ok(getNote(env.projectId, 'dry-source', env.root))
+    assert.ok(getNote(env.projectId, 'dry-polluted', env.root))
+    assert.equal(listTrash(env.projectId, env.root, now).length, 0)
+    assert.equal(getRejected(env.projectId, env.root).length, 0)
+    assert.equal(getHistory(env.projectId, 10, env.root).length, 0)
+
+    const applied = await applyConsolidationPlan({
+      projectId: env.projectId,
+      root: env.root,
+      now: new Date('2026-12-24T05:05:00.000Z'),
+      plan: preview.actions,
+      context: {
+        ranAt: preview.ranAt,
+        model: preview.model,
+        mode: preview.mode,
+        tokens: preview.tokens,
+        summary: preview.summary,
+        collected: preview.collected,
+        collectedIds: preview.collectedIds,
+        auditExisting: preview.auditExisting
+      }
+    })
+    assert.equal(calls.length, 2)
+    assert.equal(applied.status, 'completed')
+    assert.deepEqual(applied.counts, { added: 0, updated: 1, deleted: 2, expired: 0, skipped: 0 })
+    assert.equal(getNote(env.projectId, 'dry-target', env.root)?.description, 'Dry merged description')
+    assert.equal(getNote(env.projectId, 'dry-source', env.root), null)
+    assert.equal(getNote(env.projectId, 'dry-polluted', env.root), null)
+    assert.equal(listTrash(env.projectId, env.root, new Date('2026-12-24T05:05:00.000Z')).length, 2)
+    assert.equal(getHistory(env.projectId, 10, env.root).length, 1)
+  })
+})
+
+test('scheduled run with both new items and existing notes runs incremental consolidation before the two-stage audit', async () => {
+  await withEnv(async (env) => {
+    seedNote(env, 'existing-dup-a', { why: 'EXISTING_A_WHY', how: 'EXISTING_A_HOW' })
+    seedNote(env, 'existing-dup-b', { why: 'EXISTING_B_WHY', how: 'EXISTING_B_HOW' })
+    seedNote(env, 'existing-polluted', { why: 'EXISTING_POLLUTED_WHY', how: 'EXISTING_POLLUTED_HOW' })
+    const now = new Date('2026-12-24T06:00:00.000Z')
+    const { fetchImpl, calls } = scriptedChatFetch([
+      {
+        content: JSON.stringify({
+          summary: 'Added one new convention.',
+          actions: [
+            {
+              action: 'add',
+              slug: 'new-incremental-note',
+              title: 'New Incremental Note',
+              category: 'convention',
+              description: 'New rule from the work item',
+              why: 'INCREMENTAL_WHY',
+              how: 'INCREMENTAL_HOW'
+            }
+          ]
+        }),
+        usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 }
+      },
+      {
+        content: JSON.stringify({
+          summary: 'Merged duplicate existing notes.',
+          deletes: [{ slug: 'existing-polluted', reason: 'polluted existing note' }],
+          mergeGroups: [
+            {
+              targetSlug: 'existing-dup-a',
+              sourceSlugs: ['existing-dup-b'],
+              goal: 'merge duplicate existing notes'
+            }
+          ]
+        }),
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 }
+      },
+      {
+        content: JSON.stringify({
+          action: 'update',
+          slug: 'existing-dup-a',
+          title: 'Merged existing topic',
+          category: 'convention',
+          description: 'Merged duplicate existing content',
+          why: 'EXISTING_MERGED_WHY',
+          how: 'EXISTING_MERGED_HOW',
+          expiresAt: null,
+          reason: 'merged existing duplicate'
+        }),
+        usage: { prompt_tokens: 150, completion_tokens: 30, total_tokens: 180 }
+      }
+    ])
+    const result = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      now,
+      trigger: 'scheduled',
+      config: makeConfig(),
+      fetchImpl,
+      collectImpl: collectOnce(workItem('task_combined_scheduled'))
+    })
+    assert.equal(calls.length, 3)
+    const incrementalSystem = systemMessage(calls[0])
+    const incrementalUser = userMessage(calls[0])
+    assert.equal(incrementalSystem.includes('auditExisting=true'), false)
+    assert.match(incrementalUser, /task_combined_scheduled/)
+    assert.match(incrementalUser, /New work items: 1/)
+    const stage1System = systemMessage(calls[1])
+    assert.match(stage1System, /auditExisting=true/)
+    assert.match(stage1System, /new-incremental-note/)
+    assert.equal(stage1System.includes('INCREMENTAL_WHY'), false)
+    assert.equal(stage1System.includes('INCREMENTAL_HOW'), false)
+    const mergeUser = userMessage(calls[2])
+    assert.ok(mergeUser.includes('EXISTING_A_WHY'))
+    assert.ok(mergeUser.includes('EXISTING_B_HOW'))
+
+    assert.equal(result.status, 'completed')
+    assert.equal(result.auditExisting, true)
+    assert.deepEqual(result.counts, { added: 1, updated: 1, deleted: 2, expired: 0, skipped: 0 })
+    assert.deepEqual(result.tokens, { prompt: 300, completion: 60, total: 360 })
+    assert.equal(getNote(env.projectId, 'new-incremental-note', env.root)?.why, 'INCREMENTAL_WHY')
+    assert.equal(getNote(env.projectId, 'existing-dup-a', env.root)?.description, 'Merged duplicate existing content')
+    assert.equal(getNote(env.projectId, 'existing-dup-b', env.root), null)
+    assert.equal(getNote(env.projectId, 'existing-polluted', env.root), null)
+    const trash = listTrash(env.projectId, env.root, now)
+    assert.deepEqual(trash.map((entry) => entry.slug).sort(), ['existing-dup-b', 'existing-polluted'])
+    assert.ok(trash.every((entry) => entry.trigger === 'audit'))
+    const history = getHistory(env.projectId, 10, env.root)
+    assert.equal(history.length, 1)
+    assert.equal(history[0].subject, 'consolidate: +1 ~1 -2 !0')
+    const watermark = loadWatermark(env.projectId, env.root)
+    assert.deepEqual(watermark.processedIds, ['task_combined_scheduled'])
+    assert.equal(watermark.runs[0].tokens.total, 360)
+    const runs = loadGlobalRuns(env.root)
+    assert.equal(runs[0].auditExisting, true)
+    assert.match(runs[0].summary, /Added one new convention/)
+    assert.match(runs[0].summary, /Merged duplicate existing notes/)
   })
 })
 

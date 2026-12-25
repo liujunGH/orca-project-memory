@@ -171,7 +171,7 @@ orca plugin dev request local.project-memory pm.purgeTrash \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","trashId":"<trash-id>"}' --json
 ```
 
-定时与补跑存量巡检（`trigger: "scheduled"` / `"catch-up"`）默认自动落盘新增、更新与合规删除（`auditAutoDelete` 默认 `true`）；仅当 `config.json` 显式设为 `false` 时才降级为持久化 Dry Run 预览。被删除的记忆会在 `<project>/trash/` 保留 7 天，可随时一键恢复，过期条目会在加载项目数据与整理结束时自动清理。合规 `delete` 在 `debounce` / `manual` / `scheduled` / `catch-up` 所有整理模式下均可用，合并后可清理过时、矛盾或重复旧条；护栏保持不变——未到期 `temp` 豁免删除，删除必须带非空 `reason`，普通非审计运行保留近 3 天更新条保护（显式 `auditExisting: true` 巡检可清理明显违反规则的近 3 天碎片旧条）。不再设单次删除条数/比例上限，一次巡检可清理全部违规单点碎片与重复旧条（单轮最多 200 个动作）；审计 Prompt 会把现有笔记的 description/why/how 分别截断到 200/240/360 字，保持大批量巡检速度。整理收尾会尽力执行一次 `git gc --auto --quiet`，控制松散对象体积且绝不改写历史。
+定时与补跑存量巡检（`trigger: "scheduled"` / `"catch-up"`）默认自动落盘合规删除与合并（`auditAutoDelete` 默认 `true`）；仅当 `config.json` 显式设为 `false` 时才降级为持久化 Dry Run 预览。存量审计采用两阶段：阶段 1 只发送极薄索引（`slug | category | title | description ≤160 字 | expiresAt`，绝不传 `why`/`how`），输出 `deletes` 与每组 2~8 条的 `mergeGroups`；阶段 2 每次只读取一组的完整原文并合并为 1 条笔记（≤16 KB、凭据扫描），只有合并合法才更新 `targetSlug` 并把 `sourceSlugs` 软删进 7 天回收站。失败或超 16 KB 的组会被跳过且绝不删除其源笔记；若同时有新增量，先跑常规增量再审计。被删除的记忆会在 `<project>/trash/` 保留 7 天，可随时一键恢复，过期条目会在加载项目数据与整理结束时自动清理。合规 `delete` 在 `debounce` / `manual` / `scheduled` / `catch-up` 所有整理模式下均可用；护栏保持不变——未到期 `temp` 豁免删除，删除必须带非空 `reason`，deletes 与 mergeGroups 重叠及未知 slug 自动剔除，普通非审计运行保留近 3 天更新条保护（显式 `auditExisting: true` 巡检可清理明显违反规则的近 3 天碎片旧条）。整理收尾会尽力执行一次 `git gc --auto --quiet`，控制松散对象体积且绝不改写历史。
 
 ### 4.6 调优规则提示词与排障
 ```bash

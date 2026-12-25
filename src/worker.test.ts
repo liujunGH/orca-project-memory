@@ -2090,7 +2090,8 @@ test('pm.consolidate forwards auditExisting for existing-memory preview and appl
                 role: 'assistant',
                 content: JSON.stringify({
                   summary: 'Audit removed a polluted note.',
-                  actions: [{ action: 'delete', slug: 'polluted-note', reason: 'polluted' }]
+                  deletes: [{ slug: 'polluted-note', reason: 'polluted' }],
+                  mergeGroups: []
                 })
               },
               finish_reason: 'stop'
@@ -2212,16 +2213,8 @@ test('pm.startConsolidate returns a jobId quickly and pm.getConsolidateJob persi
       requestCount++
       const reply = {
         summary: 'Preview from async job.',
-        actions: [
-          {
-            action: 'add',
-            title: 'Job Note',
-            category: 'reference',
-            description: 'Created by an async job preview',
-            why: 'Async job test',
-            how: 'Poll the job endpoint'
-          }
-        ]
+        deletes: [{ slug: 'old-note', reason: 'obsolete old note' }],
+        mergeGroups: []
       }
       setTimeout(() => {
         res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
@@ -2310,11 +2303,11 @@ test('pm.startConsolidate returns a jobId quickly and pm.getConsolidateJob persi
     }
     assert.equal(latest?.status, 'completed')
     assert.equal(latest?.result?.status, 'preview')
-    assert.equal(latest?.result?.actions[0]?.action, 'add')
+    assert.equal(latest?.result?.actions[0]?.action, 'delete')
     assert.ok(latest?.previewId)
     const persisted = loadConsolidateJob(stored.id, env.root)
     assert.equal(persisted?.jobId, job.jobId)
-    assert.equal(persisted?.result?.actions[0]?.slug, 'job-note')
+    assert.equal(persisted?.result?.actions[0]?.slug, 'old-note')
     assert.equal(requestCount, 1)
 
     const next = await worker.request('pm.startConsolidate', {
@@ -2366,7 +2359,8 @@ test('scheduled audit with explicit auditAutoDelete false persists a pending pre
                 role: 'assistant',
                 content: JSON.stringify({
                   summary: 'Found a polluted note.',
-                  actions: [{ action: 'delete', slug: 'polluted-note', reason: 'polluted' }]
+                  deletes: [{ slug: 'polluted-note', reason: 'polluted' }],
+                  mergeGroups: []
                 })
               },
               finish_reason: 'stop'
@@ -2495,7 +2489,8 @@ test('scheduled audit auto-applies by default and exposes recoverable trash in o
                 role: 'assistant',
                 content: JSON.stringify({
                   summary: 'Auto-applied polluted cleanup.',
-                  actions: [{ action: 'delete', slug: 'polluted-note', reason: 'acceptance pollution' }]
+                  deletes: [{ slug: 'polluted-note', reason: 'acceptance pollution' }],
+                  mergeGroups: []
                 })
               },
               finish_reason: 'stop'

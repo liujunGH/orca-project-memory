@@ -4,6 +4,17 @@ All notable changes to Project Memory are documented in this file. The format fo
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.7] - 2026-12-26
+
+### Changed
+
+- **Two-stage existing-memory audit (Codex-style global light plan + per-group local merge)** — `auditExisting: true` no longer sends every note's full body to a single large model request (which timed out on `group/cheap` after 180s with zero writes). **Stage 1** sends only a thin global index (`slug | category | title | description ≤160 chars | expiresAt`, never `why`/`how`) plus the current extraction rules and asks for a lightweight plan of `deletes` (non-empty `reason`) and `mergeGroups` (2–8 notes per group). **Stage 2** reads only one group's full text (`title`/`category`/`description`/`why`/`how`/`expiresAt`) at a time and asks for one concise merged note (≤16 KB, credential-scanned); only a valid merge updates `targetSlug` and moves each `sourceSlug` to the 7-day recycle bin with reason `merged into <targetSlug>`. Failed, timed-out or oversized groups are recorded as skipped and never delete their source notes while other groups continue. Delete/merge overlaps are deduplicated (delete wins), unknown slugs and missing reasons are filtered, and unexpired `temp` notes remain hard-exempt. When a scheduled/catch-up run also has new incremental items, the normal single-stage incremental pass runs first and the updated notes are then audited; all stages are combined into one result, one Git commit and exact summed tokens/counts. Dry-run previews return the complete two-stage plan without touching disk and can be applied selectively without re-calling the model.
+- **Version 1.2.7** — `orca-plugin.json` bumped to `1.2.7`; README (EN/ZH) and `docs/AGENT-GUIDE` updated for the two-stage audit.
+
+### Tests
+
+- Added coverage for the thin stage-1 index prompt (no `why`/`how` bodies), stage-1 deletes plus stage-2 group merge with 7-day trash, rejected fingerprints, exact summed tokens and a single Git commit, failed/oversized groups preserving their source notes while other groups finish, unexpired `temp` exemption and delete/merge overlap/unknown-slug filtering, dry-run preview plus selective apply without re-calling the model, and scheduled runs that combine incremental items with the two-stage audit.
+
 ## [1.2.6] - 2026-12-25
 
 ### Changed

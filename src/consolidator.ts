@@ -134,6 +134,9 @@ const MAX_ACTION_COUNT = 200
 const MAX_NOTE_BYTES = 16384
 const MAX_TITLE_LENGTH = 200
 const MAX_DESCRIPTION_LENGTH = 500
+const MAX_MERGE_GROUPS = 20
+const MAX_MERGE_GROUP_NOTES = 8
+const AUDIT_INDEX_DESCRIPTION_MAX = 160
 
 export const AUDIT_RECENT_NOTE_PROTECTION_MS = 3 * 86_400_000
 
@@ -196,6 +199,22 @@ function scrubKey(text: string, key: string): string {
 
 function emptyTokens(): TokenUsage {
   return { prompt: 0, completion: 0, total: 0 }
+}
+
+function addTokens(left: TokenUsage, right: TokenUsage): TokenUsage {
+  return {
+    prompt: left.prompt + right.prompt,
+    completion: left.completion + right.completion,
+    total: left.total + right.total
+  }
+}
+
+function formatAuditThinIndexLine(note: Note): string {
+  return `- slug: ${note.slug} | category: ${note.category} | title: ${singleLine(
+    note.title
+  )} | description: ${singleLine(
+    truncateText(note.description, AUDIT_INDEX_DESCRIPTION_MAX)
+  )} | expiresAt: ${note.expiresAt ?? 'null'}`
 }
 
 function resolveNow(value?: Date): Date {
@@ -326,6 +345,67 @@ export function buildSystemPrompt(
   const lines: string[] = []
   lines.push(ruleText)
   lines.push('')
+
+  if (auditExisting) {
+    lines.push('== Output contract (strict) ==')
+    lines.push(
+      'Return exactly one valid JSON object and nothing else: no Markdown, no code fences, no commentary.'
+    )
+    lines.push(
+      'Shape: {"summary": string, "deletes": [{"slug": string, "reason": string}], "mergeGroups": [{"targetSlug": string, "sourceSlugs": string[], "goal": string}]}'
+    )
+    lines.push(
+      '- deletes: existing slugs that must be removed. Each delete needs a non-empty reason explaining why it is a source/SQL/config/doc single-point detail, a one-off bug-fix log, a polluted note, or a redundant fragment.'
+    )
+    lines.push(
+      '- mergeGroups: group 2-8 related existing notes (one canonical targetSlug plus 1-7 sourceSlugs) for a later local merge stage. goal describes the merged high-level module topic and what to keep.'
+    )
+    lines.push(
+      '- This is the global planning stage: never output note bodies (no title/description/why/how, no actions array). A separate stage merges each group.'
+    )
+    lines.push(
+      '- Every slug may appear only once across deletes and mergeGroups. targetSlug and sourceSlugs must be real existing slugs.'
+    )
+    lines.push(
+      '- If every existing note is healthy and nothing violates the rules, return {"summary":"...","deletes":[],"mergeGroups":[]}.'
+    )
+    lines.push(
+      maxNotes > 0
+        ? `- Limits: at most ${maxNotes} active notes in total and at most ${maxNoteBytes} UTF-8 bytes per note.`
+        : `- Limits: no hard cap on active notes (0 = unlimited); keep the index deduplicated and at most ${maxNoteBytes} UTF-8 bytes per note.`
+    )
+    lines.push(`Current time: ${now.toISOString()}`)
+    lines.push('')
+    lines.push(
+      `Existing notes thin index (${existing.length})${existing.length === 0 ? ': (none)' : ':'}`
+    )
+    for (const note of existing) {
+      lines.push(formatAuditThinIndexLine(note))
+    }
+    lines.push('')
+    lines.push('== Existing memory audit mode (auditExisting=true) ==')
+    lines.push(
+      'Audit ALL existing notes above against the extraction rules and admission gate, even when there are no new work items:'
+    )
+    lines.push(
+      '- DELETE (deletes with the existing slug and a non-empty reason) every note that violates the admission gate:'
+    )
+    lines.push(
+      "  (1) single-point details that source code, SQL, config or docs already answer — a single metric/formula/threshold, a single column's color/header/blank/style, a single button's normal business logic, a single API field add/remove, or a one-off bug-fix log;"
+    )
+    lines.push(
+      '  (2) polluted notes bundled with dates, acceptance batches, Lane numbers, specific test ticket IDs (e.g. OP..., EXP..., FC..., TC-...), artifact/report paths, one-off acceptance reports or statistics, transient environment snapshots, or secrets;'
+    )
+    lines.push('  (3) redundant old notes already merged into a module-level high-level topic.')
+    lines.push(
+      '- MERGE duplicate or overlapping topics across the whole library into mergeGroups: pick one canonical targetSlug and list the redundant slugs in sourceSlugs (2-8 notes per group).'
+    )
+    lines.push(
+      '- Every delete goes to the 7-day trash and can be restored; clean up all violating single-point fragments and redundant notes in one run. Never delete unexpired temp notes; in this explicit audit mode notes added/updated within the last 3 days may also be deleted when they clearly violate the extraction rules. Every delete needs a non-empty reason.'
+    )
+    return lines.join('\n')
+  }
+
   lines.push('== Output contract (strict) ==')
   lines.push(
     'Return exactly one valid JSON object and nothing else: no Markdown, no code fences, no commentary.'
@@ -338,15 +418,9 @@ export function buildSystemPrompt(
     '- add: slug (semantic English kebab-case), title, category, description, why and how are required; use expiresAt for temp notes.'
   )
   lines.push('- update: set slug to an existing note slug; include only the fields that change.')
-  if (auditExisting) {
-    lines.push(
-      '- delete: set slug to an existing note slug and include a non-empty reason explaining why the note is obsolete, contradicted, duplicated or rule-violating. Never delete unexpired temp notes; every delete goes to the 7-day trash and stays recoverable, so you may clean up all violating fragments and redundant notes in one run.'
-    )
-  } else {
-    lines.push(
-      '- delete: allowed when an existing note is obsolete, contradicted, superseded or a redundant duplicate merged into another note; set slug to an existing note slug and include a non-empty reason. Never delete unexpired temp notes or notes added/updated within the last 3 days; every delete goes to the 7-day trash and stays recoverable.'
-    )
-  }
+  lines.push(
+    '- delete: allowed when an existing note is obsolete, contradicted, superseded or a redundant duplicate merged into another note; set slug to an existing note slug and include a non-empty reason. Never delete unexpired temp notes or notes added/updated within the last 3 days; every delete goes to the 7-day trash and stays recoverable.'
+  )
   lines.push(
     '- noop: use when nothing new is worth saving; explain why in reason. Most routine coding, single-feature and bug-fix rounds should return noop. Prefer noop or update (merge into an existing slug) over adding new notes.'
   )
@@ -360,67 +434,22 @@ export function buildSystemPrompt(
   lines.push('')
   lines.push(`Existing notes (${existing.length})${existing.length === 0 ? ': (none)' : ':'}`)
   for (const note of existing) {
-    if (auditExisting) {
-      lines.push(
-        `- slug: ${note.slug} | category: ${note.category} | title: ${singleLine(
-          note.title
-        )} | description: ${singleLine(
-          truncateText(note.description, 200)
-        )} | expiresAt: ${note.expiresAt ?? 'null'} | why: ${singleLine(
-          truncateText(note.why, 240)
-        )} | how: ${singleLine(truncateText(note.how, 360))}`
-      )
-    } else {
-      lines.push(
-        `- slug: ${note.slug} | category: ${note.category} | title: ${singleLine(note.title)} | description: ${singleLine(
-          truncateText(note.description, 240)
-        )} | expiresAt: ${note.expiresAt ?? 'null'} | why: ${singleLine(
-          truncateText(note.why, 400)
-        )} | how: ${singleLine(truncateText(note.how, 400))}`
-      )
-    }
-  }
-  if (auditExisting) {
-    lines.push('')
-    lines.push('== Existing memory audit mode (auditExisting=true) ==')
     lines.push(
-      'Audit ALL existing notes above against the extraction rules and admission gate, even when there are no new work items:'
-    )
-    lines.push(
-      '- DELETE (action "delete" with the existing slug and a non-empty reason) every note that violates the admission gate:'
-    )
-    lines.push(
-      '  (1) single-point details that source code, SQL, config or docs already answer — a single metric/formula/threshold, a single column\'s color/header/blank/style, a single button\'s normal business logic, a single API field add/remove, or a one-off bug-fix log;'
-    )
-    lines.push(
-      '  (2) polluted notes bundled with dates, acceptance batches, Lane numbers, specific test ticket IDs (e.g. OP..., EXP..., FC..., TC-...), artifact/report paths, one-off acceptance reports or statistics, transient environment snapshots, or secrets;'
-    )
-    lines.push(
-      '  (3) redundant old notes already merged into a module-level high-level topic.'
-    )
-    lines.push(
-      '- Every delete goes to the 7-day trash and can be restored; clean up all violating single-point fragments and redundant notes in one run. Never delete unexpired temp notes; in this explicit audit mode notes added/updated within the last 3 days may also be deleted when they clearly violate the extraction rules. Every delete needs a non-empty reason.'
-    )
-    lines.push(
-      '- MERGE duplicate or overlapping topics: keep or update one canonical note and delete the redundant slugs.'
-    )
-    lines.push(
-      '- FIX contradictory, obsolete or superseded notes with "update" on the existing slug; do not invent unrelated new notes.'
-    )
-    lines.push(
-      '- If every existing note is healthy and nothing violates the rules, return a single "noop" action with a reason.'
+      `- slug: ${note.slug} | category: ${note.category} | title: ${singleLine(note.title)} | description: ${singleLine(
+        truncateText(note.description, 240)
+      )} | expiresAt: ${note.expiresAt ?? 'null'} | why: ${singleLine(
+        truncateText(note.why, 400)
+      )} | how: ${singleLine(truncateText(note.how, 400))}`
     )
   }
-  if (!auditExisting) {
-    lines.push('')
-    lines.push('== Bidirectional maintenance ==')
-    lines.push(
-      '- Prefer noop or update (merge into an existing slug); most incremental rounds should return noop when there is no cross-task pitfall-prevention value.'
-    )
-    lines.push(
-      '- Delete an existing note only when it is obsolete, contradicted, superseded or a redundant duplicate merged into another note; include a non-empty reason. Deleted notes go to the 7-day trash and can be restored.'
-    )
-  }
+  lines.push('')
+  lines.push('== Bidirectional maintenance ==')
+  lines.push(
+    '- Prefer noop or update (merge into an existing slug); most incremental rounds should return noop when there is no cross-task pitfall-prevention value.'
+  )
+  lines.push(
+    '- Delete an existing note only when it is obsolete, contradicted, superseded or a redundant duplicate merged into another note; include a non-empty reason. Deleted notes go to the 7-day trash and can be restored.'
+  )
   lines.push('')
   lines.push(
     `Rejected entries (never re-add or paraphrase) (${rejected.length})${
@@ -456,6 +485,22 @@ function buildUserContent(
   if (auditExisting) {
     lines.push('Mode: existing-memory audit (auditExisting=true)')
     lines.push(`Existing notes under audit: ${existingCount}`)
+    lines.push('')
+    lines.push(
+      'Audit the existing notes thin index in the system prompt using the extraction rules and admission gate:'
+    )
+    lines.push(
+      '- Delete polluted notes and source/SQL/config/doc single-point details (a single formula, column color/header/blank/style, button logic, one-off bug-fix logs, acceptance reports/statistics or transient snapshots) with a non-empty reason; merge duplicates and redundant fragments into canonical mergeGroups.'
+    )
+    lines.push(
+      '- This is the global planning stage: return only summary, deletes and mergeGroups (2-8 notes per group); never output note bodies or actions.'
+    )
+    lines.push(
+      '- Never delete unexpired temp notes. If all existing notes are healthy, return empty deletes and mergeGroups.'
+    )
+    lines.push('')
+    lines.push('Return ONLY the single JSON planning object.')
+    return lines.join('\n')
   }
   lines.push(`New work items: ${items.length}`)
   const budgetChars = 60_000
@@ -494,32 +539,90 @@ function buildUserContent(
     used += text.length + 1
   }
   lines.push('')
-  if (auditExisting) {
-    lines.push(
-      'Audit the existing notes listed in the system prompt using the extraction rules and admission gate:'
-    )
-    lines.push(
-      '- Delete notes that violate the admission gate: single-point details already answered by code/SQL/config/docs (a single formula, column color/header/blank/style, button logic, one-off bug-fix logs), polluted notes with dates, acceptance batches, Lane numbers, specific test ticket IDs (OP/EXP/FC/TC), artifact/report paths, acceptance reports/statistics or transient snapshots, or redundant notes already merged into a module-level topic; always include a non-empty reason.'
-    )
-    lines.push('- Merge duplicate topics and update contradictory, obsolete or superseded notes.')
-    lines.push(
-      '- If all existing notes are healthy and no new item is worth saving, return a single noop action with a reason.'
-    )
-    lines.push('')
-  } else {
-    lines.push(
-      'Review the existing notes listed in the system prompt as well: prefer noop or update (merge into an existing slug); delete an existing note only when it is obsolete, contradicted, superseded or a redundant duplicate, with a non-empty reason (deleted notes go to the 7-day trash).'
-    )
-    lines.push('')
-  }
+  lines.push(
+    'Review the existing notes listed in the system prompt as well: prefer noop or update (merge into an existing slug); delete an existing note only when it is obsolete, contradicted, superseded or a redundant duplicate, with a non-empty reason (deleted notes go to the 7-day trash).'
+  )
+  lines.push('')
   lines.push('Return ONLY a single JSON object with this shape:')
   lines.push(
     '{"summary":"one short sentence","actions":[{"action":"add|update|delete|noop","slug":"semantic-english-kebab-slug-for-add-or-existing-slug-for-update-delete","title":"...","category":"reference|convention|temp","description":"...","why":"...","how":"...","expiresAt":"ISO 8601 or null","reason":"..."}]}'
   )
   lines.push(
-    auditExisting
-      ? 'Use "noop" when every existing note is healthy and nothing in these items is worth saving. Do not include any text outside the JSON object.'
-      : 'Use "noop" when nothing in these items is worth saving; that is the normal outcome for routine work. Do not include any text outside the JSON object.'
+    'Use "noop" when nothing in these items is worth saving; that is the normal outcome for routine work. Do not include any text outside the JSON object.'
+  )
+  return lines.join('\n')
+}
+
+function buildMergeSystemPrompt(
+  rules: string,
+  context: { targetSlug: string; goal: string; now: Date; maxNoteBytes: number }
+): string {
+  const ruleText = typeof rules === 'string' && rules.trim() ? rules.trim() : DEFAULT_EXTRACTION_RULES
+  const now =
+    context?.now instanceof Date && Number.isFinite(context.now.getTime()) ? context.now : new Date()
+  const maxNoteBytes =
+    typeof context?.maxNoteBytes === 'number' &&
+    Number.isFinite(context.maxNoteBytes) &&
+    context.maxNoteBytes > 0
+      ? Math.trunc(context.maxNoteBytes)
+      : MAX_NOTE_BYTES
+  const targetSlug = singleLine(context?.targetSlug)
+  const goal = singleLine(context?.goal)
+  const lines: string[] = []
+  lines.push(ruleText)
+  lines.push('')
+  lines.push('== Merge output contract (strict) ==')
+  lines.push(
+    'Return exactly one valid JSON object and nothing else: no Markdown, no code fences, no commentary.'
+  )
+  lines.push(
+    `Shape: {"action":"update","slug":"${targetSlug}","title":string,"category":"reference"|"convention"|"temp","description":string,"why":string,"how":string,"expiresAt":string|null,"reason":string}`
+  )
+  lines.push(`- action must be "update" and slug must stay "${targetSlug}".`)
+  lines.push(
+    '- Merge every note in this group into ONE concise, deduplicated canonical note: keep cross-task pitfall-prevention hard-won knowledge, remove overlaps, and strip single-point details that source/SQL/config/docs already answer.'
+  )
+  lines.push(
+    `- Keep title concise, description as one sentence, why explaining the concrete failure and how explaining how to apply; the rendered note must stay within ${maxNoteBytes} UTF-8 bytes.`
+  )
+  lines.push(
+    '- category "temp" requires an ISO 8601 expiresAt; for reference/convention set expiresAt to null.'
+  )
+  lines.push('- Never include secrets, tokens, passwords, cookies or private keys.')
+  lines.push(`Current time: ${now.toISOString()}`)
+  lines.push(`Canonical target slug: ${targetSlug}`)
+  lines.push(`Merge goal: ${goal || '(no goal provided)'}`)
+  return lines.join('\n')
+}
+
+function buildMergeUserContent(input: {
+  projectName: string
+  targetSlug: string
+  goal: string
+  notes: Note[]
+}): string {
+  const notes = Array.isArray(input.notes) ? input.notes : []
+  const lines: string[] = []
+  lines.push(`Project: ${singleLine(input.projectName)}`)
+  lines.push(`Canonical target slug: ${singleLine(input.targetSlug)}`)
+  lines.push(`Merge goal: ${singleLine(input.goal) || '(no goal provided)'}`)
+  lines.push(`Notes in this merge group: ${notes.length}`)
+  for (const note of notes) {
+    lines.push('')
+    lines.push(
+      `=== slug: ${note.slug} | category: ${note.category} | title: ${singleLine(
+        note.title
+      )} | expiresAt: ${note.expiresAt ?? 'null'} ===`
+    )
+    lines.push(`description: ${note.description}`)
+    lines.push(`why: ${note.why}`)
+    lines.push(`how: ${note.how}`)
+  }
+  lines.push('')
+  lines.push(
+    `Return ONLY the single JSON update object for slug "${singleLine(
+      input.targetSlug
+    )}" with the merged title, category, description, why, how, expiresAt and reason.`
   )
   return lines.join('\n')
 }
@@ -705,6 +808,381 @@ export function parseModelOutput(raw: string): {
     actions.push(normalized)
   })
   return { actions, summary, warnings }
+}
+
+// ---------------------------------------------------------------------------
+// Two-stage existing-memory audit parsing and validation
+
+interface AuditPlanDelete {
+  slug: string
+  reason?: string
+}
+
+interface AuditPlanMergeGroup {
+  targetSlug: string
+  sourceSlugs: string[]
+  goal: string
+}
+
+interface ParsedAuditPlan {
+  summary: string
+  deletes: AuditPlanDelete[]
+  mergeGroups: AuditPlanMergeGroup[]
+  warnings: string[]
+}
+
+function parseAuditPlanOutput(raw: string): ParsedAuditPlan {
+  const text = typeof raw === 'string' ? raw : ''
+  if (!text.trim()) {
+    throw new MemoryError(
+      'INVALID_MODEL_OUTPUT',
+      'Model did not return valid audit plan JSON: empty response'
+    )
+  }
+  let parsed: unknown
+  let found = false
+  let lastError = 'unrecognized JSON'
+  for (const candidate of jsonCandidatesFromText(text)) {
+    const attempt = tryParseJson(candidate)
+    if (attempt.ok) {
+      parsed = attempt.value
+      found = true
+      break
+    }
+    lastError = shorten(singleLine(attempt.error), 120) || 'invalid JSON'
+  }
+  if (!found) {
+    throw new MemoryError(
+      'INVALID_MODEL_OUTPUT',
+      `Model did not return valid audit plan JSON: ${lastError}`
+    )
+  }
+  if (!isRecord(parsed)) {
+    throw new MemoryError(
+      'INVALID_MODEL_OUTPUT',
+      'Model did not return valid audit plan JSON: expected a JSON object'
+    )
+  }
+  const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : ''
+  const warnings: string[] = []
+  const deletes: AuditPlanDelete[] = []
+  const rawDeletes = parsed.deletes
+  if (rawDeletes !== undefined) {
+    if (!Array.isArray(rawDeletes)) {
+      throw new MemoryError(
+        'INVALID_MODEL_OUTPUT',
+        'Model did not return valid audit plan JSON: "deletes" must be an array'
+      )
+    }
+    rawDeletes.forEach((entry, index) => {
+      if (!isRecord(entry)) {
+        warnings.push(`deletes[${index}] is not an object and was ignored`)
+        return
+      }
+      const slug = typeof entry.slug === 'string' ? entry.slug.trim() : ''
+      if (!slug) {
+        warnings.push(`deletes[${index}] is missing slug and was ignored`)
+        return
+      }
+      const reason = typeof entry.reason === 'string' ? entry.reason.trim() : ''
+      deletes.push(reason ? { slug, reason } : { slug })
+    })
+  }
+  const mergeGroups: AuditPlanMergeGroup[] = []
+  const rawGroups = parsed.mergeGroups
+  if (rawGroups !== undefined) {
+    if (!Array.isArray(rawGroups)) {
+      throw new MemoryError(
+        'INVALID_MODEL_OUTPUT',
+        'Model did not return valid audit plan JSON: "mergeGroups" must be an array'
+      )
+    }
+    rawGroups.forEach((entry, index) => {
+      if (!isRecord(entry)) {
+        warnings.push(`mergeGroups[${index}] is not an object and was ignored`)
+        return
+      }
+      const targetSlug = typeof entry.targetSlug === 'string' ? entry.targetSlug.trim() : ''
+      if (!targetSlug) {
+        warnings.push(`mergeGroups[${index}] is missing targetSlug and was ignored`)
+        return
+      }
+      const sourceSlugs = Array.isArray(entry.sourceSlugs)
+        ? entry.sourceSlugs
+            .filter((value): value is string => typeof value === 'string')
+            .map((value) => value.trim())
+            .filter((value) => value.length > 0)
+        : []
+      const goal = typeof entry.goal === 'string' ? entry.goal.trim() : ''
+      mergeGroups.push({ targetSlug, sourceSlugs, goal })
+    })
+  }
+  if (rawDeletes === undefined && rawGroups === undefined && !summary) {
+    throw new MemoryError(
+      'INVALID_MODEL_OUTPUT',
+      'Model did not return valid audit plan JSON: missing "deletes" and "mergeGroups"'
+    )
+  }
+  return { summary, deletes, mergeGroups, warnings }
+}
+
+interface ResolvedAuditPlan {
+  deleteActions: RawModelAction[]
+  groups: AuditPlanMergeGroup[]
+  skipEntries: ConsolidationActionPlan[]
+}
+
+function auditGroupSkipEntry(
+  targetSlug: string,
+  note: Note | undefined,
+  reason: string
+): ConsolidationActionPlan {
+  const entry: ConsolidationActionPlan = {
+    action: 'update',
+    status: 'skip',
+    targetSlug,
+    slug: targetSlug,
+    reason
+  }
+  if (note) {
+    entry.title = note.title
+    entry.category = note.category
+  }
+  return entry
+}
+
+function resolveAuditPlan(
+  parsed: ParsedAuditPlan,
+  existingNotes: Note[],
+  now: Date
+): ResolvedAuditPlan {
+  const notesBySlug = new Map(existingNotes.map((note) => [note.slug, note]))
+  const deleteActions: RawModelAction[] = []
+  const skipEntries: ConsolidationActionPlan[] = []
+  const deleteSlugs = new Set<string>()
+  for (const item of parsed.deletes) {
+    deleteSlugs.add(item.slug)
+    if (!notesBySlug.has(item.slug)) {
+      const entry: ConsolidationActionPlan = { action: 'delete', status: 'skip', reason: 'not-found' }
+      if (SLUG_PATTERN.test(item.slug)) {
+        entry.targetSlug = item.slug
+        entry.slug = item.slug
+      }
+      skipEntries.push(entry)
+      continue
+    }
+    const action: RawModelAction = { action: 'delete', slug: item.slug }
+    if (item.reason) action.reason = item.reason
+    deleteActions.push(action)
+  }
+
+  const groups: AuditPlanMergeGroup[] = []
+  const claimed = new Set<string>()
+  for (const group of parsed.mergeGroups) {
+    const targetSlug = group.targetSlug
+    const targetNote = notesBySlug.get(targetSlug)
+    if (!targetNote) {
+      skipEntries.push(auditGroupSkipEntry(targetSlug, undefined, 'not-found'))
+      continue
+    }
+    if (deleteSlugs.has(targetSlug)) {
+      skipEntries.push(auditGroupSkipEntry(targetSlug, targetNote, 'conflict-with-delete'))
+      continue
+    }
+    if (groups.length >= MAX_MERGE_GROUPS) {
+      skipEntries.push(auditGroupSkipEntry(targetSlug, targetNote, 'group-limit-reached'))
+      continue
+    }
+    if (claimed.has(targetSlug)) {
+      skipEntries.push(auditGroupSkipEntry(targetSlug, targetNote, 'duplicate-slug'))
+      continue
+    }
+    const seen = new Set<string>([targetSlug])
+    const sources: string[] = []
+    let hasClaimedSource = false
+    let protectedTempSkipped = false
+    for (const rawSource of group.sourceSlugs) {
+      const source = rawSource.trim()
+      if (!source || seen.has(source)) continue
+      seen.add(source)
+      if (deleteSlugs.has(source)) continue
+      const sourceNote = notesBySlug.get(source)
+      if (!sourceNote) {
+        const entry: ConsolidationActionPlan = {
+          action: 'delete',
+          status: 'skip',
+          reason: 'not-found'
+        }
+        if (SLUG_PATTERN.test(source)) {
+          entry.targetSlug = source
+          entry.slug = source
+        }
+        skipEntries.push(entry)
+        continue
+      }
+      if (isTempNoteProtectedFromDelete(sourceNote, now)) {
+        protectedTempSkipped = true
+        skipEntries.push({
+          action: 'delete',
+          status: 'skip',
+          targetSlug: sourceNote.slug,
+          slug: sourceNote.slug,
+          title: sourceNote.title,
+          category: sourceNote.category,
+          reason: 'protected-temp'
+        })
+        continue
+      }
+      if (claimed.has(source)) {
+        hasClaimedSource = true
+        continue
+      }
+      sources.push(source)
+    }
+    if (hasClaimedSource) {
+      skipEntries.push(auditGroupSkipEntry(targetSlug, targetNote, 'duplicate-slug'))
+      continue
+    }
+    if (sources.length === 0) {
+      if (!protectedTempSkipped) {
+        skipEntries.push(auditGroupSkipEntry(targetSlug, targetNote, 'no-sources'))
+      }
+      continue
+    }
+    if (sources.length + 1 > MAX_MERGE_GROUP_NOTES) {
+      skipEntries.push(auditGroupSkipEntry(targetSlug, targetNote, 'group-too-large'))
+      continue
+    }
+    claimed.add(targetSlug)
+    for (const source of sources) claimed.add(source)
+    groups.push({ targetSlug, sourceSlugs: sources, goal: group.goal })
+  }
+  return { deleteActions, groups, skipEntries }
+}
+
+function parseMergeModelOutput(
+  raw: string
+): { ok: true; value: RawModelAction } | { ok: false; reason: string } {
+  const text = typeof raw === 'string' ? raw : ''
+  if (!text.trim()) return { ok: false, reason: 'invalid-output' }
+  let parsed: unknown
+  let found = false
+  for (const candidate of jsonCandidatesFromText(text)) {
+    const attempt = tryParseJson(candidate)
+    if (attempt.ok) {
+      parsed = attempt.value
+      found = true
+      break
+    }
+  }
+  if (!found) return { ok: false, reason: 'invalid-output' }
+  let entry: unknown = parsed
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) return { ok: false, reason: 'invalid-output' }
+    entry = parsed[0]
+  } else if (isRecord(parsed) && !('action' in parsed) && Array.isArray(parsed.actions)) {
+    entry = parsed.actions[0]
+  }
+  const normalized = normalizeRawAction(entry)
+  if (!normalized) return { ok: false, reason: 'invalid-output' }
+  const action = typeof normalized.action === 'string' ? normalized.action.trim().toLowerCase() : 'update'
+  if (action !== 'update') return { ok: false, reason: 'invalid-action' }
+  normalized.action = 'update'
+  return { ok: true, value: normalized }
+}
+
+function validateMergeAction(input: {
+  parsed: RawModelAction
+  targetNote: Note
+  targetSlug: string
+  sourceSlugs: string[]
+  projectId: string
+  root: string
+  now: Date
+}): { ok: true; update: RawModelAction; deletes: RawModelAction[] } | { ok: false; reason: string } {
+  const { parsed, targetNote, targetSlug, sourceSlugs, projectId, root, now } = input
+  if (parsed.slug && parsed.slug.trim() !== targetSlug) {
+    return { ok: false, reason: 'slug-mismatch' }
+  }
+  const fields = validateCandidateFields({
+    title: parsed.title,
+    category: parsed.category,
+    description: parsed.description,
+    why: parsed.why,
+    how: parsed.how
+  })
+  if (!fields.ok) return { ok: false, reason: fields.reason }
+  if ([...fields.title].length > MAX_TITLE_LENGTH) {
+    return { ok: false, reason: 'title-too-long' }
+  }
+  if ([...fields.description].length > MAX_DESCRIPTION_LENGTH) {
+    return { ok: false, reason: 'description-too-long' }
+  }
+  let expiresAt: string | null = null
+  if (parsed.expiresAt !== undefined && parsed.expiresAt !== null) {
+    if (typeof parsed.expiresAt !== 'string') {
+      return { ok: false, reason: 'invalid-expires-at' }
+    }
+    const trimmed = parsed.expiresAt.trim()
+    if (trimmed) {
+      const normalized = normalizeExpiresAtValue(trimmed)
+      if (normalized === null) return { ok: false, reason: 'invalid-expires-at' }
+      expiresAt = normalized
+    }
+  }
+  if (fields.category === 'temp' && !expiresAt) {
+    return { ok: false, reason: 'temp-requires-expires-at' }
+  }
+  if (findSecretField(fields)) {
+    return { ok: false, reason: 'secret-detected' }
+  }
+  if (
+    isRejectedCandidate(
+      projectId,
+      { title: fields.title, description: fields.description },
+      root
+    )
+  ) {
+    return { ok: false, reason: 'rejected' }
+  }
+  const history = foldHistory(targetNote, fields.why, fields.how)
+  const bytes = estimateNoteBytes({
+    id: targetNote.id,
+    slug: targetSlug,
+    title: fields.title,
+    category: fields.category,
+    description: fields.description,
+    why: fields.why,
+    how: fields.how,
+    expiresAt,
+    updated: now.toISOString(),
+    source: 'auto',
+    history
+  })
+  if (bytes > MAX_NOTE_BYTES) {
+    return { ok: false, reason: 'note-too-large' }
+  }
+  const reason =
+    typeof parsed.reason === 'string' && parsed.reason.trim()
+      ? parsed.reason.trim()
+      : `merged ${sourceSlugs.length + 1} notes into ${targetSlug}`
+  const update: RawModelAction = {
+    action: 'update',
+    slug: targetSlug,
+    title: fields.title,
+    category: fields.category,
+    description: fields.description,
+    why: fields.why,
+    how: fields.how,
+    expiresAt,
+    reason
+  }
+  const deletes: RawModelAction[] = sourceSlugs.map((sourceSlug) => ({
+    action: 'delete',
+    slug: sourceSlug,
+    reason: `merged into ${targetSlug}`
+  }))
+  return { ok: true, update, deletes }
 }
 
 // ---------------------------------------------------------------------------
@@ -2573,6 +3051,304 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
 // ---------------------------------------------------------------------------
 // Consolidation run
 
+// ---------------------------------------------------------------------------
+// Two-stage existing-memory audit pipeline (thin global plan + per-group merge)
+
+function simulateNotesAfterPlan(
+  notes: Note[],
+  plan: ConsolidationActionPlan[],
+  now: Date,
+  options: { includeAdds: boolean }
+): Note[] {
+  const bySlug = new Map(notes.map((note) => [note.slug, note]))
+  for (const entry of plan) {
+    if (!entry || entry.status !== 'apply') continue
+    if (entry.action === 'delete') {
+      const slug = entry.targetSlug || entry.slug
+      if (slug) bySlug.delete(slug)
+      continue
+    }
+    if (entry.action === 'update') {
+      const slug = entry.targetSlug || entry.slug
+      const existing = slug ? bySlug.get(slug) : undefined
+      if (!existing) continue
+      bySlug.set(existing.slug, {
+        ...existing,
+        title: entry.title ?? existing.title,
+        category: entry.category ?? existing.category,
+        description: entry.description ?? existing.description,
+        why: entry.why ?? existing.why,
+        how: entry.how ?? existing.how,
+        expiresAt: 'expiresAt' in entry ? entry.expiresAt ?? null : existing.expiresAt,
+        updated: now.toISOString()
+      })
+      continue
+    }
+    if (entry.action === 'add' && options.includeAdds && entry.slug) {
+      bySlug.set(entry.slug, {
+        id: 'note_preview',
+        slug: entry.slug,
+        title: entry.title ?? '',
+        category: entry.category ?? 'reference',
+        description: entry.description ?? '',
+        updated: now.toISOString(),
+        expiresAt: entry.expiresAt ?? null,
+        source: 'auto',
+        why: entry.why ?? '',
+        how: entry.how ?? '',
+        content: '',
+        historyCount: 0
+      })
+    }
+  }
+  return [...bySlug.values()]
+}
+
+function combineOutcomes(
+  first: PlanAndApplyOutcome | null,
+  second: PlanAndApplyOutcome | null
+): PlanAndApplyOutcome {
+  const left = first ?? { plan: [], added: 0, updated: 0, deleted: 0, skipped: 0 }
+  const right = second ?? { plan: [], added: 0, updated: 0, deleted: 0, skipped: 0 }
+  return {
+    plan: [...left.plan, ...right.plan],
+    added: left.added + right.added,
+    updated: left.updated + right.updated,
+    deleted: left.deleted + right.deleted,
+    skipped: left.skipped + right.skipped
+  }
+}
+
+interface TwoStageAuditInput {
+  projectId: string
+  root: string
+  now: Date
+  dryRun: boolean
+  trigger: string
+  items: CollectedItem[]
+  existingNotes: Note[]
+  rules: string
+  rejected: RejectedEntry[]
+  maxNotes: number
+  projectName: string
+  signal?: AbortSignal
+  invokeModel: (system: string, user: string) => Promise<{ content: string; tokens: TokenUsage }>
+}
+
+interface TwoStageAuditResult {
+  outcome: PlanAndApplyOutcome
+  tokens: TokenUsage
+  summary: string
+}
+
+async function runTwoStageAudit(input: TwoStageAuditInput): Promise<TwoStageAuditResult> {
+  const {
+    projectId,
+    root,
+    now,
+    dryRun,
+    trigger,
+    items,
+    existingNotes,
+    rules,
+    rejected,
+    maxNotes,
+    projectName,
+    signal,
+    invokeModel
+  } = input
+  let tokens = emptyTokens()
+  const summaryParts: string[] = []
+  let currentNotes = existingNotes.slice()
+  let incrementalOutcome: PlanAndApplyOutcome | null = null
+  let incrementalActions: RawModelAction[] | null = null
+
+  // Incremental items first: consume new work items with the existing single-stage contract,
+  // then audit the updated existing notes with the two-stage pipeline.
+  if (items.length > 0) {
+    const systemPrompt = buildSystemPrompt(rules, {
+      existing: existingNotes,
+      rejected,
+      now,
+      maxNotes,
+      maxNoteBytes: MAX_NOTE_BYTES,
+      auditExisting: false
+    })
+    const userContent = buildUserContent(items, now, projectName, {
+      auditExisting: false,
+      existingCount: existingNotes.length
+    })
+    const incremental = await invokeModel(systemPrompt, userContent)
+    tokens = addTokens(tokens, incremental.tokens)
+    const parsed = parseModelOutput(incremental.content)
+    if (parsed.summary) summaryParts.push(parsed.summary)
+    incrementalActions = parsed.actions
+    incrementalOutcome = planAndApplyActions({
+      projectId,
+      root,
+      now,
+      dryRun: true,
+      auditExisting: false,
+      trigger,
+      actions: parsed.actions,
+      existingNotes,
+      maxNotes
+    })
+    currentNotes = simulateNotesAfterPlan(existingNotes, incrementalOutcome.plan, now, {
+      includeAdds: !dryRun
+    })
+  }
+
+  const auditNotes = currentNotes
+  const notesBySlug = new Map(auditNotes.map((note) => [note.slug, note]))
+
+  // Stage 1: global light planning over the thin index only.
+  const stage1System = buildSystemPrompt(rules, {
+    existing: auditNotes,
+    rejected: [],
+    now,
+    maxNotes,
+    maxNoteBytes: MAX_NOTE_BYTES,
+    auditExisting: true
+  })
+  const stage1User = buildUserContent([], now, projectName, {
+    auditExisting: true,
+    existingCount: auditNotes.length
+  })
+  const stage1 = await invokeModel(stage1System, stage1User)
+  tokens = addTokens(tokens, stage1.tokens)
+  const parsedAudit = parseAuditPlanOutput(stage1.content)
+  if (parsedAudit.summary) summaryParts.push(parsedAudit.summary)
+  const resolved = resolveAuditPlan(parsedAudit, auditNotes, now)
+  const groupSkips: ConsolidationActionPlan[] = [...resolved.skipEntries]
+
+  // Stage 2: local deep merge per valid group; a failed group never deletes its sources.
+  const mergeResults: Array<{ update: RawModelAction; deletes: RawModelAction[] }> = []
+  for (const group of resolved.groups) {
+    if (signal?.aborted) {
+      throw new MemoryError('MODEL_REQUEST_FAILED', 'Audit merge was aborted.')
+    }
+    const targetNote = notesBySlug.get(group.targetSlug)
+    const sourceNotes = group.sourceSlugs
+      .map((slug) => notesBySlug.get(slug))
+      .filter((note): note is Note => Boolean(note))
+    if (!targetNote || sourceNotes.length !== group.sourceSlugs.length) {
+      groupSkips.push(auditGroupSkipEntry(group.targetSlug, targetNote, 'not-found'))
+      continue
+    }
+    const mergeSystem = buildMergeSystemPrompt(rules, {
+      targetSlug: group.targetSlug,
+      goal: group.goal,
+      now,
+      maxNoteBytes: MAX_NOTE_BYTES
+    })
+    const mergeUser = buildMergeUserContent({
+      projectName,
+      targetSlug: group.targetSlug,
+      goal: group.goal,
+      notes: [targetNote, ...sourceNotes]
+    })
+    let mergeContent = ''
+    try {
+      const mergeCall = await invokeModel(mergeSystem, mergeUser)
+      tokens = addTokens(tokens, mergeCall.tokens)
+      mergeContent = mergeCall.content
+    } catch (error) {
+      if (signal?.aborted) throw error
+      groupSkips.push(auditGroupSkipEntry(group.targetSlug, targetNote, 'merge-failed'))
+      continue
+    }
+    const parsedMerge = parseMergeModelOutput(mergeContent)
+    if (!parsedMerge.ok) {
+      groupSkips.push(auditGroupSkipEntry(group.targetSlug, targetNote, parsedMerge.reason))
+      continue
+    }
+    const validated = validateMergeAction({
+      parsed: parsedMerge.value,
+      targetNote,
+      targetSlug: group.targetSlug,
+      sourceSlugs: group.sourceSlugs,
+      projectId,
+      root,
+      now
+    })
+    if (!validated.ok) {
+      groupSkips.push(auditGroupSkipEntry(group.targetSlug, targetNote, validated.reason))
+      continue
+    }
+    mergeResults.push({ update: validated.update, deletes: validated.deletes })
+  }
+
+  // All model stages succeeded: apply the incremental plan first (non-dry runs), then audit.
+  let applyNotes = auditNotes
+  if (!dryRun && incrementalActions) {
+    incrementalOutcome = planAndApplyActions({
+      projectId,
+      root,
+      now,
+      dryRun: false,
+      auditExisting: false,
+      trigger,
+      actions: incrementalActions,
+      existingNotes,
+      maxNotes
+    })
+    applyNotes = listNotes(projectId, root)
+  }
+
+  // Apply stage-1 deletes and stage-2 updates first; only successful updates release source deletes.
+  const deleteCount = resolved.deleteActions.length
+  const firstActions: RawModelAction[] = [
+    ...resolved.deleteActions,
+    ...mergeResults.map((result) => result.update)
+  ]
+  const batch1 = planAndApplyActions({
+    projectId,
+    root,
+    now,
+    dryRun,
+    auditExisting: true,
+    trigger,
+    actions: firstActions,
+    existingNotes: applyNotes,
+    maxNotes
+  })
+  const sourceDeletes: RawModelAction[] = []
+  for (let index = 0; index < mergeResults.length; index++) {
+    const entry = batch1.plan[deleteCount + index]
+    const success = Boolean(entry && (dryRun ? entry.status === 'apply' : entry.status === 'applied'))
+    if (success) sourceDeletes.push(...mergeResults[index].deletes)
+  }
+  let batch2: PlanAndApplyOutcome | null = null
+  if (sourceDeletes.length > 0) {
+    batch2 = planAndApplyActions({
+      projectId,
+      root,
+      now,
+      dryRun,
+      auditExisting: true,
+      trigger,
+      actions: sourceDeletes,
+      existingNotes: dryRun ? auditNotes : listNotes(projectId, root),
+      maxNotes
+    })
+  }
+  const auditPlan: ConsolidationActionPlan[] = [
+    ...batch1.plan,
+    ...(batch2 ? batch2.plan : []),
+    ...groupSkips
+  ]
+  const auditOutcome: PlanAndApplyOutcome = {
+    plan: auditPlan,
+    added: batch1.added + (batch2 ? batch2.added : 0),
+    updated: batch1.updated + (batch2 ? batch2.updated : 0),
+    deleted: batch1.deleted + (batch2 ? batch2.deleted : 0),
+    skipped: batch1.skipped + (batch2 ? batch2.skipped : 0) + groupSkips.length
+  }
+  const outcome = combineOutcomes(incrementalOutcome, auditOutcome)
+  return { outcome, tokens, summary: summaryParts.filter(Boolean).join(' ') }
+}
+
 export function collectProgressPatch(
   collectResult: CollectResult | null | undefined
 ): { sessionWatermarks?: Record<string, number>; sourceWatermarks?: SourceWatermarks } {
@@ -2789,57 +3565,81 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
     }
 
     const rejected = getRejected(projectId, root)
-    const systemPrompt = buildSystemPrompt(resolveRules(config, meta), {
-      existing: existingNotes,
-      rejected,
-      now,
-      maxNotes,
-      maxNoteBytes: MAX_NOTE_BYTES,
-      auditExisting
-    })
-    const userContent = buildUserContent(items, now, meta.name, {
-      auditExisting,
-      existingCount: existingNotes.length
-    })
-
-    let rawOutput = ''
-    let tokens: TokenUsage = emptyTokens()
-    if (isCli) {
-      const cliResult = await callAgentCli(eff, {
-        agentRunner: input.agentRunner,
-        system: systemPrompt,
-        user: userContent,
-        cwd: meta.path,
-        signal: input.signal
-      })
-      rawOutput = cliResult.content
-      tokens = cliResult.tokens
-    } else {
-      const httpResult = await callOpenAiHttp(eff, {
-        apiKey,
-        system: systemPrompt,
-        user: userContent,
-        fetchImpl: input.fetchImpl,
-        signal: input.signal
-      })
-      rawOutput = httpResult.content
-      tokens = httpResult.tokens
-      tokensSoFar = tokens
+    const rules = resolveRules(config, meta)
+    const invokeModel = async (
+      system: string,
+      user: string
+    ): Promise<{ content: string; tokens: TokenUsage }> => {
+      const result = isCli
+        ? await callAgentCli(eff, {
+            agentRunner: input.agentRunner,
+            system,
+            user,
+            cwd: meta.path,
+            signal: input.signal
+          })
+        : await callOpenAiHttp(eff, {
+            apiKey,
+            system,
+            user,
+            fetchImpl: input.fetchImpl,
+            signal: input.signal
+          })
+      tokensSoFar = addTokens(tokensSoFar, result.tokens)
+      return result
     }
 
-    const parsed = parseModelOutput(rawOutput)
-    const summary = parsed.summary
-    const outcome = planAndApplyActions({
-      projectId,
-      root,
-      now,
-      dryRun,
-      auditExisting,
-      trigger: requestedTrigger,
-      actions: parsed.actions,
-      existingNotes,
-      maxNotes
-    })
+    let summary = ''
+    let tokens: TokenUsage = emptyTokens()
+    let outcome: PlanAndApplyOutcome
+    if (auditExisting && existingNotes.length > 0) {
+      const pipeline = await runTwoStageAudit({
+        projectId,
+        root,
+        now,
+        dryRun,
+        trigger: requestedTrigger,
+        items,
+        existingNotes,
+        rules,
+        rejected,
+        maxNotes,
+        projectName: meta.name,
+        signal: input.signal,
+        invokeModel
+      })
+      outcome = pipeline.outcome
+      tokens = pipeline.tokens
+      summary = pipeline.summary
+    } else {
+      const systemPrompt = buildSystemPrompt(rules, {
+        existing: existingNotes,
+        rejected,
+        now,
+        maxNotes,
+        maxNoteBytes: MAX_NOTE_BYTES,
+        auditExisting: false
+      })
+      const userContent = buildUserContent(items, now, meta.name, {
+        auditExisting: false,
+        existingCount: existingNotes.length
+      })
+      const modelResult = await invokeModel(systemPrompt, userContent)
+      tokens = modelResult.tokens
+      const parsed = parseModelOutput(modelResult.content)
+      summary = parsed.summary
+      outcome = planAndApplyActions({
+        projectId,
+        root,
+        now,
+        dryRun,
+        auditExisting: false,
+        trigger: requestedTrigger,
+        actions: parsed.actions,
+        existingNotes,
+        maxNotes
+      })
+    }
 
     if (!dryRun) {
       const swept = sweepExpired(projectId, now, { root, commit: false })
