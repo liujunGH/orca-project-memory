@@ -26,6 +26,7 @@ const {
   VIEWS,
   WEEKDAYS,
   ZH,
+  TRASH_RETENTION_DAYS,
   actionLabel,
   buildApplyContext,
   buildMaxNotesOverridePatch,
@@ -119,6 +120,9 @@ const {
   togglePlanSelection,
   translate,
   translatePlural,
+  trashReasonLabel,
+  trashRemainingDays,
+  trashRemainingLabel,
   uniqueModels,
   validateNoteDraft,
   weekdayLabel,
@@ -273,6 +277,7 @@ test('every UI domain has non-empty bilingual copy', () => {
     ['consolidate', /^(consolidate|run)\./],
     ['plan', /^(plan|action|planStatus|resultStatus|mode)\./],
     ['project', /^project\./],
+    ['trash', /^trash\./],
     ['runs', /^runs\./],
     ['global', /^global\./],
     ['rules', /^rules\./],
@@ -826,6 +831,11 @@ test('localizeErrorMessage translates parameterized backend failures to Chinese'
       '未找到项目：x。请选择一个已注册的项目，或传入项目路径。'
     ],
     ['Note not found: abc', '未找到记忆：abc'],
+    ['Trash entry not found: trash-1', '未找到回收站条目：trash-1'],
+    ['Trash entry has expired: trash-1', '回收站条目已过期：trash-1'],
+    ['Trash id is required.', '需要回收站条目 ID。'],
+    ['Invalid trash id.', '回收站条目 ID 无效。'],
+    ['Trash entry content is not restorable.', '回收站条目内容无法恢复。'],
     ['Unknown commit: deadbeef', '未知提交：deadbeef'],
     ['Invalid expiresAt: nope', '过期时间无效：nope'],
     ['Unable to allocate a unique slug for "A B".', '无法为“A B”生成唯一 slug。'],
@@ -2533,6 +2543,55 @@ test('formatExpiry reports expired, days, hours, minutes and under-a-minute coun
   assert.equal(formatExpiry(at(2.5 * 86_400_000), t, 'zh-CN'), '2 天后过期')
   assert.equal(formatExpiry(t + 3 * 3_600_000, t, 'zh-CN'), '3 小时后过期')
   assert.equal(formatExpiry(at(5 * 60_000), t), '5 分钟后过期')
+})
+
+test('trash helpers format remaining days, expiry fallbacks and localized reasons', () => {
+  const now = Date.parse('2026-12-25T00:00:00.000Z')
+  assert.equal(TRASH_RETENTION_DAYS, 7)
+  assert.equal(trashRemainingDays({ remainingDays: 3 }, now), 3)
+  assert.equal(trashRemainingDays({ remainingDays: -2 }, now), 0)
+  assert.equal(
+    trashRemainingDays({ expiresAt: '2026-12-31T12:00:00.000Z' }, now),
+    7
+  )
+  assert.equal(
+    trashRemainingDays({ expiresAt: '2026-12-25T01:00:00.000Z' }, now),
+    1
+  )
+  assert.equal(
+    trashRemainingDays({ expiresAt: '2026-12-24T23:00:00.000Z' }, now),
+    0
+  )
+  assert.equal(trashRemainingDays({ expiresAt: 'not-a-date' }, now), 0)
+  assert.equal(trashRemainingDays({}, now), 0)
+  assert.equal(trashRemainingDays(null, now), 0)
+
+  assert.equal(trashRemainingLabel('en', { remainingDays: 7 }), 'Recoverable for 7 more day(s)')
+  assert.equal(trashRemainingLabel('zh-CN', { remainingDays: 7 }), '剩余 7 天可找回')
+  assert.equal(
+    trashRemainingLabel('en', { expiresAt: '2026-12-27T00:00:00.000Z' }, now),
+    'Recoverable for 2 more day(s)'
+  )
+
+  assert.equal(trashReasonLabel('en', 'manual'), 'Manual deletion')
+  assert.equal(trashReasonLabel('zh-CN', 'manual'), '手动删除')
+  assert.equal(trashReasonLabel('en', 'rejected'), 'Deleted & rejected')
+  assert.equal(trashReasonLabel('zh-CN', 'rejected'), '删除并拒绝')
+  assert.equal(trashReasonLabel('en', ''), 'Not recorded')
+  assert.equal(trashReasonLabel('zh-CN', '  '), '未记录')
+  assert.equal(trashReasonLabel('en', 'acceptance pollution'), 'acceptance pollution')
+  assert.equal(trashReasonLabel('zh-CN', '验收污染'), '验收污染')
+
+  assert.equal(EN['trash.heading'], 'Recycle bin (recoverable within 7 days)')
+  assert.equal(ZH['trash.heading'], '回收站（7 天内可找回）')
+  assert.equal(EN['trash.restore'], 'Restore')
+  assert.equal(ZH['trash.restore'], '恢复')
+  assert.equal(EN['trash.purge'], 'Delete permanently')
+  assert.equal(ZH['trash.purge'], '彻底删除')
+  assert.equal(EN['notice.trashRestored'], 'Restored memory: {title}')
+  assert.equal(ZH['notice.trashRestored'], '已恢复记忆：{title}')
+  assert.equal(EN['notice.trashPurged'], 'Permanently deleted: {title}')
+  assert.equal(ZH['notice.trashPurged'], '已彻底删除：{title}')
 })
 
 test('shortSha trims, lowercases and truncates to seven characters', () => {

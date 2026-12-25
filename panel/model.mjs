@@ -35,6 +35,7 @@ export const DEFAULT_MAX_NOTES = 0
 export const MIN_MAX_NOTES = 20
 export const MAX_MAX_NOTES = 1000
 export const SOFT_NOTE_REMINDER_THRESHOLD = 80
+export const TRASH_RETENTION_DAYS = 7
 
 // ---------------------------------------------------------------------------------------------
 // Dictionaries
@@ -348,6 +349,8 @@ const EN = {
   'notice.sweepDone': 'Removed {n} expired memories',
   'notice.cliInstalled': 'CLI helper installed at {path}.',
   'notice.cliNotInstalled': 'CLI helper was not installed at {path}.',
+  'notice.trashRestored': 'Restored memory: {title}',
+  'notice.trashPurged': 'Permanently deleted: {title}',
 
   // Rules tab
   'rules.heading': 'Extraction rules',
@@ -600,6 +603,25 @@ const EN = {
   'global.loading': 'Loading global defaults',
   'global.errorTitle': 'Global defaults unavailable',
   'global.errorDesc': 'Global defaults could not be loaded. Press Refresh to try again.',
+
+  // Recycle bin
+  'trash.heading': 'Recycle bin (recoverable within 7 days)',
+  'trash.countLabel': '{n} recoverable',
+  'trash.empty': 'No deleted memories in the last 7 days.',
+  'trash.daysLeft': 'Recoverable for {n} more day(s)',
+  'trash.deletedAt': 'Deleted {date}',
+  'trash.reasonLabel': 'Reason: {reason}',
+  'trash.reasonManual': 'Manual deletion',
+  'trash.reasonRejected': 'Deleted & rejected',
+  'trash.reasonUnknown': 'Not recorded',
+  'trash.showContent': 'Show content',
+  'trash.hideContent': 'Hide content',
+  'trash.restore': 'Restore',
+  'trash.restoring': 'Restoring…',
+  'trash.purge': 'Delete permanently',
+  'trash.purging': 'Deleting…',
+  'trash.contentLabel': 'Deleted content',
+  'trash.listLabel': 'Recycled memories',
 
   // Note form validation
   'noteForm.errorTitleRequired': 'Title is required.',
@@ -913,6 +935,8 @@ const ZH = {
   'notice.sweepDone': '已清理 {n} 条过期记忆',
   'notice.cliInstalled': 'CLI 助手已安装到 {path}。',
   'notice.cliNotInstalled': 'CLI 助手未安装到 {path}。',
+  'notice.trashRestored': '已恢复记忆：{title}',
+  'notice.trashPurged': '已彻底删除：{title}',
 
   // Rules tab
   'rules.heading': '提炼规则',
@@ -1151,6 +1175,25 @@ const ZH = {
   'global.loading': '正在加载全局默认设置',
   'global.errorTitle': '全局默认设置加载失败',
   'global.errorDesc': '无法加载全局默认设置，请点击刷新重试。',
+
+  // Recycle bin
+  'trash.heading': '回收站（7 天内可找回）',
+  'trash.countLabel': '{n} 条可找回',
+  'trash.empty': '近 7 天没有可找回的已删除记忆。',
+  'trash.daysLeft': '剩余 {n} 天可找回',
+  'trash.deletedAt': '删除于 {date}',
+  'trash.reasonLabel': '删除原因：{reason}',
+  'trash.reasonManual': '手动删除',
+  'trash.reasonRejected': '删除并拒绝',
+  'trash.reasonUnknown': '未记录',
+  'trash.showContent': '展开正文',
+  'trash.hideContent': '收起正文',
+  'trash.restore': '恢复',
+  'trash.restoring': '恢复中…',
+  'trash.purge': '彻底删除',
+  'trash.purging': '删除中…',
+  'trash.contentLabel': '已删除正文',
+  'trash.listLabel': '回收站条目',
 
   // Note form validation
   'noteForm.errorTitleRequired': '请填写标题。',
@@ -1440,6 +1483,9 @@ const ERROR_EXACT_ZH = {
   'Project storage is unreadable': '无法读取项目存储。',
   'Consolidation input is required.': '需要整理参数。',
   'Project id is required.': '需要项目 ID。',
+  'Trash id is required.': '需要回收站条目 ID。',
+  'Invalid trash id.': '回收站条目 ID 无效。',
+  'Trash entry content is not restorable.': '回收站条目内容无法恢复。',
   'scheduleOverride must be an object or null': '定时覆盖必须是对象或 null。',
   'modelOverride must be an object or null': '模型覆盖必须是对象或 null。',
   'maxNotes must be 0 (unlimited) or an integer between 20 and 1000.':
@@ -1480,6 +1526,12 @@ function localizeErrorMessageInner(locale, message, depth) {
 
   match = /^Note not found:\s*(.+)$/.exec(trimmed)
   if (match) return redactSecrets(`未找到记忆：${match[1]}`)
+
+  match = /^Trash entry not found:\s*(.+)$/.exec(trimmed)
+  if (match) return redactSecrets(`未找到回收站条目：${match[1]}`)
+
+  match = /^Trash entry has expired:\s*(.+)$/.exec(trimmed)
+  if (match) return redactSecrets(`回收站条目已过期：${match[1]}`)
 
   match = /^Unknown commit:\s*(.+)$/.exec(trimmed)
   if (match) return redactSecrets(`未知提交：${match[1]}`)
@@ -1815,6 +1867,35 @@ export function formatExpiry(expiresAt, now = Date.now(), locale = 'zh-CN') {
   const minutes = Math.floor(diff / 60_000)
   if (minutes >= 1) return translate(locale, 'expiry.inMinutes', { n: minutes })
   return translate(locale, 'expiry.inLessMinute')
+}
+
+export function trashRemainingDays(entry, now = Date.now()) {
+  const source = entry && typeof entry === 'object' ? entry : {}
+  const provided = source.remainingDays
+  if (typeof provided === 'number' && Number.isFinite(provided)) {
+    return Math.max(0, Math.floor(provided))
+  }
+  const expiresAt =
+    typeof source.expiresAt === 'string' && source.expiresAt.trim() ? source.expiresAt : ''
+  if (!expiresAt) return 0
+  const then = toTimestamp(expiresAt)
+  if (!Number.isFinite(then)) return 0
+  const nowMs = normalizeNow(now)
+  const diff = then - nowMs
+  if (diff <= 0) return 0
+  return Math.ceil(diff / 86_400_000)
+}
+
+export function trashRemainingLabel(locale, entry, now = Date.now()) {
+  return translate(locale, 'trash.daysLeft', { n: trashRemainingDays(entry, now) })
+}
+
+export function trashReasonLabel(locale, reason) {
+  const value = typeof reason === 'string' ? reason.trim() : ''
+  if (!value) return translate(locale, 'trash.reasonUnknown')
+  if (value === 'manual') return translate(locale, 'trash.reasonManual')
+  if (value === 'rejected') return translate(locale, 'trash.reasonRejected')
+  return value
 }
 
 export function shortSha(sha) {

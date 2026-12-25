@@ -21,7 +21,7 @@ Default root: `~/.orca/project-memory/` (override with `ORCA_PROJECT_MEMORY_HOME
 
 ```text
 ~/.orca/project-memory/
-├── config.json                # Global defaults (execution engine, schedule, max notes, global rules)
+├── config.json                # Global defaults (execution engine, schedule, max notes, audit auto-delete, global rules)
 ├── secrets.json               # Restricted API key store (0600; never log or commit)
 ├── runs.json                  # Cross-project async run & token ledger (latest 200 entries)
 ├── bin/pmem.mjs               # Zero-dependency one-shot CLI (not a persistent MCP server)
@@ -30,6 +30,7 @@ Default root: `~/.orca/project-memory/` (override with `ORCA_PROJECT_MEMORY_HOME
     ├── MEMORY.md              # Auto-generated compact index (do not hand-edit)
     ├── topics/<slug>.md       # Topic notes (≤3KB each, with Why / How to apply)
     ├── rejected.json          # Blocklist preventing consolidation from re-adding deleted notes
+    ├── trash/                 # 7-day recycle bin (<trashId>.json metadata + <trashId>.md backup)
     └── watermark.json         # Incremental collection watermark (ignored by local .git)
 ```
 
@@ -118,7 +119,15 @@ orca plugin dev request local.project-memory pm.rollback \
 # Delete a note and blocklist it so future consolidations never re-add it
 orca plugin dev request local.project-memory pm.deleteNote \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","slug":"<slug>","reject":true}' --json
+
+# Restore a deleted note (within 7 days) or permanently purge a trash entry
+orca plugin dev request local.project-memory pm.restoreTrash \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","trashId":"<trash-id>"}' --json
+orca plugin dev request local.project-memory pm.purgeTrash \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","trashId":"<trash-id>"}' --json
 ```
+
+Scheduled and catch-up audits (`trigger: "scheduled"` / `"catch-up"`) auto-apply adds, updates and compliant deletes by default (`auditAutoDelete` defaults to `true`); set `"auditAutoDelete": false` in `config.json` only when a persisted dry-run preview is explicitly wanted. Deleted notes stay recoverable for 7 days in `<project>/trash/`, and expired entries are purged automatically on project loads and after consolidation.
 
 ---
 

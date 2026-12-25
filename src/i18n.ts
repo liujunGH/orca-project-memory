@@ -316,7 +316,26 @@ const EN = {
   'settings.maintenanceHelp': 'Sweep removes expired temp memories. Reinstall writes the CLI helper to the plugin root.',
   'notice.sweepDone': 'Removed {n} expired memories',
   'notice.cliInstalled': 'CLI helper installed at {path}.',
-  'notice.cliNotInstalled': 'CLI helper was not installed at {path}.'
+  'notice.cliNotInstalled': 'CLI helper was not installed at {path}.',
+  'notice.trashRestored': 'Restored memory: {title}',
+  'notice.trashPurged': 'Permanently deleted: {title}',
+  'trash.heading': 'Recycle bin (recoverable within 7 days)',
+  'trash.countLabel': '{n} recoverable',
+  'trash.empty': 'No deleted memories in the last 7 days.',
+  'trash.daysLeft': 'Recoverable for {n} more day(s)',
+  'trash.deletedAt': 'Deleted {date}',
+  'trash.reasonLabel': 'Reason: {reason}',
+  'trash.reasonManual': 'Manual deletion',
+  'trash.reasonRejected': 'Deleted & rejected',
+  'trash.reasonUnknown': 'Not recorded',
+  'trash.showContent': 'Show content',
+  'trash.hideContent': 'Hide content',
+  'trash.restore': 'Restore',
+  'trash.restoring': 'Restoring…',
+  'trash.purge': 'Delete permanently',
+  'trash.purging': 'Deleting…',
+  'trash.contentLabel': 'Deleted content',
+  'trash.listLabel': 'Recycled memories'
 } as const
 
 export type MessageKey = keyof typeof EN
@@ -637,7 +656,26 @@ const ZH: Record<MessageKey, string> = {
   'settings.maintenanceHelp': '「立即清理过期记忆」会删除已到期的临时记忆；「重新安装 CLI 助手」会把 CLI 助手写入插件根目录。',
   'notice.sweepDone': '已清理 {n} 条过期记忆',
   'notice.cliInstalled': 'CLI 助手已安装到 {path}。',
-  'notice.cliNotInstalled': 'CLI 助手未安装到 {path}。'
+  'notice.cliNotInstalled': 'CLI 助手未安装到 {path}。',
+  'notice.trashRestored': '已恢复记忆：{title}',
+  'notice.trashPurged': '已彻底删除：{title}',
+  'trash.heading': '回收站（7 天内可找回）',
+  'trash.countLabel': '{n} 条可找回',
+  'trash.empty': '近 7 天没有可找回的已删除记忆。',
+  'trash.daysLeft': '剩余 {n} 天可找回',
+  'trash.deletedAt': '删除于 {date}',
+  'trash.reasonLabel': '删除原因：{reason}',
+  'trash.reasonManual': '手动删除',
+  'trash.reasonRejected': '删除并拒绝',
+  'trash.reasonUnknown': '未记录',
+  'trash.showContent': '展开正文',
+  'trash.hideContent': '收起正文',
+  'trash.restore': '恢复',
+  'trash.restoring': '恢复中…',
+  'trash.purge': '彻底删除',
+  'trash.purging': '删除中…',
+  'trash.contentLabel': '已删除正文',
+  'trash.listLabel': '回收站条目'
 }
 
 function containsChinese(tag: string | undefined): boolean {
@@ -850,6 +888,9 @@ export function localizeErrorMessage(locale: ResolvedLocale, message: string): s
     'Project storage is unreadable': '无法读取项目存储。',
     'Consolidation input is required.': '需要整理参数。',
     'Project id is required.': '需要项目 ID。',
+    'Trash id is required.': '需要回收站条目 ID。',
+    'Invalid trash id.': '回收站条目 ID 无效。',
+    'Trash entry content is not restorable.': '回收站条目内容无法恢复。',
     'scheduleOverride must be an object or null': '定时覆盖必须是对象或 null。',
     'modelOverride must be an object or null': '模型覆盖必须是对象或 null。',
     'No applicable plan actions selected.': '请至少选择一条可执行的建议。',
@@ -860,6 +901,10 @@ export function localizeErrorMessage(locale: ResolvedLocale, message: string): s
   if (match) return `未找到项目：${match[1]}`
   match = /^Note not found:\s*(.+)$/.exec(value)
   if (match) return `未找到记忆：${match[1]}`
+  match = /^Trash entry not found:\s*(.+)$/.exec(value)
+  if (match) return `未找到回收站条目：${match[1]}`
+  match = /^Trash entry has expired:\s*(.+)$/.exec(value)
+  if (match) return `回收站条目已过期：${match[1]}`
   match = /^Unknown commit:\s*(.+)$/.exec(value)
   if (match) return `未知提交：${match[1]}`
   match = /^Invalid expiresAt:\s*(.*)$/.exec(value)

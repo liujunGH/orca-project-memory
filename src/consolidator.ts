@@ -55,6 +55,7 @@ import {
   loadConfig,
   loadWatermark,
   normalizeHttpBaseUrl,
+  purgeExpiredTrash,
   rebuildIndex,
   resolveRoot,
   saveConsolidateJob,
@@ -2172,7 +2173,9 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
         root,
         now,
         commit: false,
-        reject: true
+        reject: true,
+        reason,
+        trigger: auditExisting ? 'audit' : 'manual'
       })
       plan[index] = {
         action: 'delete',
@@ -2604,15 +2607,22 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
   const auditExisting =
     input.auditExisting === true || (input.auditExisting === undefined && auditTrigger)
   const existingNotes = listNotes(projectId, root)
-  // Without an explicit auto-delete opt-in, scheduled/catch-up audits with existing notes only
-  // produce a persisted dry-run cleanup preview for manual confirmation.
+  // Scheduled/catch-up audits auto-apply by default (including compliant deletes). Only an
+  // explicit config opt-out (`auditAutoDelete: false`) falls back to a persisted preview.
   const safeAuditPreview =
     !requestedDryRun &&
     auditExisting &&
     auditTrigger &&
-    config?.auditAutoDelete !== true &&
+    config?.auditAutoDelete === false &&
     existingNotes.length > 0
   const dryRun = requestedDryRun || safeAuditPreview
+  if (!dryRun) {
+    try {
+      purgeExpiredTrash(projectId, root, now)
+    } catch {
+      // Trash housekeeping is best effort and must never block consolidation.
+    }
+  }
   const runTrigger: GlobalRunTrigger = requestedDryRun ? 'preview' : requestedTrigger
   const elapsedMs = (): number => Math.max(0, Math.round(Date.now() - startedAt))
   const zeroCounts = (): ConsolidationCounts => ({ added: 0, updated: 0, deleted: 0, expired: 0, skipped: 0 })
@@ -3144,6 +3154,11 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
     })
     const swept = sweepExpired(projectId, now, { root, commit: false })
     const expired = Array.isArray(swept?.removed) ? swept.removed.length : 0
+    try {
+      purgeExpiredTrash(projectId, root, now)
+    } catch {
+      // Trash housekeeping is best effort and must never block plan application.
+    }
     rebuildIndex(projectId, { root, now, commit: false })
     const changed = outcome.added + outcome.updated + outcome.deleted + expired > 0
     let commit: string | null = null

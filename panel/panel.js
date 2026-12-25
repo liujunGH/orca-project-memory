@@ -94,6 +94,8 @@ import {
   togglePlanSelection,
   translate,
   translatePlural,
+  trashReasonLabel,
+  trashRemainingLabel,
   uniqueModels,
   validateNoteDraft,
   weekdayLabel
@@ -123,6 +125,9 @@ const state = {
   search: '',
   filter: 'all',
   expandedNote: null,
+  expandedTrashId: null,
+  restoringTrashId: null,
+  purgingTrashId: null,
   editor: null,
   editorError: '',
   savingNote: false,
@@ -843,6 +848,9 @@ function stopConsolidationPolling() {
 function resetProjectScopedState() {
   stopConsolidationPolling()
   state.expandedNote = null
+  state.expandedTrashId = null
+  state.restoringTrashId = null
+  state.purgingTrashId = null
   state.editor = null
   state.editorError = ''
   state.confirmDeleteSlug = null
@@ -1595,7 +1603,8 @@ function renderMemoriesTab() {
   const editorNode =
     state.editor && state.selectedProjectId && currentDetail() ? buildNoteEditor() : null
   const content = el('div', { id: 'notes-content' }, ...buildNotesContentNodes())
-  host.replaceChildren(...[toolbar, pills, limitNotice, editorNode, content].filter(Boolean))
+  const trashSection = buildTrashSection(currentDetail())
+  host.replaceChildren(...[toolbar, pills, limitNotice, editorNode, content, trashSection].filter(Boolean))
 }
 
 function buildNotesToolbar() {
@@ -1782,6 +1791,209 @@ function buildNotesContentNodes() {
     ...filtered.map((note) => buildNoteCard(note))
   )
   return [list]
+}
+
+function buildTrashSection(detail) {
+  if (!detail || typeof detail !== 'object') return null
+  const trash = Array.isArray(detail.trash)
+    ? detail.trash.filter(
+        (entry) => entry && typeof entry === 'object' && typeof entry.trashId === 'string' && entry.trashId
+      )
+    : []
+  if (trash.length === 0) {
+    return el(
+      'section',
+      { class: 'trash-section is-empty', 'aria-label': t('trash.listLabel') },
+      el('div', { class: 'trash-head' }, el('h2', { class: 'trash-title' }, t('trash.heading'))),
+      el('p', { class: 'trash-empty-text' }, t('trash.empty'))
+    )
+  }
+  const list = el(
+    'div',
+    { class: 'trash-list', role: 'list', 'aria-label': t('trash.listLabel') },
+    ...trash.map((entry) => buildTrashItem(entry))
+  )
+  return el(
+    'section',
+    { class: 'trash-section', 'aria-label': t('trash.listLabel') },
+    el(
+      'div',
+      { class: 'trash-head' },
+      el('h2', { class: 'trash-title' }, t('trash.heading')),
+      el(
+        'span',
+        { class: 'count-pill', title: t('trash.countLabel', { n: trash.length }) },
+        String(trash.length)
+      )
+    ),
+    list
+  )
+}
+
+function buildTrashItem(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const trashId = typeof entry.trashId === 'string' ? entry.trashId : ''
+  if (!trashId) return null
+  const title =
+    typeof entry.title === 'string' && entry.title.trim()
+      ? entry.title
+      : typeof entry.slug === 'string' && entry.slug
+        ? entry.slug
+        : t('common.untitled')
+  const category = isPlainCategory(entry.category) ? entry.category : ''
+  const expanded = state.expandedTrashId === trashId
+  const restoring = state.restoringTrashId === trashId
+  const purging = state.purgingTrashId === trashId
+  const busy = Boolean(state.restoringTrashId || state.purgingTrashId)
+  const deletedDate = typeof entry.deletedAt === 'string' ? formatDateTime(entry.deletedAt) : ''
+  const meta = []
+  if (category) {
+    meta.push(
+      el(
+        'span',
+        { class: `cat-tag cat-${category}` },
+        el('span', { class: 'cat-dot', 'aria-hidden': 'true' }),
+        categoryLabel(state.locale, category)
+      )
+    )
+  }
+  meta.push(el('span', { class: 'trash-days' }, trashRemainingLabel(state.locale, entry)))
+  const reason = trashReasonLabel(state.locale, entry.reason)
+  const head = el(
+    'button',
+    {
+      type: 'button',
+      class: 'trash-item-head',
+      'aria-expanded': String(expanded),
+      onclick: () => toggleTrashExpanded(trashId)
+    },
+    el(
+      'span',
+      { class: 'trash-head-top' },
+      el('span', { class: 'trash-title-text', title }, title),
+      deletedDate ? el('span', { class: 'trash-time' }, t('trash.deletedAt', { date: deletedDate })) : null
+    ),
+    el('span', { class: 'trash-meta' }, ...meta),
+    el('span', { class: 'trash-reason' }, t('trash.reasonLabel', { reason }))
+  )
+  const actions = el(
+    'div',
+    { class: 'trash-actions' },
+    el(
+      'button',
+      {
+        type: 'button',
+        id: `trash-toggle-${trashId}`,
+        class: 'btn-text',
+        'aria-expanded': String(expanded),
+        onclick: () => toggleTrashExpanded(trashId)
+      },
+      expanded ? t('trash.hideContent') : t('trash.showContent')
+    ),
+    el(
+      'button',
+      {
+        type: 'button',
+        id: `trash-restore-${trashId}`,
+        class: 'btn-text',
+        disabled: busy,
+        onclick: () => void restoreTrashEntry(entry)
+      },
+      restoring ? spinnerEl() : svgIcon('undo'),
+      restoring ? t('trash.restoring') : t('trash.restore')
+    ),
+    el(
+      'button',
+      {
+        type: 'button',
+        id: `trash-purge-${trashId}`,
+        class: 'btn-text danger-text',
+        disabled: busy,
+        onclick: () => void purgeTrashEntry(entry)
+      },
+      purging ? spinnerEl() : svgIcon('trash'),
+      purging ? t('trash.purging') : t('trash.purge')
+    )
+  )
+  const body = expanded
+    ? el(
+        'div',
+        { class: 'trash-item-body' },
+        el('span', { class: 'field-label' }, t('trash.contentLabel')),
+        el('pre', { class: 'trash-content' }, typeof entry.content === 'string' ? entry.content : '')
+      )
+    : null
+  return el(
+    'article',
+    {
+      class: cx('trash-item', expanded && 'is-open'),
+      role: 'listitem',
+      'data-trash-id': trashId
+    },
+    head,
+    actions,
+    body
+  )
+}
+
+function toggleTrashExpanded(trashId) {
+  if (!trashId) return
+  state.expandedTrashId = state.expandedTrashId === trashId ? null : trashId
+  renderPreservingFocus()
+}
+
+async function restoreTrashEntry(entry) {
+  const projectId = state.selectedProjectId
+  const trashId = entry && typeof entry.trashId === 'string' ? entry.trashId : ''
+  if (!projectId || !trashId || state.restoringTrashId || state.purgingTrashId) return
+  clearMessages()
+  state.restoringTrashId = trashId
+  renderPreservingFocus()
+  try {
+    const response = await withMutation(() =>
+      req('pm.restoreTrash', { ...projectRef(projectId), trashId })
+    )
+    if (state.selectedProjectId !== projectId) return
+    if (response && response.detail) absorbDetail(response.detail)
+    if (state.expandedTrashId === trashId) state.expandedTrashId = null
+    const restoredNote = response && response.note && typeof response.note === 'object' ? response.note : null
+    if (restoredNote && typeof restoredNote.slug === 'string' && restoredNote.slug) {
+      state.expandedNote = restoredNote.slug
+    }
+    const title = (restoredNote && restoredNote.title) || entry.title || t('common.untitled')
+    showToast(t('notice.trashRestored', { title }))
+    await refreshOverviewSnapshot()
+  } catch {
+    // req already displayed the error banner.
+  } finally {
+    state.restoringTrashId = null
+    if (state.selectedProjectId === projectId) renderPreservingFocus()
+  }
+}
+
+async function purgeTrashEntry(entry) {
+  const projectId = state.selectedProjectId
+  const trashId = entry && typeof entry.trashId === 'string' ? entry.trashId : ''
+  if (!projectId || !trashId || state.restoringTrashId || state.purgingTrashId) return
+  clearMessages()
+  state.purgingTrashId = trashId
+  renderPreservingFocus()
+  try {
+    const response = await withMutation(() =>
+      req('pm.purgeTrash', { ...projectRef(projectId), trashId })
+    )
+    if (state.selectedProjectId !== projectId) return
+    if (response && response.detail) absorbDetail(response.detail)
+    if (state.expandedTrashId === trashId) state.expandedTrashId = null
+    const title = (entry && entry.title) || t('common.untitled')
+    showToast(t('notice.trashPurged', { title }))
+    await refreshOverviewSnapshot()
+  } catch {
+    // req already displayed the error banner.
+  } finally {
+    state.purgingTrashId = null
+    if (state.selectedProjectId === projectId) renderPreservingFocus()
+  }
 }
 
 function buildNoteExpiry(note, now) {

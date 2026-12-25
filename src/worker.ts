@@ -52,6 +52,7 @@ import {
   httpBaseUrlOrigin,
   listNoteViews,
   listStoredProjects,
+  listTrash,
   loadConfig,
   loadConsolidateJob,
   loadGlobalRuns,
@@ -61,9 +62,12 @@ import {
   normalizeRepoPath,
   projectExists,
   projectIdFor,
+  purgeExpiredTrash,
+  purgeTrashItem,
   readIndex,
   removeRejected,
   resolveRoot,
+  restoreTrashNote,
   rollbackToCommit,
   saveConfig,
   saveConsolidateJob,
@@ -146,6 +150,14 @@ function asHostError(error: unknown): Error & { code: string } {
 function isLocalHostId(hostId: string | null | undefined): boolean {
   if (hostId === undefined || hostId === null || hostId === '' || hostId === 'local') return true
   return false
+}
+
+function purgeExpiredTrashQuietly(projectId: string, root: string, now: Date): void {
+  try {
+    purgeExpiredTrash(projectId, root, now)
+  } catch {
+    // Trash housekeeping is best effort and must never block loading project data.
+  }
 }
 
 /** Orca's per-bot home directories are internal, not user projects. */
@@ -572,9 +584,11 @@ async function buildOverview(
         ? syncProjectWorktreePaths(storedMeta, orcaProject.worktreePaths, root)
         : storedMeta
     if (meta) storedById.set(id, meta)
+    if (meta) purgeExpiredTrashQuietly(id, root, now)
     const projectPath = meta?.path ?? orcaProject?.path
     if (!projectPath) continue
     const noteCount = meta ? listNoteViews(id, now, root).filter((note) => !note.expired).length : 0
+    const trash = meta ? listTrash(id, root, now) : []
     const watermark = meta ? loadWatermark(id, root) : null
     const worktreePaths = uniqueStrings([
       ...(orcaProject?.worktreePaths ?? []),
@@ -597,6 +611,7 @@ async function buildOverview(
         typeof meta?.maxNotes === 'number' && Number.isFinite(meta.maxNotes) && meta.maxNotes >= 0,
       lastConsolidatedAt: watermark?.lastConsolidatedAt ?? meta?.lastConsolidatedAt ?? null,
       source: orcaProject && meta ? 'both' : orcaProject ? 'orca' : 'stored',
+      trash,
       effective: buildEffectiveSummary(globalConfig, meta ?? null)
     })
   }
@@ -762,8 +777,10 @@ function buildProjectDetail(
   const now = new Date()
   const exists = projectExists(meta.id, root)
   const currentMeta = exists ? (getProjectMeta(meta.id, root) ?? meta) : meta
+  if (exists) purgeExpiredTrashQuietly(meta.id, root, now)
   const notes = exists ? listNoteViews(meta.id, now, root) : []
   const rejected = exists ? getRejected(meta.id, root) : []
+  const trash = exists ? listTrash(meta.id, root, now) : []
   const watermark = loadWatermark(meta.id, root)
   const history = exists ? getHistory(meta.id, 20, root) : []
   const config = loadConfig(root)
@@ -791,6 +808,7 @@ function buildProjectDetail(
     cliPath: cliHelperPath(root),
     effective: buildEffectiveSummary(config, currentMeta),
     noteLimit: evaluateNoteLimit(activeCount, maxNotes),
+    trash,
     linkedBots: linkedBotsFor(currentMeta, lastOrcaSnapshot)
   }
 }
@@ -1330,7 +1348,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         const result = deleteNote(resolved.meta.id, input.slug, {
           root,
-          reject: input.reject === true
+          reject: input.reject === true,
+          reason: input.reject === true ? 'rejected' : 'manual',
+          trigger: 'manual'
         })
         const detail = buildProjectDetail(orca, root, getProjectMeta(resolved.meta.id, root) ?? resolved.meta, true)
         orca.panels.post('pm.changed', { projectId: resolved.meta.id })
@@ -1340,6 +1360,67 @@ export default function activate(orca: OrcaWorkerApi): void {
           commit: result.commit,
           detail
         }
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.restoreTrash',
+    wrap(
+      async (input: {
+        projectId: string
+        path?: string
+        name?: string
+        trashId: string
+      }) => {
+        const resolved = await resolveProjectForRead(orca, root, input)
+        if (!resolved.stored) {
+          throw hostError('invalid_params', 'Project has no stored memories yet')
+        }
+        const trashId = typeof input?.trashId === 'string' ? input.trashId.trim() : ''
+        if (!trashId) throw hostError('invalid_params', 'Trash id is required.')
+        const result = restoreTrashNote(resolved.meta.id, trashId, root)
+        const detail = buildProjectDetail(
+          orca,
+          root,
+          getProjectMeta(resolved.meta.id, root) ?? resolved.meta,
+          true
+        )
+        orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+        return {
+          note: toNoteView(result.note),
+          commit: result.commit,
+          removedRejected: result.removedRejected,
+          detail
+        }
+      }
+    )
+  )
+
+  orca.panels.handle(
+    'pm.purgeTrash',
+    wrap(
+      async (input: {
+        projectId: string
+        path?: string
+        name?: string
+        trashId: string
+      }) => {
+        const resolved = await resolveProjectForRead(orca, root, input)
+        if (!resolved.stored) {
+          throw hostError('invalid_params', 'Project has no stored memories yet')
+        }
+        const trashId = typeof input?.trashId === 'string' ? input.trashId.trim() : ''
+        if (!trashId) throw hostError('invalid_params', 'Trash id is required.')
+        const result = purgeTrashItem(resolved.meta.id, trashId, root)
+        const detail = buildProjectDetail(
+          orca,
+          root,
+          getProjectMeta(resolved.meta.id, root) ?? resolved.meta,
+          true
+        )
+        if (result.removed) orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+        return { removed: result.removed, detail }
       }
     )
   )

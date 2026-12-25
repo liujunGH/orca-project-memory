@@ -17,7 +17,9 @@ import type {
   ProjectDetailResponse,
   ProjectSettingsInput,
   PromptBlockResponse,
+  PurgeTrashResponse,
   RejectSuggestionResponse,
+  RestoreTrashResponse,
   RollbackResponse,
   RulesResponse,
   RunsOverviewInput,
@@ -86,6 +88,24 @@ declare module 'orca' {
         reject?: boolean
       }
       output: DeleteNoteResponse
+    }
+    'pm.restoreTrash': {
+      input: {
+        projectId: string
+        path?: string
+        name?: string
+        trashId: string
+      }
+      output: RestoreTrashResponse
+    }
+    'pm.purgeTrash': {
+      input: {
+        projectId: string
+        path?: string
+        name?: string
+        trashId: string
+      }
+      output: PurgeTrashResponse
     }
     'pm.getPromptBlock': {
       input: { projectId: string; path?: string; name?: string; language?: string }

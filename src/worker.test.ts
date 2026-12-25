@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import * as main from './worker'
 import {
   appendGlobalRun,
+  deleteNote,
   ensureProject,
   getProjectMeta,
   loadConfig,
@@ -2313,7 +2314,7 @@ test('pm.startConsolidate returns a jobId quickly and pm.getConsolidateJob persi
   }
 })
 
-test('scheduled audit safe mode persists a pending preview that pm.applyPlan confirms', async () => {
+test('scheduled audit with explicit auditAutoDelete false persists a pending preview that pm.applyPlan confirms', async () => {
   const env = makeTempEnv()
   const server = http.createServer((req, res) => {
     let body = ''
@@ -2354,7 +2355,8 @@ test('scheduled audit safe mode persists a pending preview that pm.applyPlan con
         model: 'demo-model',
         agent: 'kimi',
         timeoutMs: 120_000
-      }
+      },
+      auditAutoDelete: false
     },
     env.root
   )
@@ -2435,6 +2437,246 @@ test('scheduled audit safe mode persists a pending preview that pm.applyPlan con
   } finally {
     await worker.deactivate()
     await closeServer(server)
+    env.cleanup()
+  }
+})
+
+test('scheduled audit auto-applies by default and exposes recoverable trash in overview and detail', async () => {
+  const env = makeTempEnv()
+  let requestCount = 0
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += String(chunk)
+    })
+    req.on('end', () => {
+      requestCount++
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl-audit-auto',
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  summary: 'Auto-applied polluted cleanup.',
+                  actions: [{ action: 'delete', slug: 'polluted-note', reason: 'acceptance pollution' }]
+                })
+              },
+              finish_reason: 'stop'
+            }
+          ],
+          usage: { prompt_tokens: 60, completion_tokens: 10, total_tokens: 70 }
+        })
+      )
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  saveConfig(
+    {
+      execution: {
+        mode: 'openai-http',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        model: 'demo-model',
+        agent: 'kimi',
+        timeoutMs: 120_000
+      }
+    },
+    env.root
+  )
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Demo Repo', enabled: true },
+    env.root
+  )
+  const oldNow = new Date('2026-12-01T00:00:00.000Z')
+  saveNote(
+    stored.id,
+    {
+      slug: 'polluted-note',
+      title: 'Polluted note',
+      category: 'reference',
+      description: 'Polluted description',
+      why: 'Polluted why',
+      how: 'Polluted how'
+    },
+    { root: env.root, now: oldNow, commit: false }
+  )
+  saveNote(
+    stored.id,
+    {
+      slug: 'healthy-note',
+      title: 'Healthy note',
+      category: 'reference',
+      description: 'Healthy description',
+      why: 'Healthy why',
+      how: 'Healthy how'
+    },
+    { root: env.root, now: oldNow, commit: false }
+  )
+  const expiredNote = saveNote(
+    stored.id,
+    {
+      slug: 'expired-trash-note',
+      title: 'Expired Trash Note',
+      category: 'reference',
+      description: 'Deleted long ago',
+      why: 'Old why',
+      how: 'Old how'
+    },
+    { root: env.root, now: new Date('2025-12-01T00:00:00.000Z'), commit: false }
+  )
+  const expiredDeleted = deleteNote(stored.id, expiredNote.note.slug, {
+    root: env.root,
+    now: new Date('2026-01-01T00:00:00.000Z'),
+    commit: false
+  })
+  const trashDir = path.join(env.root, stored.id, 'trash')
+  assert.ok(fs.existsSync(path.join(trashDir, `${expiredDeleted.trash.trashId}.json`)))
+
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const loaded = await worker.request('pm.overview', { projectId: stored.id })
+    // Loading project data purges trash entries older than 7 days.
+    assert.equal(fs.existsSync(path.join(trashDir, `${expiredDeleted.trash.trashId}.json`)), false)
+    assert.equal(loaded.detail?.trash.length, 0)
+
+    const result = await worker.request('pm.consolidate', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      trigger: 'scheduled'
+    })
+    assert.equal(requestCount, 1)
+    assert.equal(result.status, 'completed')
+    assert.equal(result.dryRun, false)
+    assert.equal(result.auditExisting, true)
+    assert.deepEqual(result.counts, { added: 0, updated: 0, deleted: 1, expired: 0, skipped: 0 })
+    assert.equal(typeof result.commit, 'string')
+    assert.equal(await worker.request('pm.getConsolidateJob', { projectId: stored.id }), null)
+    const detail = await worker.request('pm.getProject', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.equal(detail.notes.some((note) => note.slug === 'polluted-note'), false)
+    assert.equal(detail.notes.some((note) => note.slug === 'healthy-note'), true)
+    assert.equal(detail.trash.length, 1)
+    assert.equal(detail.trash[0].slug, 'polluted-note')
+    assert.equal(detail.trash[0].reason, 'acceptance pollution')
+    assert.equal(detail.trash[0].trigger, 'audit')
+    assert.equal(detail.trash[0].remainingDays, 7)
+    assert.ok(detail.trash[0].content.includes('Polluted note'))
+    assert.equal(detail.rejected.length, 1)
+    const overview = await worker.request('pm.overview', { projectId: stored.id })
+    assert.equal(overview.projects.find((project) => project.id === stored.id)?.trash.length, 1)
+    assert.equal(overview.detail?.trash.length, 1)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await closeServer(server)
+    env.cleanup()
+  }
+})
+
+test('pm.restoreTrash and pm.purgeTrash manage the recycle bin and broadcast pm.changed', async () => {
+  const env = makeTempEnv()
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Demo Repo', enabled: true },
+    env.root
+  )
+  saveNote(
+    stored.id,
+    {
+      slug: 'manual-delete-note',
+      title: 'Manual Delete Note',
+      category: 'convention',
+      description: 'Deleted by the user',
+      why: 'Needs restore',
+      how: 'Restore from trash'
+    },
+    { root: env.root, now: new Date('2026-12-01T00:00:00.000Z'), commit: false }
+  )
+  const deleted = deleteNote(stored.id, 'manual-delete-note', {
+    root: env.root,
+    reject: true,
+    reason: 'rejected',
+    trigger: 'manual'
+  })
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const before = await worker.request('pm.overview', { projectId: stored.id })
+    assert.equal(before.projects.find((project) => project.id === stored.id)?.trash.length, 1)
+    assert.equal(before.detail?.trash[0].trashId, deleted.trash.trashId)
+
+    const restored = await worker.request('pm.restoreTrash', {
+      projectId: stored.id,
+      trashId: deleted.trash.trashId
+    })
+    assert.equal(restored.note.slug, 'manual-delete-note')
+    assert.equal(restored.note.title, 'Manual Delete Note')
+    assert.equal(restored.removedRejected, 1)
+    assert.equal(restored.detail.trash.length, 0)
+    assert.equal(restored.detail.notes.some((note) => note.slug === 'manual-delete-note'), true)
+    assert.equal(restored.detail.rejected.length, 0)
+    const restorePost = worker.posts.find(
+      (post) =>
+        post.event === 'pm.changed' &&
+        (post.payload as { projectId?: string } | undefined)?.projectId === stored.id
+    )
+    assert.ok(restorePost)
+
+    await assert.rejects(
+      () =>
+        worker.request('pm.restoreTrash', {
+          projectId: stored.id,
+          trashId: 'missing-trash-id'
+        }),
+      (error: any) => error?.code === 'invalid_params' && /not found/i.test(String(error?.message))
+    )
+
+    const deletedAgain = await worker.request('pm.deleteNote', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      slug: 'manual-delete-note',
+      reject: false
+    })
+    assert.equal(deletedAgain.detail.trash.length, 1)
+    const trashId2 = deletedAgain.detail.trash[0].trashId
+    const purgePostCount = worker.posts.filter((post) => post.event === 'pm.changed').length
+    const purged = await worker.request('pm.purgeTrash', {
+      projectId: stored.id,
+      trashId: trashId2
+    })
+    assert.equal(purged.removed, true)
+    assert.equal(purged.detail.trash.length, 0)
+    assert.equal(
+      worker.posts.filter((post) => post.event === 'pm.changed').length,
+      purgePostCount + 1
+    )
+    const purgedAgain = await worker.request('pm.purgeTrash', {
+      projectId: stored.id,
+      trashId: trashId2
+    })
+    assert.equal(purgedAgain.removed, false)
+    await assert.rejects(
+      () =>
+        worker.request('pm.purgeTrash', {
+          projectId: stored.id,
+          trashId: '../escape'
+        }),
+      (error: any) => error?.code === 'invalid_params'
+    )
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+  } finally {
+    await worker.deactivate()
     env.cleanup()
   }
 })

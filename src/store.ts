@@ -9,6 +9,7 @@ import {
   CATEGORIES,
   DEFAULT_MAX_NOTES,
   DEFAULT_TIMEOUT_MS,
+  TRASH_RETENTION_MS,
   normalizeMaxNotes,
   normalizeTimeoutMs,
   resolveEffectiveMaxNotes
@@ -47,6 +48,8 @@ import type {
   ScheduleConfig,
   ScheduleFrequency,
   TokenUsage,
+  TrashEntry,
+  TrashEntryView,
   Watermark
 } from './model'
 
@@ -62,6 +65,7 @@ export const MAX_DIFF_CHARS = 150000
 
 const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]*$/
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
+const TRASH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/
 const COMMIT_SHA_RE = /^[0-9a-fA-F]{4,40}$/
 const TIME_OF_DAY_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
@@ -405,7 +409,7 @@ export function defaultConfig(): GlobalConfig {
     },
     collector: {},
     maxNotes: DEFAULT_MAX_NOTES,
-    auditAutoDelete: false,
+    auditAutoDelete: true,
     updatedAt: new Date().toISOString()
   }
 }
@@ -517,7 +521,7 @@ function normalizeConfig(raw: unknown): GlobalConfig {
     schedule: normalizeScheduleConfig(scheduleInput),
     collector: normalizeCollectorConfig(collectorInput),
     maxNotes: normalizeMaxNotes(raw.maxNotes),
-    auditAutoDelete: raw.auditAutoDelete === true,
+    auditAutoDelete: raw.auditAutoDelete !== false,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : base.updatedAt
   }
 }
@@ -581,7 +585,7 @@ export function saveConfig(patch: Partial<GlobalConfig>, root?: string): GlobalC
     auditAutoDelete:
       typeof record.auditAutoDelete === 'boolean'
         ? record.auditAutoDelete
-        : existing.auditAutoDelete === true,
+        : existing.auditAutoDelete !== false,
     updatedAt: new Date().toISOString()
   }
   atomicWrite(path.join(rootDir, 'config.json'), `${JSON.stringify(config, null, 2)}\n`, 0o600)
@@ -1336,11 +1340,115 @@ export function saveNote(
   return { note, created, commit }
 }
 
+export interface DeleteNoteResult {
+  deleted: Note
+  rejected: RejectedEntry | null
+  commit: string | null
+  trash: TrashEntryView
+}
+
+function trashDirFor(projectDir: string): string {
+  return path.join(projectDir, 'trash')
+}
+
+function isSafeTrashId(value: unknown): value is string {
+  return typeof value === 'string' && TRASH_ID_RE.test(value)
+}
+
+function normalizeTrashEntry(raw: unknown, fallbackTrashId?: string): TrashEntry | null {
+  if (!isRecord(raw)) return null
+  const fallback = isSafeTrashId(fallbackTrashId) ? fallbackTrashId : ''
+  const rawTrashId = typeof raw.trashId === 'string' && isSafeTrashId(raw.trashId) ? raw.trashId : ''
+  const trashId = fallback || rawTrashId
+  if (!trashId) return null
+  const title = typeof raw.title === 'string' ? raw.title : ''
+  const description = typeof raw.description === 'string' ? raw.description : ''
+  const category = isCategory(raw.category) ? raw.category : 'reference'
+  const deletedRaw = typeof raw.deletedAt === 'string' ? raw.deletedAt : ''
+  const deletedMs = Date.parse(deletedRaw)
+  if (!Number.isFinite(deletedMs)) return null
+  const expiresRaw = typeof raw.expiresAt === 'string' ? raw.expiresAt : ''
+  const parsedExpiresMs = Date.parse(expiresRaw)
+  const expiresMs = Number.isFinite(parsedExpiresMs) ? parsedExpiresMs : deletedMs + TRASH_RETENTION_MS
+  const rawSlug = typeof raw.slug === 'string' ? raw.slug : ''
+  const slug = isSafeSlug(rawSlug) ? rawSlug : title.trim() ? slugifyTitle(title) : ''
+  if (!slug) return null
+  const reason = typeof raw.reason === 'string' && raw.reason.trim() ? raw.reason.trim() : 'manual'
+  const trigger = typeof raw.trigger === 'string' && raw.trigger.trim() ? raw.trigger.trim() : 'manual'
+  const id = typeof raw.id === 'string' && raw.id ? raw.id : `note_${trashId}`
+  const content = typeof raw.content === 'string' ? raw.content : ''
+  return {
+    trashId,
+    id,
+    slug,
+    title,
+    description,
+    category,
+    reason,
+    deletedAt: new Date(deletedMs).toISOString(),
+    expiresAt: new Date(expiresMs).toISOString(),
+    trigger,
+    content
+  }
+}
+
+function toTrashView(entry: TrashEntry, nowMs: number): TrashEntryView {
+  const expiresMs = Date.parse(entry.expiresAt)
+  const expiresInMs = Number.isFinite(expiresMs) ? Math.max(0, expiresMs - nowMs) : 0
+  return {
+    ...entry,
+    remainingDays: Math.max(0, Math.ceil(expiresInMs / 86_400_000)),
+    expiresInMs
+  }
+}
+
+function readTrashEntry(projectDir: string, trashId: string): TrashEntry | null {
+  if (!isSafeTrashId(trashId)) return null
+  const dir = trashDirFor(projectDir)
+  const raw = readJsonFile(path.join(dir, `${trashId}.json`))
+  const entry = normalizeTrashEntry(raw, trashId)
+  if (!entry) return null
+  if (!entry.content) {
+    const markdown = readTextFile(path.join(dir, `${trashId}.md`))
+    if (markdown) return { ...entry, content: markdown }
+  }
+  return entry
+}
+
+function writeTrashEntry(projectDir: string, entry: TrashEntry): void {
+  const dir = trashDirFor(projectDir)
+  atomicWrite(path.join(dir, `${entry.trashId}.md`), entry.content, 0o600)
+  writeJsonAtomic(path.join(dir, `${entry.trashId}.json`), entry)
+}
+
+function removeTrashFiles(projectDir: string, trashId: string): void {
+  const dir = trashDirFor(projectDir)
+  for (const suffix of ['.json', '.md']) {
+    try {
+      fs.rmSync(path.join(dir, `${trashId}${suffix}`), { force: true })
+    } catch {
+      // best effort
+    }
+  }
+}
+
+function allocateTrashId(projectDir: string, base: string): string {
+  const dir = trashDirFor(projectDir)
+  const exists = (id: string): boolean =>
+    fs.existsSync(path.join(dir, `${id}.json`)) || fs.existsSync(path.join(dir, `${id}.md`))
+  if (!exists(base)) return base
+  for (let i = 2; i <= 1000; i++) {
+    const candidate = `${base}-${i}`
+    if (!exists(candidate)) return candidate
+  }
+  throw new MemoryError('INVALID_INPUT', 'Unable to allocate a trash id.')
+}
+
 export function deleteNote(
   projectId: string,
   slugOrId: string,
-  options?: StoreWriteOptions & { reject?: boolean }
-): { deleted: Note; rejected: RejectedEntry | null; commit: string | null } {
+  options?: StoreWriteOptions & { reject?: boolean; reason?: string; trigger?: string }
+): DeleteNoteResult {
   const rootDir = resolveRoot(options?.root)
   const now = options?.now instanceof Date ? options.now : new Date()
   const note = getNote(projectId, slugOrId, rootDir)
@@ -1354,7 +1462,31 @@ export function deleteNote(
     // fall back to the parsed note content
   }
   const stamp = now.toISOString().replace(/[:.]/g, '-')
-  atomicWrite(path.join(projectDir, 'trash', `${stamp}-${note.slug}.md`), original, 0o600)
+  const trashId = allocateTrashId(projectDir, `${stamp}-${note.slug}`)
+  const deletedAt = now.toISOString()
+  const expiresAt = new Date(now.getTime() + TRASH_RETENTION_MS).toISOString()
+  const reason =
+    typeof options?.reason === 'string' && options.reason.trim()
+      ? options.reason.trim()
+      : options?.reject
+        ? 'rejected'
+        : 'manual'
+  const trigger =
+    typeof options?.trigger === 'string' && options.trigger.trim() ? options.trigger.trim() : 'manual'
+  const entry: TrashEntry = {
+    trashId,
+    id: note.id,
+    slug: note.slug,
+    title: note.title,
+    description: note.description,
+    category: note.category,
+    reason,
+    deletedAt,
+    expiresAt,
+    trigger,
+    content: original
+  }
+  writeTrashEntry(projectDir, entry)
   try {
     fs.rmSync(topicPath, { force: true })
   } catch {
@@ -1374,7 +1506,128 @@ export function deleteNote(
   if (options?.commit !== false) {
     commit = commitProject(projectId, `mem: delete ${note.slug}`, rootDir)
   }
-  return { deleted: note, rejected, commit }
+  return { deleted: note, rejected, commit, trash: toTrashView(entry, now.getTime()) }
+}
+
+export function listTrash(projectId: string, root?: string, now?: Date): TrashEntryView[] {
+  const rootDir = resolveRoot(root)
+  const nowDate = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date()
+  const nowMs = nowDate.getTime()
+  const projectDir = getProjectDir(projectId, rootDir)
+  let names: string[] = []
+  try {
+    names = fs.readdirSync(trashDirFor(projectDir))
+  } catch {
+    return []
+  }
+  const entries: TrashEntryView[] = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const trashId = name.slice(0, -5)
+    if (!isSafeTrashId(trashId)) continue
+    const entry = readTrashEntry(projectDir, trashId)
+    if (!entry) continue
+    const expiresMs = Date.parse(entry.expiresAt)
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) continue
+    entries.push(toTrashView(entry, nowMs))
+  }
+  entries.sort((a, b) => {
+    const diff = Date.parse(b.deletedAt) - Date.parse(a.deletedAt)
+    if (diff !== 0) return diff
+    return compareStrings(b.trashId, a.trashId)
+  })
+  return entries
+}
+
+export function purgeExpiredTrash(
+  projectId: string,
+  root?: string,
+  now?: Date
+): { removed: string[] } {
+  const rootDir = resolveRoot(root)
+  const nowDate = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date()
+  const nowMs = nowDate.getTime()
+  const projectDir = getProjectDir(projectId, rootDir)
+  let names: string[] = []
+  try {
+    names = fs.readdirSync(trashDirFor(projectDir))
+  } catch {
+    return { removed: [] }
+  }
+  const removed: string[] = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const trashId = name.slice(0, -5)
+    if (!isSafeTrashId(trashId)) continue
+    const entry = readTrashEntry(projectDir, trashId)
+    if (!entry) continue
+    const expiresMs = Date.parse(entry.expiresAt)
+    if (!Number.isFinite(expiresMs) || expiresMs > nowMs) continue
+    removeTrashFiles(projectDir, trashId)
+    removed.push(trashId)
+  }
+  return { removed }
+}
+
+export function purgeTrashItem(
+  projectId: string,
+  trashId: string,
+  root?: string
+): { removed: boolean } {
+  if (!isSafeTrashId(trashId)) throw new MemoryError('INVALID_INPUT', 'Invalid trash id.')
+  const projectDir = getProjectDir(projectId, resolveRoot(root))
+  const dir = trashDirFor(projectDir)
+  const existed =
+    fs.existsSync(path.join(dir, `${trashId}.json`)) || fs.existsSync(path.join(dir, `${trashId}.md`))
+  if (!existed) return { removed: false }
+  removeTrashFiles(projectDir, trashId)
+  return { removed: true }
+}
+
+export function restoreTrashNote(
+  projectId: string,
+  trashId: string,
+  root?: string,
+  now?: Date
+): { note: Note; commit: string | null; removedRejected: number } {
+  if (!isSafeTrashId(trashId)) throw new MemoryError('INVALID_INPUT', 'Invalid trash id.')
+  const rootDir = resolveRoot(root)
+  const nowDate = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date()
+  const projectDir = getProjectDir(projectId, rootDir)
+  const entry = readTrashEntry(projectDir, trashId)
+  if (!entry) throw new MemoryError('INVALID_INPUT', `Trash entry not found: ${trashId}`)
+  const expiresMs = Date.parse(entry.expiresAt)
+  if (!Number.isFinite(expiresMs) || expiresMs <= nowDate.getTime()) {
+    throw new MemoryError('INVALID_INPUT', `Trash entry has expired: ${trashId}`)
+  }
+  const content = entry.content
+  if (!content || !parseNoteFileFull(content, entry.slug)) {
+    throw new MemoryError('INVALID_INPUT', 'Trash entry content is not restorable.')
+  }
+  const baseSlug = isSafeSlug(entry.slug) ? entry.slug : slugifyTitle(entry.title)
+  const slug = allocateSlug(projectDir, baseSlug)
+  atomicWrite(path.join(projectDir, 'topics', `${slug}.md`), content, 0o600)
+
+  const rejected = getRejected(projectId, rootDir)
+  const titleFingerprint = fingerprintText(entry.title)
+  const descFingerprint = descriptionFingerprint(entry.description)
+  const remaining = rejected.filter((candidate) => {
+    if (candidate.titleFingerprint === titleFingerprint) return false
+    if (descFingerprint && candidate.descriptionFingerprint === descFingerprint) return false
+    return true
+  })
+  const removedRejected = rejected.length - remaining.length
+  if (removedRejected > 0) {
+    writeJsonAtomic(path.join(projectDir, 'rejected.json'), remaining)
+  }
+  removeTrashFiles(projectDir, trashId)
+  rebuildIndex(projectId, { root: rootDir, now: nowDate, commit: false })
+  const commit = commitProject(projectId, `restore: ${slug}`, rootDir)
+  const restored = parseNoteFileFull(content, slug)
+  if (!restored) {
+    throw new MemoryError('INVALID_INPUT', 'Trash entry content is not restorable.')
+  }
+  return { note: restored.note, commit, removedRejected }
 }
 
 export function sweepExpired(

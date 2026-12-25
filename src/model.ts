@@ -48,6 +48,8 @@ export const DEFAULT_MAX_NOTES = 0
 export const MIN_MAX_NOTES = 20
 export const MAX_MAX_NOTES = 1000
 export const SOFT_NOTE_REMINDER_THRESHOLD = 80
+export const TRASH_RETENTION_DAYS = 7
+export const TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 86_400_000
 
 export function isValidMaxNotes(value: unknown): value is number {
   if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) return false
@@ -129,7 +131,7 @@ export interface GlobalConfig {
   collector: CollectorConfig
   /** Max active notes per project; 0 means no hard cap (default 0). */
   maxNotes: number
-  /** Explicit opt-in for automatic hard deletes during scheduled/catch-up audits (default false). */
+  /** Automatic hard deletes during scheduled/catch-up audits (default true; false falls back to preview). */
   auditAutoDelete?: boolean
   updatedAt: string
 }
@@ -209,6 +211,25 @@ export interface RejectedEntry {
   titleFingerprint: string
   descriptionFingerprint: string
   rejectedAt: string
+}
+
+export interface TrashEntry {
+  trashId: string
+  id: string
+  slug: string
+  title: string
+  description: string
+  category: Category
+  reason: string
+  deletedAt: string
+  expiresAt: string
+  trigger: string
+  content: string
+}
+
+export interface TrashEntryView extends TrashEntry {
+  remainingDays: number
+  expiresInMs: number
 }
 
 export interface TokenUsage {
@@ -539,6 +560,8 @@ export interface ProjectSummary {
   hasMaxNotesOverride: boolean
   lastConsolidatedAt: string | null
   source: 'orca' | 'stored' | 'both'
+  /** Recoverable trash entries deleted within the last 7 days. */
+  trash: TrashEntryView[]
   /** Effective model / schedule / rules for this project (inherited or overridden). */
   effective: ProjectEffectiveSummary
 }
@@ -573,6 +596,8 @@ export interface ProjectDetailResponse {
   effective: ProjectEffectiveSummary
   /** Non-blocking soft reminder and hard-limit state for this project's active notes. */
   noteLimit: NoteLimitSummary
+  /** Recoverable trash entries deleted within the last 7 days. */
+  trash: TrashEntryView[]
   /** Orca Bots automatically linked to this project as owner-decision sources. */
   linkedBots: LinkedBotSummary[]
 }
@@ -588,6 +613,18 @@ export interface DeleteNoteResponse {
   deleted: string
   rejected: boolean
   commit: string | null
+  detail: ProjectDetailResponse
+}
+
+export interface RestoreTrashResponse {
+  note: NoteView
+  commit: string | null
+  removedRejected: number
+  detail: ProjectDetailResponse
+}
+
+export interface PurgeTrashResponse {
+  removed: boolean
   detail: ProjectDetailResponse
 }
 

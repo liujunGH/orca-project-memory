@@ -33,6 +33,7 @@ import {
   listNotes,
   listNoteViews,
   listStoredProjects,
+  listTrash,
   loadConfig,
   loadConsolidateJob,
   loadGlobalRuns,
@@ -43,10 +44,13 @@ import {
   parseNoteFile,
   projectExists,
   projectIdFor,
+  purgeExpiredTrash,
+  purgeTrashItem,
   readIndex,
   rebuildIndex,
   removeRejected,
   resolveRoot,
+  restoreTrashNote,
   rollbackToCommit,
   saveConfig,
   saveConsolidateJob,
@@ -1667,7 +1671,8 @@ testWithTemp('Git history, diff, rollback and watermark ignore work with isolate
     assert.equal(rejectedDelete.rejected?.title, 'Note C')
     const deleteDiff = getCommitDiff(id, rejectedDelete.commit as string, root)
     assert.equal(deleteDiff.subject, 'mem: delete note-c')
-    assert.ok(deleteDiff.stat.includes('topics/note-c.md'))
+    assert.ok(deleteDiff.stat.includes('note-c.md'))
+    assert.ok(deleteDiff.stat.includes('trash/'))
     assert.ok(deleteDiff.stat.includes('rejected.json'))
     assert.equal(getRejected(id, root).length, 1)
 
@@ -2264,7 +2269,7 @@ testWithTemp('appendGlobalRun writes unique sorted records at the root and never
   assert.equal(capped.some((run) => run.id === `seed-${MAX_GLOBAL_RUNS - 1}`), true)
 })
 
-testWithTemp('temp notes require expiresAt and deleteNote keeps a soft backup in trash', (base) => {
+testWithTemp('temp notes require expiresAt and deleteNote keeps a structured 7-day trash backup', (base) => {
   const { root, id, projectDir } = makeProject(base)
   const missing = expectMemoryError(
     () => saveNote(id, baseNote({ title: 'Temp Without Expiry', category: 'temp' }), { root, commit: false }),
@@ -2298,6 +2303,7 @@ testWithTemp('temp notes require expiresAt and deleteNote keeps a soft backup in
   )
   assert.match(clearError.message, /expiresAt/)
 
+  const deletedAt = new Date('2026-02-02T03:04:05.006Z')
   const saved = saveNote(id, baseNote({ title: 'Trash Target' }), {
     root,
     now: new Date('2026-02-01T00:00:00.000Z'),
@@ -2305,17 +2311,220 @@ testWithTemp('temp notes require expiresAt and deleteNote keeps a soft backup in
   })
   const topicPath = path.join(projectDir, 'topics', 'trash-target.md')
   const original = fs.readFileSync(topicPath, 'utf8')
-  deleteNote(id, saved.note.slug, {
+  const deleted = deleteNote(id, saved.note.slug, {
     root,
-    now: new Date('2026-02-02T03:04:05.006Z'),
-    commit: false
+    now: deletedAt,
+    commit: false,
+    reject: true,
+    reason: 'policy cleanup',
+    trigger: 'audit'
   })
   assert.equal(fs.existsSync(topicPath), false)
   const trashDir = path.join(projectDir, 'trash')
-  const backups = fs.readdirSync(trashDir)
-  assert.equal(backups.length, 1)
-  assert.match(backups[0], /-trash-target\.md$/)
-  assert.equal(fs.readFileSync(path.join(trashDir, backups[0]), 'utf8'), original)
+  const backups = fs.readdirSync(trashDir).sort()
+  assert.equal(backups.length, 2)
+  const mdName = backups.find((name) => name.endsWith('.md'))
+  const jsonName = backups.find((name) => name.endsWith('.json'))
+  assert.ok(mdName)
+  assert.ok(jsonName)
+  assert.match(mdName, /-trash-target\.md$/)
+  assert.equal(path.basename(mdName, '.md'), path.basename(jsonName, '.json'))
+  assert.equal(fs.readFileSync(path.join(trashDir, mdName), 'utf8'), original)
+  const meta = JSON.parse(fs.readFileSync(path.join(trashDir, jsonName), 'utf8'))
+  assert.equal(meta.id, saved.note.id)
+  assert.equal(meta.slug, 'trash-target')
+  assert.equal(meta.title, 'Trash Target')
+  assert.equal(meta.description, saved.note.description)
+  assert.equal(meta.category, 'reference')
+  assert.equal(meta.reason, 'policy cleanup')
+  assert.equal(meta.deletedAt, deletedAt.toISOString())
+  assert.equal(meta.expiresAt, new Date(deletedAt.getTime() + 7 * 86_400_000).toISOString())
+  assert.equal(meta.trigger, 'audit')
+  assert.equal(meta.content, original)
+  assert.equal(deleted.trash.trashId, path.basename(jsonName, '.json'))
+  assert.equal(deleted.trash.remainingDays, 7)
+
+  const listed = listTrash(id, root, new Date(deletedAt.getTime() + 86_400_000))
+  assert.equal(listed.length, 1)
+  assert.equal(listed[0].trashId, deleted.trash.trashId)
+  assert.equal(listed[0].remainingDays, 6)
+  assert.equal(listed[0].expiresAt, meta.expiresAt)
+  assert.equal(listed[0].content, original)
+})
+
+testWithTemp('listTrash sorts by deletedAt, ignores expired entries, and purge functions clean files', (base) => {
+  const { root, id, projectDir } = makeProject(base)
+  const t0 = new Date('2026-03-01T00:00:00.000Z')
+  for (const [slug, title] of [
+    ['older-note', 'Older Note'],
+    ['newer-note', 'Newer Note']
+  ]) {
+    saveNote(id, baseNote({ slug, title, description: `${title} description` }), {
+      root,
+      now: t0,
+      commit: false
+    })
+  }
+  const olderDelete = new Date('2026-03-02T00:00:00.000Z')
+  const newerDelete = new Date('2026-03-03T00:00:00.000Z')
+  const older = deleteNote(id, 'older-note', {
+    root,
+    now: olderDelete,
+    commit: false,
+    reason: 'manual'
+  })
+  const newer = deleteNote(id, 'newer-note', {
+    root,
+    now: newerDelete,
+    commit: false,
+    trigger: 'version-update'
+  })
+  assert.equal(older.trash.reason, 'manual')
+  assert.equal(newer.trash.reason, 'manual')
+  assert.equal(newer.trash.trigger, 'version-update')
+
+  const beforeExpiry = new Date(olderDelete.getTime() + 6 * 86_400_000)
+  const listed = listTrash(id, root, beforeExpiry)
+  assert.deepEqual(
+    listed.map((entry) => entry.slug),
+    ['newer-note', 'older-note']
+  )
+  assert.equal(listed[0].remainingDays, 2)
+  assert.equal(listed[1].remainingDays, 1)
+
+  const afterExpiry = new Date(olderDelete.getTime() + 7 * 86_400_000)
+  const remaining = listTrash(id, root, afterExpiry)
+  assert.deepEqual(
+    remaining.map((entry) => entry.slug),
+    ['newer-note']
+  )
+
+  const purgedExpired = purgeExpiredTrash(id, root, afterExpiry)
+  assert.deepEqual(purgedExpired.removed, [older.trash.trashId])
+  const trashFilesAfterPurge = fs.readdirSync(path.join(projectDir, 'trash'))
+  assert.equal(
+    trashFilesAfterPurge.some((name) => name.startsWith(older.trash.trashId)),
+    false
+  )
+  assert.equal(
+    trashFilesAfterPurge.filter((name) => name.startsWith(newer.trash.trashId)).length,
+    2
+  )
+
+  assert.equal(purgeTrashItem(id, newer.trash.trashId, root).removed, true)
+  assert.equal(purgeTrashItem(id, newer.trash.trashId, root).removed, false)
+  assert.deepEqual(listTrash(id, root, beforeExpiry), [])
+  expectMemoryError(() => purgeTrashItem(id, '../escape', root), 'INVALID_INPUT')
+})
+
+testWithTemp('restoreTrashNote restores content, clears rejected fingerprints, rebuilds index and commits', (base) => {
+  const { root, id, projectDir } = makeProject(base)
+  const t0 = new Date('2026-04-01T00:00:00.000Z')
+  const saved = saveNote(
+    id,
+    baseNote({
+      slug: 'restore-me',
+      title: 'Restore Me',
+      description: 'A recoverable note',
+      why: 'Original why',
+      how: 'Original how'
+    }),
+    { root, now: t0, commit: true }
+  )
+  const original = fs.readFileSync(path.join(projectDir, 'topics', 'restore-me.md'), 'utf8')
+  const deletedAt = new Date('2026-04-02T00:00:00.000Z')
+  const deleted = deleteNote(id, 'restore-me', {
+    root,
+    now: deletedAt,
+    reject: true,
+    reason: 'accidental delete'
+  })
+  const unrelated = addRejected(
+    id,
+    { title: 'Unrelated Rejected', description: 'Keep this blocklist entry' },
+    { root, now: deletedAt, commit: false }
+  )
+  assert.ok(getRejected(id, root).some((entry) => entry.title === 'Restore Me'))
+  assert.equal(readIndex(id, root).includes('restore-me'), false)
+
+  const restored = restoreTrashNote(id, deleted.trash.trashId, root, new Date(deletedAt.getTime() + 60_000))
+  assert.equal(restored.note.slug, 'restore-me')
+  assert.equal(restored.note.title, 'Restore Me')
+  assert.equal(restored.note.id, saved.note.id)
+  assert.equal(restored.commit !== null, true)
+  assert.equal(restored.removedRejected, 1)
+  assert.equal(
+    fs.readFileSync(path.join(projectDir, 'topics', 'restore-me.md'), 'utf8'),
+    original
+  )
+  assert.equal(getNote(id, 'restore-me', root)?.why, 'Original why')
+  assert.ok(readIndex(id, root).includes('`restore-me`'))
+  const rejectedTitles = getRejected(id, root).map((entry) => entry.title)
+  assert.equal(rejectedTitles.includes('Restore Me'), false)
+  assert.equal(rejectedTitles.includes('Unrelated Rejected'), true)
+  assert.equal(getRejected(id, root).some((entry) => entry.id === unrelated.entry.id), true)
+  assert.equal(listTrash(id, root, new Date(deletedAt.getTime() + 60_000)).length, 0)
+  assert.equal(
+    runGit(projectDir, 'log', '-1', '--format=%s').trim(),
+    'restore: restore-me'
+  )
+  assert.equal(runGit(projectDir, 'status', '--porcelain').trim(), '')
+
+  // Slug conflicts are resolved safely with a numeric suffix.
+  saveNote(id, baseNote({ slug: 'conflict-me', title: 'Conflict Me' }), {
+    root,
+    now: new Date('2026-04-03T00:00:00.000Z'),
+    commit: true
+  })
+  const conflictDeleted = deleteNote(id, 'conflict-me', {
+    root,
+    now: new Date('2026-04-03T01:00:00.000Z'),
+    commit: true
+  })
+  const replacement = saveNote(id, baseNote({ slug: 'conflict-me', title: 'Replacement Note' }), {
+    root,
+    now: new Date('2026-04-03T01:10:00.000Z'),
+    commit: true
+  })
+  const conflict = restoreTrashNote(
+    id,
+    conflictDeleted.trash.trashId,
+    root,
+    new Date('2026-04-03T01:30:00.000Z')
+  )
+  assert.equal(conflict.note.slug, 'conflict-me-2')
+  assert.equal(getNote(id, 'conflict-me', root)?.title, 'Replacement Note')
+  assert.equal(getNote(id, 'conflict-me-2', root)?.title, 'Conflict Me')
+  assert.equal(replacement.created, true)
+
+  // Expired entries are no longer restorable.
+  const expiredTarget = saveNote(id, baseNote({ slug: 'expired-trash', title: 'Expired Trash' }), {
+    root,
+    now: new Date('2026-04-04T00:00:00.000Z'),
+    commit: true
+  })
+  const expiredDeleteAt = new Date('2026-04-05T00:00:00.000Z')
+  const expiredDeleted = deleteNote(id, expiredTarget.note.slug, {
+    root,
+    now: expiredDeleteAt,
+    commit: true
+  })
+  expectMemoryError(
+    () =>
+      restoreTrashNote(
+        id,
+        expiredDeleted.trash.trashId,
+        root,
+        new Date(expiredDeleteAt.getTime() + 7 * 86_400_000 + 1)
+      ),
+    'INVALID_INPUT',
+    /expired/
+  )
+  expectMemoryError(
+    () => restoreTrashNote(id, 'missing-trash-id', root, new Date()),
+    'INVALID_INPUT',
+    /not found/
+  )
 })
 
 testWithTemp('config migrates legacy 60s timeout once, preserves explicit 60s and auditAutoDelete', (base) => {
@@ -2341,7 +2550,7 @@ testWithTemp('config migrates legacy 60s timeout once, preserves explicit 60s an
   )
   const loaded = loadConfig(root)
   assert.equal(loaded.execution.timeoutMs, 120000)
-  assert.equal(loaded.auditAutoDelete, false)
+  assert.equal(loaded.auditAutoDelete, true)
   const persisted = JSON.parse(fs.readFileSync(file, 'utf8'))
   assert.equal(persisted.execution.timeoutMs, 120000)
 
@@ -2353,6 +2562,9 @@ testWithTemp('config migrates legacy 60s timeout once, preserves explicit 60s an
   assert.equal(explicit.execution.timeoutExplicit, true)
   assert.equal(loadConfig(root).execution.timeoutMs, 60000)
 
+  const auditOff = saveConfig({ auditAutoDelete: false }, root)
+  assert.equal(auditOff.auditAutoDelete, false)
+  assert.equal(loadConfig(root).auditAutoDelete, false)
   const audit = saveConfig({ auditAutoDelete: true }, root)
   assert.equal(audit.auditAutoDelete, true)
   assert.equal(loadConfig(root).auditAutoDelete, true)

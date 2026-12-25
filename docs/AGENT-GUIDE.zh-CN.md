@@ -21,7 +21,7 @@
 
 ```text
 ~/.orca/project-memory/
-├── config.json                # 全局默认配置（执行引擎、默认调度、记忆上限、全局规则）
+├── config.json                # 全局默认配置（执行引擎、默认调度、记忆上限、巡检自动落盘、全局规则）
 ├── secrets.json               # 脱敏受限存储的 API 密钥（0600，绝不输出或入库）
 ├── runs.json                  # 跨项目全局异步运行与 Token 消耗账单（最近 200 条）
 ├── bin/pmem.mjs               # 零依赖一次性 CLI（用完即退，非 MCP 常驻进程）
@@ -30,6 +30,7 @@
     ├── MEMORY.md              # 自动生成的精简索引（勿手工编辑）
     ├── topics/<slug>.md       # 单主题笔记（≤3KB，含 Why / How to apply）
     ├── rejected.json          # 拒绝名单（离线整理永不重提）
+    ├── trash/                 # 7 天回收站（<trashId>.json 元数据 + <trashId>.md 备份）
     └── watermark.json         # 增量采集水位线（被本地 .git 忽略）
 ```
 
@@ -158,7 +159,15 @@ orca plugin dev request local.project-memory pm.rollback \
 # 4) 删除某条记忆并加入拒绝名单（防止后台整理再次提炼）
 orca plugin dev request local.project-memory pm.deleteNote \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","slug":"<slug>","reject":true}' --json
+
+# 5) 7 天内一键恢复已删除记忆，或手动彻底删除单条回收站条目
+orca plugin dev request local.project-memory pm.restoreTrash \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","trashId":"<trash-id>"}' --json
+orca plugin dev request local.project-memory pm.purgeTrash \
+  --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","trashId":"<trash-id>"}' --json
 ```
+
+定时与补跑存量巡检（`trigger: "scheduled"` / `"catch-up"`）默认自动落盘新增、更新与合规删除（`auditAutoDelete` 默认 `true`）；仅当 `config.json` 显式设为 `false` 时才降级为持久化 Dry Run 预览。被删除的记忆会在 `<project>/trash/` 保留 7 天，可随时一键恢复，过期条目会在加载项目数据与整理结束时自动清理。
 
 ### 4.6 调优规则提示词与排障
 ```bash
