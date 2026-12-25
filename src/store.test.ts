@@ -39,6 +39,7 @@ import {
   loadGlobalRuns,
   loadWatermark,
   maskApiKey,
+  maybeCompactGitRepo,
   normalizeGlobalRunRecord,
   normalizeRepoPath,
   parseNoteFile,
@@ -387,7 +388,19 @@ testWithTemp('upgrades legacy built-in rules on load while preserving custom rul
   assert.match(DEFAULT_EXTRACTION_RULES, /OP\.\.\. \/ EXP\.\.\. \/ FC\.\.\. \/ TC-\.\.\./)
   assert.match(DEFAULT_EXTRACTION_RULES, /还原时间戳或待修缺陷清单/)
   assert.match(DEFAULT_EXTRACTION_RULES, /验收产物路径/)
-  assert.equal(LEGACY_DEFAULT_EXTRACTION_RULES.length, 3)
+  assert.match(DEFAULT_EXTRACTION_RULES, /绝大多数轮次的正常结果就是 noop/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /严禁为了“不白跑”而硬凑条目/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /源码\/文档可直接查到的单点细节/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /单个指标、计算公式/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /单个列的颜色、表头文案/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /单个按钮、菜单或页面的正常业务逻辑/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /单个接口的普通字段增删/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /单次 Bug 修复流水账/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /1~2 条高层主题/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /双向维护/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /主动 delete 淘汰/)
+  assert.match(DEFAULT_EXTRACTION_RULES, /7 天回收站/)
+  assert.equal(LEGACY_DEFAULT_EXTRACTION_RULES.length, 4)
   for (const legacy of LEGACY_DEFAULT_EXTRACTION_RULES) {
     assert.equal(isLegacyDefaultRules(legacy), true)
   }
@@ -1841,6 +1854,36 @@ testWithTemp('Git history, diff, rollback and watermark ignore work with isolate
       else process.env[key] = original
     }
   }
+})
+
+testWithTemp('maybeCompactGitRepo is best-effort and never breaks on missing or invalid repositories', (base) => {
+  const root = path.join(base, 'gc-root')
+  const repo = path.join(base, 'gc-repo')
+  fs.mkdirSync(repo, { recursive: true })
+  const meta = ensureProject({ path: repo, name: 'GC Demo' }, root)
+  const id = meta.id
+  const projectDir = getProjectDir(id, root)
+
+  assert.equal(maybeCompactGitRepo(path.join(base, 'missing-dir')), false)
+  assert.equal(maybeCompactGitRepo(''), false)
+  const filePath = path.join(base, 'not-a-dir')
+  fs.writeFileSync(filePath, 'x')
+  assert.equal(maybeCompactGitRepo(filePath), false)
+
+  const saved = saveNote(id, baseNote({ title: 'GC Note', description: 'Before gc' }), {
+    root,
+    now: new Date('2026-01-02T00:00:00.000Z')
+  })
+  assert.ok(saved.commit)
+  const historyBefore = getHistory(id, 10, root).map((commit) => commit.sha)
+  assert.equal(maybeCompactGitRepo(projectDir), true)
+  assert.deepEqual(getHistory(id, 10, root).map((commit) => commit.sha), historyBefore)
+
+  const brokenDir = path.join(base, 'broken-repo')
+  fs.mkdirSync(brokenDir, { recursive: true })
+  fs.writeFileSync(path.join(brokenDir, '.git'), 'gitdir: /nonexistent/project-memory-git\n')
+  assert.equal(maybeCompactGitRepo(brokenDir), false)
+  assert.equal(fs.existsSync(path.join(brokenDir, 'topics')), false)
 })
 
 testWithTemp('buildPromptBlock renders index, active count, paths and escapes XML attributes', (base) => {

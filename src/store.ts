@@ -2399,6 +2399,26 @@ export function commitProject(projectId: string, message: string, root?: string)
   }
 }
 
+/**
+ * Best-effort lightweight Git housekeeping: lets Git compact loose objects when its own
+ * thresholds are reached (`gc --auto`). Never throws, never rewrites or drops commits.
+ */
+export function maybeCompactGitRepo(projectDir: string): boolean {
+  try {
+    if (typeof projectDir !== 'string' || !projectDir.trim()) return false
+    if (!fs.existsSync(path.join(projectDir, '.git'))) return false
+    execFileSync('git', ['-C', projectDir, 'gc', '--auto', '--quiet'], {
+      timeout: GIT_TIMEOUT_MS,
+      stdio: 'ignore',
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      windowsHide: true
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
 function clampHistoryLimit(limit: unknown): number {
   if (typeof limit !== 'number' || !Number.isFinite(limit)) return 20
   return Math.min(100, Math.max(1, Math.trunc(limit)))

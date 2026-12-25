@@ -49,6 +49,7 @@ import {
   deleteNote,
   getApiKey,
   getNote,
+  getProjectDir,
   getProjectMeta,
   getRejected,
   httpBaseUrlOrigin,
@@ -56,6 +57,7 @@ import {
   listNotes,
   loadConfig,
   loadWatermark,
+  maybeCompactGitRepo,
   normalizeHttpBaseUrl,
   purgeExpiredTrash,
   rebuildIndex,
@@ -361,13 +363,15 @@ export function buildSystemPrompt(
   lines.push('- update: set slug to an existing note slug; include only the fields that change.')
   if (auditExisting) {
     lines.push(
-      '- delete: only in existing-memory audit mode; set slug to an existing note slug and include a non-empty reason explaining the rule violation. Never delete temp notes before expiresAt or notes added/updated within the last 3 days; at most 5 notes (and 20% of existing notes) are deleted per run.'
+      '- delete: set slug to an existing note slug and include a non-empty reason explaining why the note is obsolete, contradicted, duplicated or rule-violating. Never delete unexpired temp notes; at most 5 notes (and 20% of existing notes) are deleted per run; every delete goes to the 7-day trash and stays recoverable.'
     )
   } else {
-    lines.push('- delete: not allowed in this run. Only add, update or noop are accepted; any delete is ignored.')
+    lines.push(
+      '- delete: allowed when an existing note is obsolete, contradicted, superseded or a redundant duplicate merged into another note; set slug to an existing note slug and include a non-empty reason. Never delete unexpired temp notes or notes added/updated within the last 3 days; at most 5 notes (and 20% of existing notes) are deleted per run; every delete goes to the 7-day trash and stays recoverable.'
+    )
   }
   lines.push(
-    '- noop: use when nothing new is worth saving; explain why in reason. Prefer noop over inventing low-value notes.'
+    '- noop: use when nothing new is worth saving; explain why in reason. Most routine coding, single-feature and bug-fix rounds should return noop. Prefer noop or update (merge into an existing slug) over adding new notes.'
   )
   lines.push(
     maxNotes > 0
@@ -407,7 +411,7 @@ export function buildSystemPrompt(
       '- DELETE (action "delete" with the existing slug and a non-empty reason) any polluted note that violates the bans: notes bundled with dates, acceptance batches, Lane numbers, specific test ticket IDs (e.g. OP..., EXP..., FC..., TC-...), artifact/report paths, one-off acceptance reports or statistics, transient environment snapshots, or secrets.'
     )
     lines.push(
-      '- Never delete unexpired temp notes or notes added/updated within the last 3 days; the worker enforces these protections and a per-run delete cap.'
+      '- Never delete unexpired temp notes; notes added/updated within the last 3 days may be deleted in this explicit audit mode only when they clearly violate the extraction rules and must carry a non-empty reason. The worker enforces these protections and a per-run delete cap.'
     )
     lines.push(
       '- MERGE duplicate or overlapping topics: keep or update one canonical note and delete the redundant slugs.'
@@ -417,6 +421,16 @@ export function buildSystemPrompt(
     )
     lines.push(
       '- If every existing note is healthy and nothing violates the rules, return a single "noop" action with a reason.'
+    )
+  }
+  if (!auditExisting) {
+    lines.push('')
+    lines.push('== Bidirectional maintenance ==')
+    lines.push(
+      '- Prefer noop or update (merge into an existing slug); most incremental rounds should return noop when there is no cross-task pitfall-prevention value.'
+    )
+    lines.push(
+      '- Delete an existing note only when it is obsolete, contradicted, superseded or a redundant duplicate merged into another note; include a non-empty reason. Deleted notes go to the 7-day trash and can be restored.'
     )
   }
   lines.push('')
@@ -504,6 +518,11 @@ function buildUserContent(
       '- If all existing notes are healthy and no new item is worth saving, return a single noop action with a reason.'
     )
     lines.push('')
+  } else {
+    lines.push(
+      'Review the existing notes listed in the system prompt as well: prefer noop or update (merge into an existing slug); delete an existing note only when it is obsolete, contradicted, superseded or a redundant duplicate, with a non-empty reason (deleted notes go to the 7-day trash).'
+    )
+    lines.push('')
   }
   lines.push('Return ONLY a single JSON object with this shape:')
   lines.push(
@@ -512,7 +531,7 @@ function buildUserContent(
   lines.push(
     auditExisting
       ? 'Use "noop" when every existing note is healthy and nothing in these items is worth saving. Do not include any text outside the JSON object.'
-      : 'Use "noop" when nothing in these items is worth saving. Do not include any text outside the JSON object.'
+      : 'Use "noop" when nothing in these items is worth saving; that is the normal outcome for routine work. Do not include any text outside the JSON object.'
   )
   return lines.join('\n')
 }
@@ -1997,6 +2016,8 @@ interface PlanAndApplyInput {
   now: Date
   dryRun: boolean
   auditExisting?: boolean
+  /** Run trigger recorded on trash entries (defaults to manual). */
+  trigger?: string
   actions: RawModelAction[]
   existingNotes: Note[]
   /** Effective active-note cap; 0 means unlimited. */
@@ -2022,7 +2043,10 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
   const reservedSlugs = new Set(existingNotes.map((note) => note.slug))
   let plannedAdds = 0
   let plannedDeletes = 0
-  const deleteCap = auditExisting ? maxAuditDeletesForRun(existingNotes.length) : 0
+  const deleteCap = maxAuditDeletesForRun(existingNotes.length)
+  const requestedDeleteTrigger =
+    typeof input.trigger === 'string' && input.trigger.trim() ? input.trigger.trim() : 'manual'
+  const deleteTrigger = auditExisting ? 'audit' : requestedDeleteTrigger
   const plannedDeleteSlugs = new Set<string>()
 
   // Pass 1: validate deletes (and non-mutating entries) before adds so that freeing slots
@@ -2066,19 +2090,6 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
     const target = typeof targetRaw === 'string' ? targetRaw.trim() : ''
     if (!target) {
       plan[index] = { action: 'delete', status: 'skip', reason: 'missing-slug' }
-      continue
-    }
-    if (!auditExisting) {
-      const entry: ConsolidationActionPlan = {
-        action: 'delete',
-        status: 'skip',
-        reason: 'delete-not-allowed'
-      }
-      if (SLUG_PATTERN.test(target)) {
-        entry.targetSlug = target
-        entry.slug = target
-      }
-      plan[index] = entry
       continue
     }
     const existing = getNote(projectId, target, root)
@@ -2128,7 +2139,7 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
       }
       continue
     }
-    if (isRecentNoteProtectedFromDelete(existing, now)) {
+    if (!auditExisting && isRecentNoteProtectedFromDelete(existing, now)) {
       plan[index] = {
         action: 'delete',
         status: 'skip',
@@ -2179,7 +2190,7 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
         commit: false,
         reject: true,
         reason,
-        trigger: auditExisting ? 'audit' : 'manual'
+        trigger: deleteTrigger
       })
       plan[index] = {
         action: 'delete',
@@ -2850,6 +2861,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       now,
       dryRun,
       auditExisting,
+      trigger: requestedTrigger,
       actions: parsed.actions,
       existingNotes,
       maxNotes
@@ -2873,6 +2885,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
             'Changes were written but the Git commit failed; the watermark was not advanced.'
           )
         }
+        maybeCompactGitRepo(getProjectDir(projectId, root))
       }
       clearConsolidateJob(projectId, root)
       const counts: ConsolidationCounts = {
@@ -3191,6 +3204,7 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
       now,
       dryRun: false,
       auditExisting,
+      trigger: 'manual',
       actions: rawActions,
       existingNotes,
       maxNotes
@@ -3242,6 +3256,7 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
         }
         throw new MemoryError('COMMIT_FAILED', message)
       }
+      maybeCompactGitRepo(getProjectDir(projectId, root))
     }
     const collectedIds = Array.isArray(context.collectedIds)
       ? context.collectedIds.filter((id): id is string => typeof id === 'string' && id.length > 0)

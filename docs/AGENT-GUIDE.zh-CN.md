@@ -73,15 +73,18 @@ node ~/.orca/project-memory/bin/pmem.mjs sweep --project '<repo-path>' --json
 
 ### 3.1 写入准入门槛（防错价值原则）
 
-- **允许写入（3 类）**：
-  - `reference`（稳定事实）：架构边界、权威文件/配置/文档/表坐标、构建与验证命令、非显而易见的接口契约。
-  - `convention`（团队约定）：分支合并方向、业务口径与已拍板“不算缺陷”的边界、反复踩过的环境/工具坑。
-  - `temp`（临时技术门禁）：短期影响代码或发版的明确前置约束（如某版本上线前需先执行的 DDL/配置切换），**必须带 `expiresAt`**。
+- **允许写入（4 类硬货）**：
+  - `reference`（环境/构建/部署/数据分片/发布暗坑，以及代码仓之外的权威系统与文档坐标）；
+  - `convention`（跨模块全局架构红线）；
+  - `convention`（代码里看不出的反直觉设计取舍/死代码分水岭，以及反复纠偏后的团队硬约定与已拍板“不算缺陷”的边界）；
+  - `temp`（真正阻断部署或发布的短期技术门禁，如上线前必须执行的 DDL/配置切换，**必须带 `expiresAt`**）。
 - **严禁写入**：
+  - 源码/文档可直接查到的单点细节：单个指标公式、单个列颜色/表头/留空/样式、单个按钮正常业务逻辑、单个接口字段增删、已合入代码的单次 Bug 修复流水账；
   - 任何 API Key、Token、密码、Cookie、私钥或带凭据的连接串；
   - 单次验收战报与统计数字、`/tmp/` 临时报告路径、一次性项目管理待办清单；
   - 瞬时环境运行状态快照（如“某服务当前停用”“某环境目前无表”）；
   - 一次性探针/调试实验，或随手在代码里能搜到的易变实现细节。
+- **`noop` 是常态**：日常编码、单点需求与普通修 Bug 绝大多数应返回 `noop`；同一业务模块最多收敛 1~2 条高层主题，新知优先 `update` 合并，过时/重复旧条主动 `delete`（全部进 7 天回收站可找回）。
 
 > 提示：`prompt-block` 生成的「开工先查」指引同时包含 `read --slug` 与 `search --query` 示例，Worker 可先用关键词检索快速定位相关主题，再按需读取完整内容。
 
@@ -168,7 +171,7 @@ orca plugin dev request local.project-memory pm.purgeTrash \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","trashId":"<trash-id>"}' --json
 ```
 
-定时与补跑存量巡检（`trigger: "scheduled"` / `"catch-up"`）默认自动落盘新增、更新与合规删除（`auditAutoDelete` 默认 `true`）；仅当 `config.json` 显式设为 `false` 时才降级为持久化 Dry Run 预览。被删除的记忆会在 `<project>/trash/` 保留 7 天，可随时一键恢复，过期条目会在加载项目数据与整理结束时自动清理。
+定时与补跑存量巡检（`trigger: "scheduled"` / `"catch-up"`）默认自动落盘新增、更新与合规删除（`auditAutoDelete` 默认 `true`）；仅当 `config.json` 显式设为 `false` 时才降级为持久化 Dry Run 预览。被删除的记忆会在 `<project>/trash/` 保留 7 天，可随时一键恢复，过期条目会在加载项目数据与整理结束时自动清理。合规 `delete` 在 `debounce` / `manual` / `scheduled` / `catch-up` 所有整理模式下均可用，合并后可清理过时、矛盾或重复旧条；护栏保持不变——未到期 `temp` 豁免删除，单次最多删除 5 条且不超过存量 20%，删除必须带非空 `reason`，普通非审计运行保留近 3 天更新条保护（显式 `auditExisting: true` 巡检可清理明显违反规则的近 3 天碎片旧条）。整理收尾会尽力执行一次 `git gc --auto --quiet`，控制松散对象体积且绝不改写历史。
 
 ### 4.6 调优规则提示词与排障
 ```bash

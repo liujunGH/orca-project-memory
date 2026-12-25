@@ -72,8 +72,9 @@ node ~/.orca/project-memory/bin/pmem.mjs sweep --project '<repo-path>' --json
 `--project` may be omitted for `index` (alias `list`), `read`, `search`, `save` and `prompt-block` when the current directory is inside a stored project or worktree; `pmem` auto-detects the longest matching path. `index` renders every active note when the effective `maxNotes` is `0` (unlimited, no 50-entry cap); with a positive `maxNotes` it lists that many and ends with a `Showing X of Y` line pointing to `search` for the rest.
 
 ### Admission Gate (Pitfall-Prevention Standard)
-- **Allow**: `reference` (authoritative architecture/files/commands/contracts), `convention` (branch rules, approved non-bug boundaries, recurring environment pitfalls), `temp` (short-term release/code gates with mandatory `expiresAt`).
-- **Forbid**: credentials/tokens, one-off acceptance metrics/reports, `/tmp/` scratch todo lists, transient runtime snapshots, probe experiments, and volatile code details easily found via `grep`.
+- **Allow**: `reference` (environment/build/deploy/data-sharding/release pitfalls and authoritative systems/docs outside the repo), `convention` (cross-module architecture red lines, non-obvious design trade-offs/dead-code boundaries, repeatedly corrected team rules and owner-approved non-bug boundaries), `temp` (short-term release/code gates with mandatory `expiresAt`).
+- **Forbid**: single-point details that source code or docs already answer (a single formula/threshold, column color/header/blank/style, a button's normal logic, an API field add/remove, one-off bug-fix logs), credentials/tokens, one-off acceptance metrics/reports, `/tmp/` scratch todo lists, transient runtime snapshots, and probe experiments.
+- **`noop` is normal**: most routine coding, single-feature and bug-fix rounds should return `noop`; keep at most 1–2 high-level topics per module, prefer `update` to merge, and `delete` outdated or redundant notes (all deletes go to the 7-day trash).
 - **Check before starting**: the generated `prompt-block` includes both `read --slug` and `search --query` examples, so workers can jump straight to relevant notes without loading the whole index.
 
 ---
@@ -128,7 +129,7 @@ orca plugin dev request local.project-memory pm.purgeTrash \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","trashId":"<trash-id>"}' --json
 ```
 
-Scheduled and catch-up audits (`trigger: "scheduled"` / `"catch-up"`) auto-apply adds, updates and compliant deletes by default (`auditAutoDelete` defaults to `true`); set `"auditAutoDelete": false` in `config.json` only when a persisted dry-run preview is explicitly wanted. Deleted notes stay recoverable for 7 days in `<project>/trash/`, and expired entries are purged automatically on project loads and after consolidation.
+Scheduled and catch-up audits (`trigger: "scheduled"` / `"catch-up"`) auto-apply adds, updates and compliant deletes by default (`auditAutoDelete` defaults to `true`); set `"auditAutoDelete": false` in `config.json` only when a persisted dry-run preview is explicitly wanted. Deleted notes stay recoverable for 7 days in `<project>/trash/`, and expired entries are purged automatically on project loads and after consolidation. Compliant deletes are allowed in every consolidation mode (including realtime `debounce` and manual runs) so obsolete, contradicted or duplicate notes can be removed after merging; guardrails stay in place — unexpired `temp` notes are exempt, each run deletes at most 5 notes and 20% of existing notes, every delete needs a non-empty `reason`, and non-audit runs keep the 3-day recent-note protection (explicit `auditExisting: true` audits may also remove recent notes that clearly violate the rules). Consolidation finishes with a best-effort `git gc --auto --quiet` so loose objects stay bounded without rewriting history.
 
 ---
 
