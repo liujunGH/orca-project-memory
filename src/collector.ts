@@ -2,15 +2,20 @@
 // It reads (and never writes) Orca's orchestration database and Kimi Code session metadata.
 // Node built-ins only: node:sqlite is imported dynamically so a Node build without it degrades
 // to a skipped source instead of failing the worker.
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import type { CollectedItem, CollectResult } from './model'
+import type { CollectedItem, CollectResult, SourceWatermarks } from './model'
 
 export interface CollectInput {
   projectPath: string
   worktreePaths?: string[]
   processedIds?: string[]
+  /** Last consumed `journal_chat_state.last_sequence` per session (from watermark.json). */
+  sessionWatermarks?: Record<string, number>
+  /** Lightweight source signatures from the previous fully consumed run. */
+  sourceWatermarks?: SourceWatermarks
   /** Explicit overrides (config/env). */
   orcaDbPath?: string
   kimiHome?: string
@@ -851,13 +856,87 @@ function buildOrcaItem(
   return item
 }
 
+interface OrcaProbe {
+  dbPath: string | null
+  signature: string | null
+  skippedReason: string | null
+}
+
+async function probeOrcaDb(input: CollectInput): Promise<OrcaProbe> {
+  const dbPath = resolveOrDefaultOrcaDbPath(input)
+  if (!dbPath || !fs.existsSync(dbPath)) {
+    return { dbPath: dbPath || null, signature: 'orca:missing', skippedReason: 'orca-db-missing' }
+  }
+
+  let sqlite: SqliteModule | null = null
+  try {
+    sqlite = (await import('node:sqlite')) as unknown as SqliteModule
+  } catch {
+    return { dbPath, signature: 'orca:unavailable', skippedReason: 'orca-db-unavailable' }
+  }
+  const DatabaseSync = sqlite ? sqlite.DatabaseSync : undefined
+  if (typeof DatabaseSync !== 'function') {
+    return { dbPath, signature: 'orca:unavailable', skippedReason: 'orca-db-unavailable' }
+  }
+
+  let db: SqliteDatabase | null = null
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    const raw = db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM tasks WHERE status = 'completed') AS task_count,
+           (SELECT COALESCE(MAX(completed_at), '') FROM tasks WHERE status = 'completed') AS task_completed,
+           (SELECT COALESCE(MAX(created_at), '') FROM tasks WHERE status = 'completed') AS task_created,
+           (SELECT COALESCE(MAX(rowid), 0) FROM tasks) AS task_rowid,
+           (SELECT COUNT(*) FROM dispatch_contexts) AS dispatch_count,
+           (SELECT COALESCE(MAX(rowid), 0) FROM dispatch_contexts) AS dispatch_rowid,
+           (SELECT COUNT(*) FROM worker_dispatches) AS state_count,
+           (SELECT COALESCE(SUM(CASE WHEN state = 'succeeded' THEN 1 ELSE 0 END), 0) FROM worker_dispatches) AS state_succeeded,
+           (SELECT COALESCE(MAX(rowid), 0) FROM worker_dispatches) AS state_rowid,
+           (SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE type = 'worker_done') AS message_rowid,
+           (SELECT COALESCE(MAX(created_at), '') FROM messages WHERE type = 'worker_done') AS message_created`
+      )
+      .all()[0]
+    const row = asRow(raw)
+    const parts = [
+      'task_count',
+      'task_completed',
+      'task_created',
+      'task_rowid',
+      'dispatch_count',
+      'dispatch_rowid',
+      'state_count',
+      'state_succeeded',
+      'state_rowid',
+      'message_rowid',
+      'message_created'
+    ].map((key) => asString(row[key]))
+    const signature =
+      'orca:' +
+      crypto.createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 32)
+    return { dbPath, signature, skippedReason: null }
+  } catch {
+    return { dbPath, signature: null, skippedReason: null }
+  } finally {
+    if (db) {
+      try {
+        db.close()
+      } catch {
+        // Ignore cleanup errors on a read-only handle.
+      }
+    }
+  }
+}
+
 async function collectOrca(
   input: CollectInput,
   context: TargetMatchContext,
   processedIds: Set<string>,
-  skipped: string[]
+  skipped: string[],
+  probe: OrcaProbe
 ): Promise<OrcaCollection> {
-  const dbPath = resolveOrDefaultOrcaDbPath(input)
+  const dbPath = probe.dbPath ?? resolveOrDefaultOrcaDbPath(input)
   if (!dbPath || !fs.existsSync(dbPath)) {
     addSkipped(skipped, 'orca-db-missing')
     return { items: [], dbPath: dbPath || null }
@@ -912,32 +991,56 @@ interface KimiCollection {
   sessionsDir: string
 }
 
-function collectKimi(
-  input: CollectInput,
-  targets: Map<string, string>,
-  processedIds: Set<string>,
-  skipped: string[]
-): KimiCollection {
+interface KimiProbe {
+  paths: KimiPaths
+  matchedProjects: Array<{ projectId: string; worktreePath: string }> | null
+  signature: string | null
+  skippedReason: string | null
+}
+
+function fileStamp(filePath: string): string {
+  try {
+    const stat = fs.statSync(filePath)
+    return `${Math.trunc(stat.mtimeMs)}:${stat.size}`
+  } catch {
+    return 'missing'
+  }
+}
+
+function probeKimi(input: CollectInput, targets: Map<string, string>): KimiProbe {
   const paths = resolveKimiPathsForInput(input)
+  const projectsStamp = fileStamp(paths.projectsFile)
 
   let projectsRaw: string
   try {
     projectsRaw = fs.readFileSync(paths.projectsFile, 'utf8')
   } catch {
-    addSkipped(skipped, 'kimi-missing')
-    return { items: [], sessionsDir: paths.sessionsDir }
+    return {
+      paths,
+      matchedProjects: null,
+      signature: `kimi:missing:${projectsStamp}`,
+      skippedReason: 'kimi-missing'
+    }
   }
 
   let projectsDoc: unknown
   try {
     projectsDoc = JSON.parse(projectsRaw)
   } catch {
-    addSkipped(skipped, 'kimi-missing')
-    return { items: [], sessionsDir: paths.sessionsDir }
+    return {
+      paths,
+      matchedProjects: null,
+      signature: `kimi:invalid:${projectsStamp}`,
+      skippedReason: 'kimi-missing'
+    }
   }
   if (!isRecord(projectsDoc) || !isRecord(projectsDoc.projects)) {
-    addSkipped(skipped, 'kimi-missing')
-    return { items: [], sessionsDir: paths.sessionsDir }
+    return {
+      paths,
+      matchedProjects: null,
+      signature: `kimi:invalid:${projectsStamp}`,
+      skippedReason: 'kimi-missing'
+    }
   }
 
   const matchedProjects: Array<{ projectId: string; worktreePath: string }> = []
@@ -950,6 +1053,59 @@ function collectKimi(
     if (!canonical) continue
     matchedProjects.push({ projectId, worktreePath: canonical })
   }
+
+  const sessionStamps: string[] = []
+  for (const project of matchedProjects) {
+    const projectSessionsDir = path.join(paths.sessionsDir, project.projectId)
+    let entries: Array<{ name: string; isDirectory(): boolean }>
+    try {
+      entries = fs.readdirSync(projectSessionsDir, { withFileTypes: true })
+    } catch {
+      sessionStamps.push(`${project.projectId}:dir-missing`)
+      continue
+    }
+    const names = entries
+      .filter(
+        (entry) =>
+          entry.isDirectory() && entry.name.startsWith('session_') && !entry.name.startsWith('.')
+      )
+      .map((entry) => entry.name)
+      .sort()
+    for (const dirName of names) {
+      const statePath = path.join(projectSessionsDir, dirName, 'state.json')
+      sessionStamps.push(`${project.projectId}/${dirName}:${fileStamp(statePath)}`)
+    }
+    sessionStamps.push(`${project.projectId}:count:${names.length}`)
+  }
+  sessionStamps.sort()
+  const signature =
+    'kimi:' +
+    crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          projectsStamp,
+          matched: matchedProjects.map((project) => project.projectId),
+          sessionStamps
+        })
+      )
+      .digest('hex')
+      .slice(0, 32)
+  return { paths, matchedProjects, signature, skippedReason: null }
+}
+
+function collectKimi(
+  input: CollectInput,
+  processedIds: Set<string>,
+  skipped: string[],
+  probe: KimiProbe
+): KimiCollection {
+  const paths = probe.paths
+  if (probe.matchedProjects === null) {
+    addSkipped(skipped, 'kimi-missing')
+    return { items: [], sessionsDir: paths.sessionsDir }
+  }
+  const matchedProjects = probe.matchedProjects
   if (matchedProjects.length === 0) {
     return { items: [], sessionsDir: paths.sessionsDir }
   }
@@ -1560,6 +1716,11 @@ function matchProjectChatWorkspace(
       return matched || context.defaultPath
     }
   }
+  // `folder:<uuid>` ids can only match through the workspace map checked above; treating them as
+  // filesystem paths would run realpathSync on unrelated folders for every chat session.
+  if (/^folder:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) {
+    return null
+  }
   const candidates: string[] = [raw]
   if (/^path:/i.test(raw)) candidates.push(raw.slice(5))
   for (const separator of ['::', ':']) {
@@ -1581,6 +1742,10 @@ interface BotChatCollection {
   items: CollectedItem[]
   bots: LinkedBot[]
   dbPath: string | null
+  complete: boolean
+  sessionTargets: Map<string, number>
+  changedSessionIds: Set<string>
+  candidateIdsBySession: Map<string, string[]>
 }
 
 interface BotChatRow {
@@ -1591,25 +1756,43 @@ interface BotChatRow {
   payloadJson: unknown
 }
 
-function botChatItemId(sessionId: string, sequence: number): string {
-  return `orca:bot-turn:${sessionId}:${sequence}`
+interface ChatSessionInfo {
+  sessionId: string
+  workspaceId: string
+  lastActivityAt: unknown
+  lastSequence: number
+  updatedAt: unknown
+  kind: 'bot' | 'project'
+  bot?: LinkedBot
+  matchedPath?: string
 }
 
-async function collectBotChat(
-  input: CollectInput,
-  processedIds: Set<string>,
-  skipped: string[]
-): Promise<BotChatCollection> {
-  const bots = discoverProjectBots({
-    projectPath: input.projectPath,
-    orcaRepoId: input.orcaRepoId,
-    botsRoot: input.botsRoot,
-    homeDir: input.homeDir,
-    env: input.env,
-    workspaces: input.workspaces
-  })
-  const projectContext = buildProjectChatContext(input)
+interface SessionDbProbe {
+  dbPath: string | null
+  bots: LinkedBot[]
+  projectContext: ProjectChatContext
+  sessions: Map<string, ChatSessionInfo>
+  activitySignature: string | null
+  skippedReason: string | null
+  available: boolean
+}
 
+function tableColumnNames(db: SqliteDatabase, table: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all()
+  const names = new Set<string>()
+  for (const rawRow of rows) {
+    const name = asString(asRow(rawRow).name).trim()
+    if (name) names.add(name)
+  }
+  return names
+}
+
+function buildMatchedSessions(
+  sessionRows: unknown[],
+  bots: LinkedBot[],
+  projectContext: ProjectChatContext,
+  updatedAtBySession: Map<string, unknown>
+): Map<string, ChatSessionInfo> {
   const workspaceToBot = new Map<string, LinkedBot>()
   for (const bot of bots) {
     const workspaceId = bot.workspaceId.trim()
@@ -1622,6 +1805,61 @@ async function collectBotChat(
     }
   }
 
+  const sessions = new Map<string, ChatSessionInfo>()
+  const matchCache = new Map<string, string | null>()
+  for (const rawRow of sessionRows) {
+    const row = asRow(rawRow)
+    const sessionId = asString(row.session_id).trim()
+    const workspaceId = asString(row.workspace_id).trim()
+    if (!sessionId || !workspaceId) continue
+    const sequenceRaw = row.last_sequence
+    const sequence =
+      typeof sequenceRaw === 'number' ? sequenceRaw : Number(asString(sequenceRaw))
+    const lastSequence = Number.isFinite(sequence) && sequence > 0 ? Math.trunc(sequence) : 0
+    const updatedAt = updatedAtBySession.get(sessionId) ?? null
+    const workspaceKey = workspaceId.toLowerCase()
+    const bot = workspaceToBot.get(workspaceKey)
+    if (bot) {
+      sessions.set(sessionId, {
+        sessionId,
+        workspaceId,
+        lastActivityAt: row.last_activity_at,
+        lastSequence,
+        updatedAt,
+        kind: 'bot',
+        bot
+      })
+      continue
+    }
+    let matchedPath = matchCache.get(workspaceKey)
+    if (matchedPath === undefined) {
+      matchedPath = matchProjectChatWorkspace(workspaceId, projectContext)
+      matchCache.set(workspaceKey, matchedPath)
+    }
+    if (!matchedPath) continue
+    sessions.set(sessionId, {
+      sessionId,
+      workspaceId,
+      lastActivityAt: row.last_activity_at,
+      lastSequence,
+      updatedAt,
+      kind: 'project',
+      matchedPath
+    })
+  }
+  return sessions
+}
+
+async function probeSessionDb(input: CollectInput): Promise<SessionDbProbe> {
+  const bots = discoverProjectBots({
+    projectPath: input.projectPath,
+    orcaRepoId: input.orcaRepoId,
+    botsRoot: input.botsRoot,
+    homeDir: input.homeDir,
+    env: input.env,
+    workspaces: input.workspaces
+  })
+  const projectContext = buildProjectChatContext(input)
   const env = input.env ?? process.env
   const explicitSessionDb =
     (typeof input.sessionDbPath === 'string' && input.sessionDbPath.trim()) ||
@@ -1632,133 +1870,390 @@ async function collectBotChat(
     env
   })
   if (!dbPath || !fs.existsSync(dbPath)) {
-    if (bots.length > 0 || explicitSessionDb) {
-      addSkipped(skipped, 'orca-session-db-missing')
+    return {
+      dbPath: dbPath || null,
+      bots,
+      projectContext,
+      sessions: new Map(),
+      activitySignature: 'session-db:missing',
+      skippedReason: bots.length > 0 || explicitSessionDb ? 'orca-session-db-missing' : null,
+      available: false
     }
-    return { items: [], bots, dbPath: dbPath || null }
   }
 
   let sqlite: SqliteModule | null = null
   try {
     sqlite = (await import('node:sqlite')) as unknown as SqliteModule
   } catch {
-    addSkipped(skipped, 'orca-session-db-unavailable')
-    return { items: [], bots, dbPath }
+    return {
+      dbPath,
+      bots,
+      projectContext,
+      sessions: new Map(),
+      activitySignature: 'session-db:unavailable',
+      skippedReason: 'orca-session-db-unavailable',
+      available: false
+    }
   }
   const DatabaseSync = sqlite ? sqlite.DatabaseSync : undefined
   if (typeof DatabaseSync !== 'function') {
-    addSkipped(skipped, 'orca-session-db-unavailable')
-    return { items: [], bots, dbPath }
+    return {
+      dbPath,
+      bots,
+      projectContext,
+      sessions: new Map(),
+      activitySignature: 'session-db:unavailable',
+      skippedReason: 'orca-session-db-unavailable',
+      available: false
+    }
   }
 
   let db: SqliteDatabase | null = null
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
-    let sessionRows: unknown[]
-    try {
-      sessionRows = db
-        .prepare(
-          `SELECT session_id, workspace_id, last_activity_at
-           FROM journal_chat_state
-           ORDER BY COALESCE(last_activity_at, 0) DESC
-           LIMIT ${CHAT_SESSION_LIMIT}`
-        )
-        .all()
-    } catch {
-      // Tolerate a minimal journal_chat_state schema without last_activity_at.
-      sessionRows = db
-        .prepare(
-          `SELECT session_id, workspace_id, NULL AS last_activity_at
-           FROM journal_chat_state
-           LIMIT ${CHAT_SESSION_LIMIT}`
-        )
-        .all()
-    }
-
-    interface ChatSessionInfo {
-      sessionId: string
-      workspaceId: string
-      lastActivityAt: unknown
-      kind: 'bot' | 'project'
-      bot?: LinkedBot
-      matchedPath?: string
-    }
-    const sessions = new Map<string, ChatSessionInfo>()
-    for (const rawRow of sessionRows) {
-      const row = asRow(rawRow)
-      const sessionId = asString(row.session_id).trim()
-      const workspaceId = asString(row.workspace_id).trim()
-      if (!sessionId || !workspaceId) continue
-      const bot = workspaceToBot.get(workspaceId.toLowerCase())
-      if (bot) {
-        sessions.set(sessionId, {
-          sessionId,
-          workspaceId,
-          lastActivityAt: row.last_activity_at,
-          kind: 'bot',
-          bot
-        })
-        continue
-      }
-      const matchedPath = matchProjectChatWorkspace(workspaceId, projectContext)
-      if (!matchedPath) continue
-      sessions.set(sessionId, {
-        sessionId,
-        workspaceId,
-        lastActivityAt: row.last_activity_at,
-        kind: 'project',
-        matchedPath
-      })
-    }
-    if (sessions.size === 0) return { items: [], bots, dbPath }
-
-    const sessionIds = [...sessions.keys()]
-    const sessionPlaceholders = sessionIds.map(() => '?').join(', ')
-    const itemRows = db
+    const chatColumns = tableColumnNames(db, 'journal_chat_state')
+    const lastSequenceColumn = chatColumns.has('last_sequence')
+      ? 'last_sequence'
+      : '0 AS last_sequence'
+    const activityColumn = chatColumns.has('last_activity_at')
+      ? 'last_activity_at'
+      : 'NULL AS last_activity_at'
+    const orderClause = chatColumns.has('last_activity_at')
+      ? ' ORDER BY COALESCE(last_activity_at, 0) DESC'
+      : ''
+    const sessionRows = db
       .prepare(
-        `SELECT session_id, sequence, prompt, assistant_prose,
+        `SELECT session_id, workspace_id, ${lastSequenceColumn}, ${activityColumn}
+         FROM journal_chat_state${orderClause}
+         LIMIT ${CHAT_SESSION_LIMIT}`
+      )
+      .all()
+
+    const sessions = buildMatchedSessions(
+      sessionRows,
+      bots,
+      projectContext,
+      new Map<string, unknown>()
+    )
+
+    if (sessions.size > 0) {
+      const sessionIds = [...sessions.keys()]
+      const placeholders = sessionIds.map(() => '?').join(', ')
+      try {
+        const hasRecords =
+          db
+            .prepare(
+              `SELECT 1 AS present FROM sqlite_master
+               WHERE type = 'table' AND name = 'agent_session_records' LIMIT 1`
+            )
+            .all().length > 0
+        if (hasRecords) {
+          const recordRows = db
+            .prepare(
+              `SELECT session_id,
+                      CASE WHEN json_valid(record_json)
+                        THEN json_extract(record_json, '$.updatedAt')
+                      END AS updated_at
+               FROM agent_session_records
+               WHERE session_id IN (${placeholders})`
+            )
+            .all(...sessionIds)
+          for (const rawRow of recordRows) {
+            const row = asRow(rawRow)
+            const sessionId = asString(row.session_id).trim()
+            const session = sessionId ? sessions.get(sessionId) : undefined
+            if (session) session.updatedAt = row.updated_at
+          }
+        }
+      } catch {
+        // agent_session_records is an optional lightweight activity signal.
+      }
+    }
+
+    const entries = [...sessions.values()]
+      .sort((a, b) => (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0))
+      .map(
+        (session) =>
+          `${session.sessionId}:${session.lastSequence}:${asString(session.lastActivityAt)}:${asString(session.updatedAt)}`
+      )
+    const activitySignature =
+      'session-activity:' +
+      crypto.createHash('sha256').update(entries.join('|')).digest('hex').slice(0, 32)
+    return {
+      dbPath,
+      bots,
+      projectContext,
+      sessions,
+      activitySignature,
+      skippedReason: null,
+      available: true
+    }
+  } catch {
+    return {
+      dbPath,
+      bots,
+      projectContext,
+      sessions: new Map(),
+      activitySignature: null,
+      skippedReason: 'orca-session-db-error',
+      available: false
+    }
+  } finally {
+    if (db) {
+      try {
+        db.close()
+      } catch {
+        // Ignore cleanup errors on a read-only handle.
+      }
+    }
+  }
+}
+
+function parseSessionWatermarkMap(input: unknown): Map<string, number> {
+  const map = new Map<string, number>()
+  if (!isRecord(input)) return map
+  for (const [key, value] of Object.entries(input)) {
+    const sessionId = key.trim()
+    if (!sessionId) continue
+    const numeric =
+      typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN
+    if (!Number.isFinite(numeric) || numeric < 0) continue
+    map.set(sessionId, Math.trunc(numeric))
+  }
+  return map
+}
+
+function parseJournalRow(
+  rawRow: unknown,
+  expectedSessionId: string
+): { sessionId: string; row: BotChatRow } | null {
+  const row = asRow(rawRow)
+  const sessionId = asString(row.session_id).trim() || expectedSessionId
+  if (!sessionId) return null
+  const sequenceRaw = row.sequence
+  const sequence = typeof sequenceRaw === 'number' ? sequenceRaw : Number(asString(sequenceRaw))
+  if (!Number.isFinite(sequence)) return null
+  const prompt = Number(row.prompt) === 1
+  const assistant = Number(row.assistant_prose) === 1
+  if (!prompt && !assistant) return null
+  const owner = prompt && (row.body_from === null || row.body_from === undefined)
+  return {
+    sessionId,
+    row: { sequence, prompt, assistant, owner, payloadJson: row.payload_json }
+  }
+}
+
+function botChatItemId(sessionId: string, sequence: number): string {
+  return `orca:bot-turn:${sessionId}:${sequence}`
+}
+
+async function collectBotChat(
+  input: CollectInput,
+  processedIds: Set<string>,
+  skipped: string[],
+  probe: SessionDbProbe
+): Promise<BotChatCollection> {
+  const bots = probe.bots
+  const projectContext = probe.projectContext
+  const dbPath = probe.dbPath
+  const emptyCollection = (complete: boolean): BotChatCollection => ({
+    items: [],
+    bots,
+    dbPath,
+    complete,
+    sessionTargets: new Map(),
+    changedSessionIds: new Set(),
+    candidateIdsBySession: new Map()
+  })
+
+  if (!probe.available) {
+    if (probe.skippedReason) addSkipped(skipped, probe.skippedReason)
+    return emptyCollection(probe.activitySignature !== null)
+  }
+  if (probe.sessions.size === 0) return emptyCollection(true)
+
+  const baselines = parseSessionWatermarkMap(input.sessionWatermarks)
+  const changed: Array<{ session: ChatSessionInfo; baseline: number | null }> = []
+  for (const session of probe.sessions.values()) {
+    const baseline = baselines.get(session.sessionId)
+    const knownBaseline = baseline !== undefined ? baseline : null
+    if (knownBaseline !== null && session.lastSequence > 0 && session.lastSequence <= knownBaseline) {
+      continue
+    }
+    changed.push({ session, baseline: knownBaseline })
+  }
+  if (changed.length === 0) return emptyCollection(true)
+
+  let sqlite: SqliteModule | null = null
+  try {
+    sqlite = (await import('node:sqlite')) as unknown as SqliteModule
+  } catch {
+    addSkipped(skipped, 'orca-session-db-unavailable')
+    return emptyCollection(false)
+  }
+  const DatabaseSync = sqlite ? sqlite.DatabaseSync : undefined
+  if (typeof DatabaseSync !== 'function') {
+    addSkipped(skipped, 'orca-session-db-unavailable')
+    return emptyCollection(false)
+  }
+  if (!dbPath) return emptyCollection(false)
+
+  let db: SqliteDatabase | null = null
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    const columns = tableColumnNames(db, 'journal_items')
+    const indexRows = db
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'journal_items'`
+      )
+      .all()
+    const indexes = new Set<string>()
+    for (const rawRow of indexRows) {
+      const name = asString(asRow(rawRow).name).trim()
+      if (name) indexes.add(name)
+    }
+    const hasProsePredicateColumns =
+      columns.has('root') && columns.has('message_role') && columns.has('command_entry')
+    const promptIndex = indexes.has('journal_items_status_prompt')
+      ? ' INDEXED BY journal_items_status_prompt'
+      : ''
+    const proseIndex = indexes.has('journal_items_status_prose')
+      ? ' INDEXED BY journal_items_status_prose'
+      : ''
+    const assistantIndex = indexes.has('journal_items_status_assistant')
+      ? ' INDEXED BY journal_items_status_assistant'
+      : ''
+    const selectColumns = `session_id, sequence, prompt, assistant_prose,
                 CASE WHEN json_valid(payload_json)
                   THEN json_extract(payload_json, '$.body.from')
                 END AS body_from,
-                payload_json
+                payload_json`
+    const promptBase = `SELECT ${selectColumns}
+         FROM journal_items${promptIndex}
+         WHERE session_id = ? AND hidden = 0 AND prompt = 1`
+    const proseBase = hasProsePredicateColumns
+      ? `SELECT ${selectColumns}
+         FROM journal_items${proseIndex}
+         WHERE session_id = ? AND hidden = 0 AND root = 1
+           AND message_role = 'assistant' AND command_entry = 0 AND assistant_prose = 1`
+      : `SELECT ${selectColumns}
          FROM journal_items
-         WHERE session_id IN (${sessionPlaceholders})
-           AND hidden = 0
-           AND (prompt = 1 OR assistant_prose = 1)
-         ORDER BY session_id ASC, sequence ASC
-         LIMIT ${CHAT_QUERY_LIMIT}`
-      )
-      .all(...sessionIds)
+         WHERE session_id = ? AND hidden = 0 AND assistant_prose = 1`
+    const boundaryBase = hasProsePredicateColumns
+      ? `SELECT ${selectColumns}
+         FROM journal_items${assistantIndex}
+         WHERE session_id = ? AND hidden = 0 AND message_role = 'assistant'
+           AND assistant_prose = 1 AND (root <> 1 OR command_entry <> 0)`
+      : null
 
-    const rowsBySession = new Map<string, BotChatRow[]>()
-    for (const rawRow of itemRows) {
-      const row = asRow(rawRow)
-      const sessionId = asString(row.session_id).trim()
-      if (!sessionId || !sessions.has(sessionId)) continue
-      const sequenceRaw = row.sequence
-      const sequence =
-        typeof sequenceRaw === 'number' ? sequenceRaw : Number(asString(sequenceRaw))
-      if (!Number.isFinite(sequence)) continue
-      const prompt = Number(row.prompt) === 1
-      const assistant = Number(row.assistant_prose) === 1
-      if (!prompt && !assistant) continue
-      const owner = prompt && (row.body_from === null || row.body_from === undefined)
-      const entry: BotChatRow = {
-        sequence,
-        prompt,
-        assistant,
-        owner,
-        payloadJson: row.payload_json
+    const runQuery = (
+      baseSql: string,
+      params: unknown[],
+      withSequence: boolean
+    ): { rows: unknown[]; overflow: boolean } => {
+      const sql = withSequence ? `${baseSql} AND sequence > ?` : baseSql
+      const raw = db!.prepare(`${sql} LIMIT ${CHAT_QUERY_LIMIT + 1}`).all(...params)
+      if (raw.length <= CHAT_QUERY_LIMIT) return { rows: raw, overflow: false }
+      // Overflow is a rare fallback: re-read in sequence order so the watermark can advance
+      // without skipping rows.
+      const ordered = db!
+        .prepare(`${sql} ORDER BY sequence ASC LIMIT ${CHAT_QUERY_LIMIT}`)
+        .all(...params)
+      return { rows: ordered, overflow: true }
+    }
+
+    const rowsBySession = new Map<string, Map<number, BotChatRow>>()
+    const overflowMaxBySession = new Map<string, number>()
+    const changedSessionIds = new Set<string>()
+    const queries = boundaryBase ? [promptBase, proseBase, boundaryBase] : [promptBase, proseBase]
+    for (const { session, baseline } of changed) {
+      changedSessionIds.add(session.sessionId)
+      const withSequence = baseline !== null
+      const params: unknown[] = withSequence ? [session.sessionId, baseline] : [session.sessionId]
+      const rowMap = new Map<number, BotChatRow>()
+      rowsBySession.set(session.sessionId, rowMap)
+      let overflowMax: number | null = null
+      for (const baseSql of queries) {
+        const { rows, overflow } = runQuery(baseSql, params, withSequence)
+        let queryMax: number | null = null
+        for (const rawRow of rows) {
+          const parsed = parseJournalRow(rawRow, session.sessionId)
+          if (!parsed || parsed.sessionId !== session.sessionId) continue
+          if (queryMax === null || parsed.row.sequence > queryMax) queryMax = parsed.row.sequence
+          const existing = rowMap.get(parsed.row.sequence)
+          if (!existing) {
+            rowMap.set(parsed.row.sequence, parsed.row)
+            continue
+          }
+          existing.prompt = existing.prompt || parsed.row.prompt
+          existing.assistant = existing.assistant || parsed.row.assistant
+          existing.owner = existing.owner || parsed.row.owner
+          if (
+            (existing.payloadJson === null || existing.payloadJson === undefined) &&
+            parsed.row.payloadJson !== null &&
+            parsed.row.payloadJson !== undefined
+          ) {
+            existing.payloadJson = parsed.row.payloadJson
+          }
+        }
+        if (overflow) {
+          const maxForQuery = queryMax ?? (withSequence ? baseline! : 0)
+          overflowMax = overflowMax === null ? maxForQuery : Math.min(overflowMax, maxForQuery)
+        }
       }
-      const list = rowsBySession.get(sessionId)
-      if (list) list.push(entry)
-      else rowsBySession.set(sessionId, [entry])
+      if (overflowMax !== null) overflowMaxBySession.set(session.sessionId, overflowMax)
+    }
+
+    const allEntries: Array<{ sessionId: string; row: BotChatRow }> = []
+    for (const [sessionId, rowMap] of rowsBySession) {
+      for (const row of rowMap.values()) allEntries.push({ sessionId, row })
+    }
+    const droppedBySession = new Map<string, number>()
+    let keptEntries = allEntries
+    if (allEntries.length > CHAT_QUERY_LIMIT) {
+      allEntries.sort((a, b) => {
+        if (a.sessionId !== b.sessionId) return a.sessionId < b.sessionId ? -1 : 1
+        return a.row.sequence - b.row.sequence
+      })
+      keptEntries = allEntries.slice(0, CHAT_QUERY_LIMIT)
+      for (const entry of allEntries.slice(CHAT_QUERY_LIMIT)) {
+        droppedBySession.set(entry.sessionId, (droppedBySession.get(entry.sessionId) ?? 0) + 1)
+      }
+    }
+    const keptRowsBySession = new Map<string, BotChatRow[]>()
+    for (const entry of keptEntries) {
+      const list = keptRowsBySession.get(entry.sessionId)
+      if (list) list.push(entry.row)
+      else keptRowsBySession.set(entry.sessionId, [entry.row])
+    }
+
+    const sessionTargets = new Map<string, number>()
+    let sessionComplete = probe.activitySignature !== null
+    for (const { session, baseline } of changed) {
+      const rows = keptRowsBySession.get(session.sessionId) ?? []
+      let maxKept = 0
+      for (const row of rows) if (row.sequence > maxKept) maxKept = row.sequence
+      const dropped = (droppedBySession.get(session.sessionId) ?? 0) > 0
+      const overflowMax = overflowMaxBySession.get(session.sessionId)
+      let target: number
+      let complete: boolean
+      if (dropped || overflowMax !== undefined) {
+        const upper = session.lastSequence > 0 ? session.lastSequence : Number.MAX_SAFE_INTEGER
+        target = Math.max(0, Math.min(maxKept, overflowMax ?? Number.MAX_SAFE_INTEGER, upper))
+        complete = session.lastSequence > 0 && target >= session.lastSequence
+      } else {
+        target = Math.max(session.lastSequence, maxKept, baseline ?? 0)
+        complete = session.lastSequence > 0 ? target >= session.lastSequence : true
+      }
+      if (target > 0) sessionTargets.set(session.sessionId, target)
+      if (!complete) sessionComplete = false
     }
 
     const fallbackOccurredAt = nowIso(input)
     const items: CollectedItem[] = []
-    for (const session of sessions.values()) {
-      const rows = rowsBySession.get(session.sessionId)
+    const candidateIdsBySession = new Map<string, string[]>()
+    for (const { session } of changed) {
+      const rows = keptRowsBySession.get(session.sessionId)
       if (!rows || rows.length === 0) continue
       rows.sort((a, b) => a.sequence - b.sequence)
       const promptSequences = rows
@@ -1817,13 +2312,24 @@ async function collectBotChat(
               : projectContext.defaultPath
             : session.matchedPath || projectContext.defaultPath
         })
+        const candidates = candidateIdsBySession.get(session.sessionId)
+        if (candidates) candidates.push(id)
+        else candidateIdsBySession.set(session.sessionId, [id])
       }
     }
     items.sort(compareCollectedItems)
-    return { items: items.slice(0, CHAT_ITEM_LIMIT), bots, dbPath }
+    return {
+      items: items.slice(0, CHAT_ITEM_LIMIT),
+      bots,
+      dbPath,
+      complete: sessionComplete,
+      sessionTargets,
+      changedSessionIds,
+      candidateIdsBySession
+    }
   } catch {
     addSkipped(skipped, 'orca-session-db-error')
-    return { items: [], bots, dbPath }
+    return emptyCollection(false)
   } finally {
     if (db) {
       try {
@@ -1918,6 +2424,16 @@ function effectiveMaxBytes(value: unknown): number {
 // ---------------------------------------------------------------------------
 // Public entry point
 
+function parseSourceWatermarks(input: unknown): SourceWatermarks {
+  if (!isRecord(input)) return {}
+  const out: SourceWatermarks = {}
+  for (const key of ['orcaTasks', 'kimi', 'sessionActivity'] as const) {
+    const value = input[key]
+    if (typeof value === 'string' && value.trim()) out[key] = value
+  }
+  return out
+}
+
 export async function collectIncremental(input: CollectInput): Promise<CollectResult> {
   const skipped: string[] = []
   const projectPath = typeof input.projectPath === 'string' ? input.projectPath : ''
@@ -1926,10 +2442,50 @@ export async function collectIncremental(input: CollectInput): Promise<CollectRe
     (Array.isArray(input.processedIds) ? input.processedIds : []).map((id) => String(id))
   )
   const targets = buildPathTargets(projectPath, worktreePaths)
+  const sessionWatermarksInput = parseSessionWatermarkMap(input.sessionWatermarks)
+  const sourceWatermarksInput = parseSourceWatermarks(input.sourceWatermarks)
 
-  const orca = await collectOrca(input, targets, processedIds, skipped)
-  const kimi = collectKimi(input, targets.targets, processedIds, skipped)
-  const botChat = await collectBotChat(input, processedIds, skipped)
+  const sessionProbe = await probeSessionDb(input)
+  const orcaProbe = await probeOrcaDb(input)
+  const kimiProbe = probeKimi(input, targets.targets)
+
+  // Layer 1: when every matched session and non-chat source is unchanged, return before
+  // touching journal_items at all.
+  const sessionsUnchanged = sessionProbe.available
+    ? [...sessionProbe.sessions.values()].every((session) => {
+        const baseline = sessionWatermarksInput.get(session.sessionId)
+        return (
+          baseline !== undefined && session.lastSequence > 0 && session.lastSequence <= baseline
+        )
+      })
+    : sessionProbe.activitySignature !== null && sessionProbe.sessions.size === 0
+  const orcaUnchanged = Boolean(
+    orcaProbe.signature && sourceWatermarksInput.orcaTasks === orcaProbe.signature
+  )
+  const kimiUnchanged = Boolean(
+    kimiProbe.signature && sourceWatermarksInput.kimi === kimiProbe.signature
+  )
+  const activityUnchanged = Boolean(
+    sessionProbe.activitySignature &&
+      sourceWatermarksInput.sessionActivity === sessionProbe.activitySignature
+  )
+  if (sessionsUnchanged && orcaUnchanged && kimiUnchanged && activityUnchanged) {
+    const shortCircuitSkipped: string[] = []
+    if (orcaProbe.skippedReason) addSkipped(shortCircuitSkipped, orcaProbe.skippedReason)
+    if (kimiProbe.skippedReason) addSkipped(shortCircuitSkipped, kimiProbe.skippedReason)
+    if (sessionProbe.skippedReason) addSkipped(shortCircuitSkipped, sessionProbe.skippedReason)
+    return {
+      items: [],
+      skipped: shortCircuitSkipped,
+      totalBytes: 0,
+      orcaDbPath: orcaProbe.dbPath,
+      kimiSessionsDir: kimiProbe.paths.sessionsDir
+    }
+  }
+
+  const orca = await collectOrca(input, targets, processedIds, skipped, orcaProbe)
+  const kimi = collectKimi(input, processedIds, skipped, kimiProbe)
+  const botChat = await collectBotChat(input, processedIds, skipped, sessionProbe)
 
   const maxItems = effectiveMaxItems(input.maxItems)
   const maxBytes = effectiveMaxBytes(input.maxBytes)
@@ -1984,11 +2540,43 @@ export async function collectIncremental(input: CollectInput): Promise<CollectRe
   selected.sort((a, b) => compareCollectedItems(a.original, b.original))
   const items = selected.map((entry) => entry.fitted)
 
+  const chosenIds = new Set<string>()
+  for (const item of chosen) chosenIds.add(item.id)
+  const safeSessionWatermarks: Record<string, number> = {}
+  let sessionSourceComplete = botChat.complete
+  for (const sessionId of botChat.changedSessionIds) {
+    const candidateIds = botChat.candidateIdsBySession.get(sessionId) ?? []
+    if (!candidateIds.every((id) => chosenIds.has(id))) {
+      sessionSourceComplete = false
+      continue
+    }
+    const target = botChat.sessionTargets.get(sessionId)
+    if (target !== undefined && target > 0) safeSessionWatermarks[sessionId] = target
+  }
+
+  const orcaSourceOk =
+    orcaProbe.signature !== null &&
+    !skipped.includes('orca-db-error') &&
+    !skipped.includes('orca-db-unavailable')
+  const orcaComplete = orcaSourceOk && orca.items.every((item) => chosen.has(item))
+  const kimiComplete =
+    kimiProbe.signature !== null && kimi.items.every((item) => chosen.has(item))
+  const sourceWatermarks: SourceWatermarks = {}
+  if (orcaComplete && orcaProbe.signature) sourceWatermarks.orcaTasks = orcaProbe.signature
+  if (kimiComplete && kimiProbe.signature) sourceWatermarks.kimi = kimiProbe.signature
+  if (sessionSourceComplete && sessionProbe.activitySignature) {
+    sourceWatermarks.sessionActivity = sessionProbe.activitySignature
+  }
+
   return {
     items,
     skipped,
     totalBytes,
     orcaDbPath: orca.dbPath,
-    kimiSessionsDir: kimi.sessionsDir
+    kimiSessionsDir: kimi.sessionsDir,
+    ...(Object.keys(safeSessionWatermarks).length > 0
+      ? { sessionWatermarks: safeSessionWatermarks }
+      : {}),
+    ...(Object.keys(sourceWatermarks).length > 0 ? { sourceWatermarks } : {})
   }
 }

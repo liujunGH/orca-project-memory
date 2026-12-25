@@ -214,6 +214,39 @@ function createWorkerSessionDb(dbPath: string, workspaceId: string): void {
   db.close()
 }
 
+function createSlowSessionDb(dbPath: string, workspaceId: string, rowCount = 3_000_000): void {
+  const db = new DatabaseSync(dbPath)
+  try {
+    const escapedWorkspace = workspaceId.replace(/'/g, "''")
+    db.exec(`
+      CREATE TABLE journal_chat_state (
+        session_id TEXT PRIMARY KEY,
+        workspace_id TEXT,
+        last_sequence INTEGER,
+        last_activity_at INTEGER
+      );
+      INSERT INTO journal_chat_state
+        VALUES ('slow-session', '${escapedWorkspace}', ${rowCount}, 1700000000000);
+      CREATE VIEW journal_items AS
+        WITH RECURSIVE seq(n) AS (
+          SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ${rowCount}
+        )
+        SELECT 'slow-session' AS session_id,
+               'e1' AS epoch,
+               'i' || n AS item_id,
+               n AS ordinal,
+               n AS sequence,
+               0 AS hidden,
+               CASE WHEN n % 5000 = 0 THEN 1 ELSE 0 END AS prompt,
+               CASE WHEN n % 5000 = 1 THEN 1 ELSE 0 END AS assistant_prose,
+               '{"body":{"blocks":[{"type":"text","text":"x"}]}}' AS payload_json
+        FROM seq;
+    `)
+  } finally {
+    db.close()
+  }
+}
+
 function projectResults(env: TempEnv) {
   const base = path.dirname(env.root)
   const botProjectPath = path.join(base, '.orca', 'bots', 'bot-home')
@@ -2748,6 +2781,70 @@ test('legacy 60s config migrates once while explicit 60s saves are preserved', a
     assert.equal(saved.config.execution.timeoutMs, 60_000)
     assert.equal(saved.config.execution.timeoutExplicit, true)
     assert.equal(loadConfig(env.root).execution.timeoutMs, 60_000)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+
+test('realtime probe keeps pm.overview responsive while the isolated collector scans a large session DB', async () => {
+  const env = makeTempEnv()
+  const base = path.dirname(env.root)
+  const slowDbPath = path.join(base, 'slow-session-domain.db')
+  createSlowSessionDb(slowDbPath, env.projectPath)
+  process.env.ORCA_PROJECT_MEMORY_SESSION_DB = slowDbPath
+  saveConfig(
+    {
+      execution: {
+        mode: 'openai-http',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        model: 'demo-model',
+        agent: 'kimi',
+        timeoutMs: 30_000
+      },
+      schedule: {
+        enabled: false,
+        frequency: 'daily',
+        timeOfDay: '03:00',
+        weekday: 1,
+        missedRunPolicy: 'catch-up',
+        realtime: { enabled: true, minItems: 3, idleMinutes: 20, cooldownMinutes: 30 }
+      }
+    },
+    env.root
+  )
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Slow Probe Repo', enabled: true },
+    env.root
+  )
+  const host = mockHost({ results: projectResults(env) })
+  const mountAt = Date.now()
+  const worker = await mountWorker(main, { host })
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    const timerDelay = Date.now() - mountAt
+    assert.ok(timerDelay < 400, `event loop was blocked for ${timerDelay}ms`)
+    const overviewStart = Date.now()
+    const overview = await worker.request('pm.overview')
+    const overviewMs = Date.now() - overviewStart
+    assert.ok(overviewMs < 100, `pm.overview took ${overviewMs}ms during collection`)
+    assert.ok(overview.projects.some((project) => project.id === stored.id))
+
+    const deadline = Date.now() + 5000
+    let watermark = loadWatermark(stored.id, env.root)
+    while (!watermark.sessionWatermarks?.['slow-session'] && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      watermark = loadWatermark(stored.id, env.root)
+    }
+    const collectionFinishedAt = Date.now() - mountAt
+    assert.equal(watermark.sessionWatermarks?.['slow-session'], 3_000_000)
+    assert.ok(
+      collectionFinishedAt >= 300,
+      `collection finished too fast (${collectionFinishedAt}ms) to overlap`
+    )
+    assert.ok(collectionFinishedAt < 5000)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

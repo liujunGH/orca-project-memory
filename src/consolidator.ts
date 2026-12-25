@@ -28,6 +28,7 @@ import type {
   ProjectMeta,
   RejectedEntry,
   RunRecord,
+  SourceWatermarks,
   TokenUsage
 } from './model'
 import { DEFAULT_EXTRACTION_RULES } from './rules'
@@ -36,7 +37,8 @@ import {
   normalizeTimeoutMs,
   resolveEffectiveMaxNotes
 } from './model'
-import { collectIncremental } from './collector'
+import { collectIncrementalIsolated } from './collector-runner'
+import type { CollectInput } from './collector'
 import {
   MemoryError,
   appendGlobalRun,
@@ -80,7 +82,9 @@ export interface ConsolidateInput {
   apiKey?: string | null
   executionOverride?: Partial<ExecutionConfig>
   fetchImpl?: typeof fetch
-  collectImpl?: (input: Parameters<typeof collectIncremental>[0]) => Promise<CollectResult>
+  collectImpl?: (input: CollectInput) => Promise<CollectResult>
+  /** Collection result from a realtime probe, reused to avoid scanning the databases twice. */
+  precollected?: CollectResult
   collectorContext?: CollectorContext
   agentRunner?: AgentCliRunner
   signal?: AbortSignal
@@ -2584,6 +2588,38 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
 // ---------------------------------------------------------------------------
 // Consolidation run
 
+export function collectProgressPatch(
+  collectResult: CollectResult | null | undefined
+): { sessionWatermarks?: Record<string, number>; sourceWatermarks?: SourceWatermarks } {
+  const patch: {
+    sessionWatermarks?: Record<string, number>
+    sourceWatermarks?: SourceWatermarks
+  } = {}
+  if (!isRecord(collectResult)) return patch
+  const rawSessions = collectResult.sessionWatermarks
+  if (isRecord(rawSessions)) {
+    const sessions: Record<string, number> = {}
+    for (const [key, value] of Object.entries(rawSessions)) {
+      const sessionId = key.trim()
+      if (!sessionId) continue
+      const numeric = typeof value === 'number' ? value : Number(value)
+      if (!Number.isFinite(numeric) || numeric < 0) continue
+      sessions[sessionId] = Math.trunc(numeric)
+    }
+    if (Object.keys(sessions).length > 0) patch.sessionWatermarks = sessions
+  }
+  const rawSources = collectResult.sourceWatermarks
+  if (isRecord(rawSources)) {
+    const sources: SourceWatermarks = {}
+    for (const key of ['orcaTasks', 'kimi', 'sessionActivity'] as const) {
+      const value = rawSources[key]
+      if (typeof value === 'string' && value.trim()) sources[key] = value
+    }
+    if (Object.keys(sources).length > 0) patch.sourceWatermarks = sources
+  }
+  return patch
+}
+
 async function runConsolidation(input: ConsolidateInput & { projectId: string }): Promise<ConsolidateResult> {
   const startedAt = Date.now()
   const projectId = input.projectId
@@ -2682,24 +2718,29 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
   const identity = identityFor(eff)
   const isCli = eff.mode === 'agent-cli'
   const watermark = loadWatermark(projectId, root)
-  const collect = input.collectImpl ?? collectIncremental
+  const collect = input.collectImpl ?? collectIncrementalIsolated
   const apiKey = input.apiKey ?? getApiKey(root)
   let collectedCount = 0
   let tokensSoFar: TokenUsage = emptyTokens()
 
   try {
-    const collectResult = await collect({
-      projectPath: meta.path,
-      worktreePaths: Array.isArray(meta.worktreePaths) ? meta.worktreePaths : [],
-      processedIds: Array.isArray(watermark?.processedIds) ? watermark.processedIds : [],
-      orcaDbPath: config?.collector?.orcaDbPath,
-      kimiHome: config?.collector?.kimiHome,
-      orcaRepoId: input.collectorContext?.orcaRepoId,
-      workspaces: input.collectorContext?.workspaces,
-      sessionDbPath: input.collectorContext?.sessionDbPath ?? config?.collector?.sessionDbPath,
-      botsRoot: input.collectorContext?.botsRoot ?? config?.collector?.botsRoot,
-      projectName: meta.name
-    })
+    const collectResult: CollectResult = input.precollected
+      ? input.precollected
+      : await collect({
+          projectPath: meta.path,
+          worktreePaths: Array.isArray(meta.worktreePaths) ? meta.worktreePaths : [],
+          processedIds: Array.isArray(watermark?.processedIds) ? watermark.processedIds : [],
+          sessionWatermarks: watermark?.sessionWatermarks,
+          sourceWatermarks: watermark?.sourceWatermarks,
+          orcaDbPath: config?.collector?.orcaDbPath,
+          kimiHome: config?.collector?.kimiHome,
+          orcaRepoId: input.collectorContext?.orcaRepoId,
+          workspaces: input.collectorContext?.workspaces,
+          sessionDbPath: input.collectorContext?.sessionDbPath ?? config?.collector?.sessionDbPath,
+          botsRoot: input.collectorContext?.botsRoot ?? config?.collector?.botsRoot,
+          projectName: meta.name
+        })
+    const progressPatch = collectProgressPatch(collectResult)
     const items: CollectedItem[] = (Array.isArray(collectResult?.items) ? collectResult.items : []).filter(
       (item): item is CollectedItem => Boolean(item) && typeof item === 'object'
     )
@@ -2725,6 +2766,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
           projectId,
           {
             lastCheckedAt: now.toISOString(),
+            ...progressPatch,
             run: {
               at: now.toISOString(),
               model: modelLabel,
@@ -2863,6 +2905,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
           processedIdsToAdd,
           lastConsolidatedAt: now.toISOString(),
           lastCheckedAt: now.toISOString(),
+          ...progressPatch,
           ...(commit ? { lastCommit: commit } : {}),
           run
         },

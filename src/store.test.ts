@@ -1496,6 +1496,70 @@ testWithTemp('watermark defaults, dedupes processedIds to 500 and keeps 20 newes
   assert.equal(fs.readFileSync(wmFile, 'utf8'), '{not json')
 })
 
+testWithTemp('watermark loads legacy files without sessionWatermarks and merges session/source progress', (base) => {
+  const { root, id } = makeProject(base)
+  const dir = getProjectDir(id, root)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(
+    path.join(dir, 'watermark.json'),
+    JSON.stringify({
+      lastConsolidatedAt: '2026-01-01T00:00:00.000Z',
+      processedIds: ['a'],
+      runs: []
+    })
+  )
+  const legacy = loadWatermark(id, root)
+  assert.equal(legacy.sessionWatermarks, undefined)
+  assert.equal(legacy.sourceWatermarks, undefined)
+  assert.deepEqual(legacy.processedIds, ['a'])
+
+  const updated = updateWatermark(
+    id,
+    {
+      sessionWatermarks: { s1: 100, s2: 20 },
+      sourceWatermarks: { orcaTasks: 'orca:sig', kimi: 'kimi:sig' }
+    },
+    { root }
+  )
+  assert.deepEqual(updated.sessionWatermarks, { s1: 100, s2: 20 })
+  assert.deepEqual(updated.sourceWatermarks, { orcaTasks: 'orca:sig', kimi: 'kimi:sig' })
+
+  const merged = updateWatermark(
+    id,
+    {
+      sessionWatermarks: { s1: 80, s3: 5 },
+      sourceWatermarks: { sessionActivity: 'session:sig' },
+      processedIdsToAdd: ['b']
+    },
+    { root }
+  )
+  assert.deepEqual(merged.sessionWatermarks, { s1: 100, s2: 20, s3: 5 })
+  assert.deepEqual(merged.sourceWatermarks, {
+    orcaTasks: 'orca:sig',
+    kimi: 'kimi:sig',
+    sessionActivity: 'session:sig'
+  })
+  assert.deepEqual(loadWatermark(id, root), merged)
+
+  const sanitized = saveWatermark(
+    id,
+    {
+      lastConsolidatedAt: null,
+      processedIds: [],
+      runs: [],
+      sessionWatermarks: { '  ': 1, ok: 7, bad: -1, nan: Number.NaN } as Record<string, number>,
+      sourceWatermarks: { orcaTasks: '  ', kimi: 'k', bogus: 'x' } as unknown as {
+        orcaTasks?: string
+        kimi?: string
+        sessionActivity?: string
+      }
+    },
+    { root }
+  )
+  assert.deepEqual(sanitized.sessionWatermarks, { ok: 7 })
+  assert.deepEqual(sanitized.sourceWatermarks, { kimi: 'k' })
+})
+
 testWithTemp('Git history, diff, rollback and watermark ignore work with isolated global config', (base) => {
   const envKeys = ['HOME', 'XDG_CONFIG_HOME', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'] as const
   const savedEnv: Record<string, string | undefined> = {}

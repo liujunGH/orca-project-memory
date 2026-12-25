@@ -368,12 +368,24 @@ export interface RunRecord {
   auditExisting?: boolean
 }
 
+export interface SourceWatermarks {
+  /** Lightweight signature of the Orca orchestration DB task/message state. */
+  orcaTasks?: string
+  /** Lightweight signature of matched Kimi session state files. */
+  kimi?: string
+  /** Lightweight signature of matched chat session activity. */
+  sessionActivity?: string
+}
+
 export interface Watermark {
   lastConsolidatedAt: string | null
   lastCheckedAt?: string | null
   lastCommit?: string | null
   processedIds: string[]
   runs: RunRecord[]
+  /** Last consumed `journal_chat_state.last_sequence` per chat session (optional for legacy files). */
+  sessionWatermarks?: Record<string, number>
+  sourceWatermarks?: SourceWatermarks
 }
 
 export interface WatermarkView {
@@ -423,6 +435,10 @@ export interface CollectResult {
   totalBytes: number
   orcaDbPath?: string | null
   kimiSessionsDir?: string | null
+  /** Chat sessions whose observed rows are fully accounted for; safe to persist as consumed. */
+  sessionWatermarks?: Record<string, number>
+  /** Non-chat source signatures that can be short-circuited once fully accounted for. */
+  sourceWatermarks?: SourceWatermarks
 }
 
 export type ConsolidationActionType = 'add' | 'update' | 'delete' | 'noop'

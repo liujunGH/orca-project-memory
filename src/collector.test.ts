@@ -1565,6 +1565,113 @@ function createSessionDb(
   }
 }
 
+interface IndexedSessionRow {
+  sessionId: string
+  workspaceId: string
+  lastSequence?: number
+  lastActivityAt?: number | null
+}
+
+interface IndexedJournalRow extends FakeJournalRow {
+  root?: number
+  messageRole?: string
+  commandEntry?: number
+}
+
+function createIndexedSessionDb(
+  dbPath: string,
+  seed: { sessions: IndexedSessionRow[]; items: IndexedJournalRow[] }
+): void {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true })
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec(`
+      CREATE TABLE journal_chat_state (
+        session_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        epoch TEXT,
+        last_sequence INTEGER NOT NULL DEFAULT 0,
+        last_activity_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE journal_items (
+        session_id TEXT NOT NULL,
+        epoch TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        sequence INTEGER NOT NULL,
+        sequence_index INTEGER NOT NULL DEFAULT 0,
+        hidden INTEGER NOT NULL DEFAULT 0,
+        root INTEGER NOT NULL DEFAULT 1,
+        message_role TEXT,
+        command_entry INTEGER NOT NULL DEFAULT 0,
+        prompt INTEGER NOT NULL DEFAULT 0,
+        assistant_prose INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX journal_items_status_prompt
+        ON journal_items(session_id, epoch, sequence, sequence_index, ordinal)
+        WHERE hidden = 0 AND prompt = 1;
+      CREATE INDEX journal_items_status_prose
+        ON journal_items(session_id, epoch, sequence, sequence_index, ordinal)
+        WHERE hidden = 0 AND root = 1 AND message_role = 'assistant' AND command_entry = 0 AND assistant_prose = 1;
+      CREATE INDEX journal_items_status_assistant
+        ON journal_items(session_id, epoch)
+        WHERE hidden = 0 AND message_role = 'assistant';
+    `)
+    const insertSession = db.prepare(
+      `INSERT INTO journal_chat_state (session_id, workspace_id, epoch, last_sequence, last_activity_at)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    for (const session of seed.sessions) {
+      insertSession.run(
+        session.sessionId,
+        session.workspaceId,
+        'epoch-demo',
+        session.lastSequence ?? 100,
+        session.lastActivityAt ?? null
+      )
+    }
+    const insertItem = db.prepare(
+      `INSERT INTO journal_items
+         (session_id, epoch, item_id, ordinal, sequence, sequence_index, hidden, root,
+          message_role, command_entry, prompt, assistant_prose, payload_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    seed.items.forEach((item, index) => {
+      const blocks = item.blocks ?? [{ type: 'text', text: item.text ?? '' }]
+      const role = item.role ?? (item.assistantProse ? 'assistant' : 'user')
+      const body: Record<string, unknown> = { kind: 'message', role, blocks }
+      if (item.from !== undefined) body.from = item.from
+      const payload = {
+        itemId: `item_${index}`,
+        revision: 1,
+        sequence: item.sequence,
+        ...(item.observedAt !== undefined && item.observedAt !== null
+          ? { observedAt: item.observedAt }
+          : {}),
+        body
+      }
+      insertItem.run(
+        item.sessionId,
+        'epoch-demo',
+        `item_${index}`,
+        item.ordinal ?? index,
+        item.sequence,
+        index,
+        item.hidden ? 1 : 0,
+        item.root ?? 1,
+        item.messageRole ?? role,
+        item.commandEntry ?? 0,
+        item.prompt ? 1 : 0,
+        item.assistantProse ? 1 : 0,
+        JSON.stringify(payload)
+      )
+    })
+  } finally {
+    db.close()
+  }
+}
+
 test('discoverProjectBots links by skillProjects and guarded SOUL.md fallback', async () => {
   await withTempDir(async (dir) => {
     const projectPath = path.join(dir, 'demo-app')
@@ -2381,5 +2488,255 @@ test('shares the chat budget pool between project chats and linked Bot turns', a
     assert.equal(orcaItems.length, 20)
     assert.equal(result.items[0].id, 'orca:task:task_29')
     assert.equal(result.totalBytes, result.items.reduce((sum, item) => sum + itemBytes(item), 0))
+  })
+})
+
+
+test('split prompt/prose queries keep boundary prose rows and skip unchanged sessions via watermarks', async () => {
+  await withTempDir(async (dir) => {
+    const projectPath = path.join(dir, 'demo-app')
+    fs.mkdirSync(projectPath, { recursive: true })
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const baseMs = Date.UTC(2026, 6, 1, 8, 0, 0)
+    const workspaces = [
+      { id: 'ws-main', kind: 'worktree', projectId: DEMO_REPO_ID, path: projectPath }
+    ]
+    createIndexedSessionDb(dbPath, {
+      sessions: [
+        {
+          sessionId: 'indexed-session',
+          workspaceId: 'ws-main',
+          lastSequence: 100,
+          lastActivityAt: baseMs + 60_000
+        },
+        {
+          sessionId: 'unchanged-session',
+          workspaceId: 'ws-main',
+          lastSequence: 80,
+          lastActivityAt: baseMs + 30_000
+        }
+      ],
+      items: [
+        {
+          sessionId: 'indexed-session',
+          sequence: 10,
+          prompt: true,
+          text: '规则一：所有 SQL 只允许在 execution 层执行，Mapper 严禁跨库查询。',
+          observedAt: baseMs
+        },
+        {
+          sessionId: 'indexed-session',
+          sequence: 12,
+          assistantProse: true,
+          text: '已确认规则一：execution 层边界。',
+          observedAt: baseMs + 1000
+        },
+        {
+          sessionId: 'indexed-session',
+          sequence: 20,
+          prompt: true,
+          text: '规则二：边界行 root=0 的回复也必须保留。',
+          observedAt: baseMs + 2000
+        },
+        {
+          sessionId: 'indexed-session',
+          sequence: 22,
+          assistantProse: true,
+          root: 0,
+          text: '边界行结论：root=0 仍须被配对采集。',
+          observedAt: baseMs + 3000
+        },
+        {
+          sessionId: 'indexed-session',
+          sequence: 30,
+          prompt: true,
+          text: '规则三：command_entry=1 的回复同样不能漏。',
+          observedAt: baseMs + 4000
+        },
+        {
+          sessionId: 'indexed-session',
+          sequence: 32,
+          assistantProse: true,
+          commandEntry: 1,
+          text: '边界行结论二：command_entry=1 仍须被配对采集。',
+          observedAt: baseMs + 5000
+        },
+        {
+          sessionId: 'indexed-session',
+          sequence: 40,
+          prompt: true,
+          text: '规则四：普通 prose 部分索引命中。',
+          observedAt: baseMs + 6000
+        },
+        {
+          sessionId: 'indexed-session',
+          sequence: 42,
+          assistantProse: true,
+          text: '普通结论：prose 部分索引命中。',
+          observedAt: baseMs + 7000
+        },
+        {
+          sessionId: 'indexed-session',
+          sequence: 50,
+          prompt: true,
+          hidden: true,
+          text: '隐藏消息不应被采集。',
+          observedAt: baseMs + 8000
+        },
+        {
+          sessionId: 'indexed-session',
+          sequence: 60,
+          prompt: false,
+          assistantProse: false,
+          messageRole: 'reasoning',
+          text: 'reasoning 垃圾行不应被查询或采集。',
+          observedAt: baseMs + 9000
+        },
+        {
+          sessionId: 'unchanged-session',
+          sequence: 2,
+          prompt: true,
+          text: '初始已消费会话的旧消息。',
+          observedAt: baseMs + 10_000
+        }
+      ]
+    })
+    const baseInput = {
+      projectPath,
+      orcaRepoId: DEMO_REPO_ID,
+      workspaces,
+      botsRoot: path.join(dir, 'empty-bots'),
+      sessionDbPath: dbPath,
+      orcaDbPath: path.join(dir, 'missing-orca.db'),
+      kimiHome: path.join(dir, 'missing-kimi'),
+      homeDir: dir,
+      env: {}
+    }
+    const first = await collectIncremental(baseInput)
+    assert.deepEqual(first.skipped, ['orca-db-missing', 'kimi-missing'])
+    assert.deepEqual(
+      first.items.map((item) => item.id).sort(),
+      [
+        'orca:project-chat:indexed-session:10',
+        'orca:project-chat:indexed-session:20',
+        'orca:project-chat:indexed-session:30',
+        'orca:project-chat:indexed-session:40',
+        'orca:project-chat:unchanged-session:2'
+      ]
+    )
+    const byId = new Map(first.items.map((item) => [item.id, item]))
+    assert.ok(
+      byId
+        .get('orca:project-chat:indexed-session:20')!
+        .summary.includes('root=0 仍须被配对采集')
+    )
+    assert.ok(
+      byId
+        .get('orca:project-chat:indexed-session:30')!
+        .summary.includes('command_entry=1 仍须被配对采集')
+    )
+    assert.ok(
+      byId
+        .get('orca:project-chat:indexed-session:40')!
+        .summary.includes('prose 部分索引命中')
+    )
+    assert.equal(first.sessionWatermarks?.['indexed-session'], 100)
+    assert.equal(first.sessionWatermarks?.['unchanged-session'], 80)
+    assert.ok(first.sourceWatermarks?.sessionActivity)
+    assert.ok(first.sourceWatermarks?.orcaTasks)
+    assert.ok(first.sourceWatermarks?.kimi)
+
+    const db = new DatabaseSync(dbPath)
+    try {
+      const insert = db.prepare(
+        `INSERT INTO journal_items
+           (session_id, epoch, item_id, ordinal, sequence, sequence_index, hidden, root,
+            message_role, command_entry, prompt, assistant_prose, payload_json)
+         VALUES (?, 'epoch-demo', ?, ?, ?, ?, 0, 1, ?, 0, ?, ?, ?)`
+      )
+      const payload = (sequence: number, text: string, role: string): string =>
+        JSON.stringify({
+          itemId: `inc_${sequence}`,
+          sequence,
+          observedAt: baseMs + 20_000 + sequence,
+          body: { kind: 'message', role, blocks: [{ type: 'text', text }] }
+        })
+      insert.run(
+        'indexed-session',
+        'inc_110',
+        100,
+        110,
+        100,
+        'user',
+        1,
+        0,
+        payload(110, '规则五：增量会话新拍板必须被采集。', 'user')
+      )
+      insert.run(
+        'indexed-session',
+        'inc_112',
+        101,
+        112,
+        101,
+        'assistant',
+        0,
+        1,
+        payload(112, '增量结论：只采集新序列。', 'assistant')
+      )
+      insert.run(
+        'unchanged-session',
+        'stale_50',
+        102,
+        50,
+        102,
+        'user',
+        1,
+        0,
+        payload(50, '旧会话的过期回填消息不应被重新采集。', 'user')
+      )
+      db.prepare(
+        `UPDATE journal_chat_state SET last_sequence = 112 WHERE session_id = 'indexed-session'`
+      ).run()
+    } finally {
+      db.close()
+    }
+    const second = await collectIncremental({
+      ...baseInput,
+      processedIds: first.items.map((item) => item.id),
+      sessionWatermarks: first.sessionWatermarks,
+      sourceWatermarks: first.sourceWatermarks
+    })
+    assert.deepEqual(
+      second.items.map((item) => item.id),
+      ['orca:project-chat:indexed-session:110']
+    )
+    assert.ok(second.items[0].summary.includes('增量结论：只采集新序列'))
+    assert.equal(second.sessionWatermarks?.['indexed-session'], 112)
+    assert.equal(second.sessionWatermarks?.['unchanged-session'], undefined)
+    assert.ok(second.sourceWatermarks?.sessionActivity)
+
+    const dropDb = new DatabaseSync(dbPath)
+    try {
+      dropDb.exec(`ALTER TABLE journal_items RENAME TO journal_items_hidden`)
+    } finally {
+      dropDb.close()
+    }
+    const mergedSessionWatermarks = {
+      ...first.sessionWatermarks,
+      ...second.sessionWatermarks
+    }
+    const third = await collectIncremental({
+      ...baseInput,
+      processedIds: [
+        ...first.items.map((item) => item.id),
+        ...second.items.map((item) => item.id)
+      ],
+      sessionWatermarks: mergedSessionWatermarks,
+      sourceWatermarks: second.sourceWatermarks
+    })
+    assert.deepEqual(third.items, [])
+    assert.equal(third.skipped.includes('orca-session-db-error'), false)
+    assert.equal(third.sessionWatermarks, undefined)
+    assert.equal(third.sourceWatermarks, undefined)
   })
 })

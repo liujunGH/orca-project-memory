@@ -6,6 +6,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import type {
   CollectedItem,
+  CollectResult,
   ConsolidateResult,
   ConsolidationActionPlan,
   GlobalConfig,
@@ -3894,5 +3895,87 @@ test('commit failure records an error run and does not advance the watermark', a
     assert.equal(runs[0].status, 'error')
     assert.equal(runs[0].error?.includes('Git commit failed'), true)
     assert.equal(runs[0].commit, null)
+  })
+})
+
+
+test('consolidate reuses precollected debounce items and persists session/source watermarks', async () => {
+  await withEnv(async (env) => {
+    const reply = {
+      actions: [
+        {
+          action: 'add',
+          slug: 'reuse-precollected',
+          title: 'Reuse precollected probe items',
+          category: 'convention',
+          description: 'Probe collection is reused by debounce consolidation',
+          why: 'Scanning the session database twice wastes time',
+          how: 'Pass the probe result into consolidation'
+        }
+      ],
+      summary: 'Added one convention from precollected items.'
+    }
+    const { fetchImpl, calls } = fakeChatFetch(JSON.stringify(reply))
+    let collectCalls = 0
+    const precollected: CollectResult = {
+      items: [workItem('task_precollected')],
+      skipped: [],
+      totalBytes: 64,
+      sessionWatermarks: { 'session-pre': 120 },
+      sourceWatermarks: {
+        orcaTasks: 'orca:sig',
+        kimi: 'kimi:sig',
+        sessionActivity: 'session-activity:sig'
+      }
+    }
+    const result = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      trigger: 'debounce',
+      now: new Date('2026-12-24T06:00:00.000Z'),
+      config: makeConfig(),
+      fetchImpl,
+      precollected,
+      collectImpl: async () => {
+        collectCalls += 1
+        return { items: [], skipped: [], totalBytes: 0 }
+      }
+    })
+    assert.equal(collectCalls, 0)
+    assert.equal(result.status, 'completed')
+    assert.equal(result.collected, 1)
+    assert.equal(calls.length, 1)
+    assert.match(JSON.stringify(calls[0].body), /task_precollected/)
+    const watermark = loadWatermark(env.projectId, env.root)
+    assert.equal(watermark.sessionWatermarks?.['session-pre'], 120)
+    assert.equal(watermark.sourceWatermarks?.orcaTasks, 'orca:sig')
+    assert.equal(watermark.sourceWatermarks?.kimi, 'kimi:sig')
+    assert.equal(watermark.sourceWatermarks?.sessionActivity, 'session-activity:sig')
+    assert.deepEqual(watermark.processedIds, ['task_precollected'])
+
+    const skipped = await consolidate({
+      projectId: env.projectId,
+      root: env.root,
+      trigger: 'debounce',
+      now: new Date('2026-12-24T06:05:00.000Z'),
+      config: makeConfig(),
+      precollected: {
+        items: [],
+        skipped: [],
+        totalBytes: 0,
+        sessionWatermarks: { 'session-idle': 42 },
+        sourceWatermarks: { orcaTasks: 'orca:sig-2' }
+      },
+      collectImpl: async () => {
+        collectCalls += 1
+        return { items: [], skipped: [], totalBytes: 0 }
+      }
+    })
+    assert.equal(skipped.status, 'skipped')
+    assert.equal(collectCalls, 0)
+    const after = loadWatermark(env.projectId, env.root)
+    assert.equal(after.sessionWatermarks?.['session-pre'], 120)
+    assert.equal(after.sessionWatermarks?.['session-idle'], 42)
+    assert.equal(after.sourceWatermarks?.orcaTasks, 'orca:sig-2')
   })
 })

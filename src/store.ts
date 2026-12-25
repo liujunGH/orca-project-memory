@@ -47,6 +47,7 @@ import type {
   SaveNoteInput,
   ScheduleConfig,
   ScheduleFrequency,
+  SourceWatermarks,
   TokenUsage,
   TrashEntry,
   TrashEntryView,
@@ -1943,6 +1944,30 @@ function dedupeKeepLast(ids: string[]): string[] {
   return out
 }
 
+function normalizeSessionWatermarks(input: unknown): Record<string, number> | undefined {
+  if (!isRecord(input)) return undefined
+  const out: Record<string, number> = {}
+  for (const [key, value] of Object.entries(input)) {
+    const sessionId = key.trim()
+    if (!sessionId) continue
+    const numeric =
+      typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN
+    if (!Number.isFinite(numeric) || numeric < 0) continue
+    out[sessionId] = Math.trunc(numeric)
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function normalizeSourceWatermarks(input: unknown): SourceWatermarks | undefined {
+  if (!isRecord(input)) return undefined
+  const out: SourceWatermarks = {}
+  for (const key of ['orcaTasks', 'kimi', 'sessionActivity'] as const) {
+    const value = input[key]
+    if (typeof value === 'string' && value.trim()) out[key] = value
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 function normalizeWatermark(input: unknown): Watermark {
   const record = isRecord(input) ? input : {}
   const processedRaw = Array.isArray(record.processedIds) ? record.processedIds : []
@@ -1951,12 +1976,16 @@ function normalizeWatermark(input: unknown): Watermark {
   const runs = runsRaw
     .map((item) => normalizeRunRecord(item))
     .filter((item): item is RunRecord => item !== null)
+  const sessionWatermarks = normalizeSessionWatermarks(record.sessionWatermarks)
+  const sourceWatermarks = normalizeSourceWatermarks(record.sourceWatermarks)
   return {
     lastConsolidatedAt: typeof record.lastConsolidatedAt === 'string' ? record.lastConsolidatedAt : null,
     lastCheckedAt: typeof record.lastCheckedAt === 'string' ? record.lastCheckedAt : null,
     lastCommit: typeof record.lastCommit === 'string' ? record.lastCommit : null,
     processedIds: dedupeKeepLast(processed).slice(-MAX_PROCESSED_IDS),
-    runs: sortRunsNewestFirst(runs).slice(0, MAX_RUNS)
+    runs: sortRunsNewestFirst(runs).slice(0, MAX_RUNS),
+    ...(sessionWatermarks ? { sessionWatermarks } : {}),
+    ...(sourceWatermarks ? { sourceWatermarks } : {})
   }
 }
 
@@ -1988,6 +2017,8 @@ export function updateWatermark(
     lastConsolidatedAt?: string | null
     lastCheckedAt?: string | null
     lastCommit?: string | null
+    sessionWatermarks?: Record<string, number>
+    sourceWatermarks?: SourceWatermarks
   },
   options?: { root?: string; commit?: boolean }
 ): Watermark {
@@ -1998,7 +2029,9 @@ export function updateWatermark(
     lastCheckedAt: current.lastCheckedAt ?? null,
     lastCommit: current.lastCommit ?? null,
     processedIds: current.processedIds.slice(),
-    runs: current.runs.slice()
+    runs: current.runs.slice(),
+    ...(current.sessionWatermarks ? { sessionWatermarks: { ...current.sessionWatermarks } } : {}),
+    ...(current.sourceWatermarks ? { sourceWatermarks: { ...current.sourceWatermarks } } : {})
   }
   const p = isRecord(patch) ? patch : {}
   if (p.lastConsolidatedAt !== undefined) {
@@ -2017,6 +2050,19 @@ export function updateWatermark(
   if (p.run !== undefined) {
     const run = normalizeRunRecord(p.run)
     if (run) next.runs = sortRunsNewestFirst([run, ...next.runs])
+  }
+  const incomingSessionWatermarks = normalizeSessionWatermarks(p.sessionWatermarks)
+  if (incomingSessionWatermarks) {
+    const merged = { ...(next.sessionWatermarks ?? {}) }
+    for (const [sessionId, sequence] of Object.entries(incomingSessionWatermarks)) {
+      const previous = merged[sessionId]
+      merged[sessionId] = typeof previous === 'number' && previous > sequence ? previous : sequence
+    }
+    next.sessionWatermarks = merged
+  }
+  const incomingSourceWatermarks = normalizeSourceWatermarks(p.sourceWatermarks)
+  if (incomingSourceWatermarks) {
+    next.sourceWatermarks = { ...(next.sourceWatermarks ?? {}), ...incomingSourceWatermarks }
   }
   return saveWatermark(projectId, next, { root: rootDir, commit: options?.commit })
 }

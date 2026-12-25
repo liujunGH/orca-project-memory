@@ -17,6 +17,7 @@ import {
 import type {
   AgentCliInfo,
   ApplyPlanContext,
+  CollectResult,
   ConsolidateJobView,
   ConsolidateResult,
   ConsolidationActionPlan,
@@ -75,10 +76,12 @@ import {
   saveProjectMeta,
   setApiKey,
   sweepExpired,
-  toNoteView
+  toNoteView,
+  updateWatermark
 } from './store'
 import {
   applyConsolidationPlan,
+  collectProgressPatch,
   consolidate,
   discoverAgentsAndModels,
   discoverLocalGateways,
@@ -96,7 +99,8 @@ import {
   type SchedulerHandle
 } from './scheduler'
 import { buildRunsOverview } from './runs'
-import { collectIncremental, discoverProjectBots } from './collector'
+import { collectIncrementalIsolated } from './collector-runner'
+import { discoverProjectBots } from './collector'
 
 const CLI_AGENTS = ['kimi', 'codex', 'opencode'] as const
 const HOST_ERROR_CODES = new Set([
@@ -927,12 +931,14 @@ async function runRealtimeProbe(
     const watermark = loadWatermark(project.id, root)
     const processedIds = Array.isArray(watermark.processedIds) ? watermark.processedIds : []
     const context = collectorContextFor(project, snapshot)
-    let collected: Awaited<ReturnType<typeof collectIncremental>> | null = null
+    let collected: CollectResult | null = null
     try {
-      collected = await collectIncremental({
+      collected = await collectIncrementalIsolated({
         projectPath: project.path,
         worktreePaths: Array.isArray(project.worktreePaths) ? project.worktreePaths : [],
         processedIds,
+        sessionWatermarks: watermark.sessionWatermarks,
+        sourceWatermarks: watermark.sourceWatermarks,
         orcaDbPath: config.collector?.orcaDbPath,
         kimiHome: config.collector?.kimiHome,
         sessionDbPath: config.collector?.sessionDbPath,
@@ -948,7 +954,19 @@ async function runRealtimeProbe(
       continue
     }
     const items = collected && Array.isArray(collected.items) ? collected.items : []
-    if (items.length === 0) continue
+    if (items.length === 0) {
+      const progress = collectProgressPatch(collected)
+      if (progress.sessionWatermarks || progress.sourceWatermarks) {
+        try {
+          updateWatermark(project.id, progress, { root })
+        } catch (error) {
+          orca.log(
+            `[realtime] watermark update failed for ${project.id}: ${error instanceof Error ? error.message : String(error)}`
+          )
+        }
+      }
+      continue
+    }
 
     let latestMs: number | null = null
     for (const item of items) {
@@ -972,7 +990,8 @@ async function runRealtimeProbe(
         projectId: project.id,
         trigger: 'debounce',
         now,
-        collectorContext: context
+        collectorContext: context,
+        precollected: collected ?? undefined
       })
       if (result.status === 'completed') orca.panels.post('pm.changed', { projectId: project.id })
     } catch (error) {
