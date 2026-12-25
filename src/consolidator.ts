@@ -130,35 +130,12 @@ export interface RawModelAction {
 const CLI_AGENTS = ['kimi', 'codex', 'opencode'] as const
 const DEFAULT_GATEWAY_URLS = ['http://127.0.0.1:3425/v1', 'http://127.0.0.1:11434/v1']
 
-const MAX_ACTION_COUNT = 25
-const MAX_NOTE_BYTES = 3072
+const MAX_ACTION_COUNT = 200
+const MAX_NOTE_BYTES = 16384
 const MAX_TITLE_LENGTH = 200
 const MAX_DESCRIPTION_LENGTH = 500
 
-export const AUDIT_MAX_DELETES_PER_RUN = 5
-export const AUDIT_MAX_DELETE_RATIO = 0.2
 export const AUDIT_RECENT_NOTE_PROTECTION_MS = 3 * 86_400_000
-
-export function maxAuditDeletesForRun(
-  totalNotes: number,
-  options?: { maxDeletes?: number; maxRatio?: number }
-): number {
-  const total =
-    typeof totalNotes === 'number' && Number.isFinite(totalNotes)
-      ? Math.max(0, Math.trunc(totalNotes))
-      : 0
-  if (total <= 0) return 0
-  const maxDeletes =
-    typeof options?.maxDeletes === 'number' && Number.isFinite(options.maxDeletes)
-      ? Math.max(0, Math.trunc(options.maxDeletes))
-      : AUDIT_MAX_DELETES_PER_RUN
-  const maxRatio =
-    typeof options?.maxRatio === 'number' && Number.isFinite(options.maxRatio)
-      ? Math.max(0, options.maxRatio)
-      : AUDIT_MAX_DELETE_RATIO
-  const ratioCap = Math.floor(total * maxRatio)
-  return Math.max(1, Math.min(maxDeletes, ratioCap))
-}
 
 function isTempNoteProtectedFromDelete(note: Note, now: Date): boolean {
   return note.category === 'temp' && !isNoteExpired(note, now)
@@ -363,11 +340,11 @@ export function buildSystemPrompt(
   lines.push('- update: set slug to an existing note slug; include only the fields that change.')
   if (auditExisting) {
     lines.push(
-      '- delete: set slug to an existing note slug and include a non-empty reason explaining why the note is obsolete, contradicted, duplicated or rule-violating. Never delete unexpired temp notes; at most 5 notes (and 20% of existing notes) are deleted per run; every delete goes to the 7-day trash and stays recoverable.'
+      '- delete: set slug to an existing note slug and include a non-empty reason explaining why the note is obsolete, contradicted, duplicated or rule-violating. Never delete unexpired temp notes; every delete goes to the 7-day trash and stays recoverable, so you may clean up all violating fragments and redundant notes in one run.'
     )
   } else {
     lines.push(
-      '- delete: allowed when an existing note is obsolete, contradicted, superseded or a redundant duplicate merged into another note; set slug to an existing note slug and include a non-empty reason. Never delete unexpired temp notes or notes added/updated within the last 3 days; at most 5 notes (and 20% of existing notes) are deleted per run; every delete goes to the 7-day trash and stays recoverable.'
+      '- delete: allowed when an existing note is obsolete, contradicted, superseded or a redundant duplicate merged into another note; set slug to an existing note slug and include a non-empty reason. Never delete unexpired temp notes or notes added/updated within the last 3 days; every delete goes to the 7-day trash and stays recoverable.'
     )
   }
   lines.push(
@@ -387,9 +364,11 @@ export function buildSystemPrompt(
       lines.push(
         `- slug: ${note.slug} | category: ${note.category} | title: ${singleLine(
           note.title
-        )} | description: ${singleLine(note.description)} | expiresAt: ${
-          note.expiresAt ?? 'null'
-        } | why: ${singleLine(note.why)} | how: ${singleLine(note.how)}`
+        )} | description: ${singleLine(
+          truncateText(note.description, 200)
+        )} | expiresAt: ${note.expiresAt ?? 'null'} | why: ${singleLine(
+          truncateText(note.why, 240)
+        )} | how: ${singleLine(truncateText(note.how, 360))}`
       )
     } else {
       lines.push(
@@ -408,10 +387,19 @@ export function buildSystemPrompt(
       'Audit ALL existing notes above against the extraction rules and admission gate, even when there are no new work items:'
     )
     lines.push(
-      '- DELETE (action "delete" with the existing slug and a non-empty reason) any polluted note that violates the bans: notes bundled with dates, acceptance batches, Lane numbers, specific test ticket IDs (e.g. OP..., EXP..., FC..., TC-...), artifact/report paths, one-off acceptance reports or statistics, transient environment snapshots, or secrets.'
+      '- DELETE (action "delete" with the existing slug and a non-empty reason) every note that violates the admission gate:'
     )
     lines.push(
-      '- Never delete unexpired temp notes; notes added/updated within the last 3 days may be deleted in this explicit audit mode only when they clearly violate the extraction rules and must carry a non-empty reason. The worker enforces these protections and a per-run delete cap.'
+      '  (1) single-point details that source code, SQL, config or docs already answer — a single metric/formula/threshold, a single column\'s color/header/blank/style, a single button\'s normal business logic, a single API field add/remove, or a one-off bug-fix log;'
+    )
+    lines.push(
+      '  (2) polluted notes bundled with dates, acceptance batches, Lane numbers, specific test ticket IDs (e.g. OP..., EXP..., FC..., TC-...), artifact/report paths, one-off acceptance reports or statistics, transient environment snapshots, or secrets;'
+    )
+    lines.push(
+      '  (3) redundant old notes already merged into a module-level high-level topic.'
+    )
+    lines.push(
+      '- Every delete goes to the 7-day trash and can be restored; clean up all violating single-point fragments and redundant notes in one run. Never delete unexpired temp notes; in this explicit audit mode notes added/updated within the last 3 days may also be deleted when they clearly violate the extraction rules. Every delete needs a non-empty reason.'
     )
     lines.push(
       '- MERGE duplicate or overlapping topics: keep or update one canonical note and delete the redundant slugs.'
@@ -511,7 +499,7 @@ function buildUserContent(
       'Audit the existing notes listed in the system prompt using the extraction rules and admission gate:'
     )
     lines.push(
-      '- Delete polluted notes that contain dates, acceptance batches, Lane numbers, specific test ticket IDs (OP/EXP/FC/TC), artifact/report paths, acceptance reports/statistics, or transient snapshots; always include a non-empty reason.'
+      '- Delete notes that violate the admission gate: single-point details already answered by code/SQL/config/docs (a single formula, column color/header/blank/style, button logic, one-off bug-fix logs), polluted notes with dates, acceptance batches, Lane numbers, specific test ticket IDs (OP/EXP/FC/TC), artifact/report paths, acceptance reports/statistics or transient snapshots, or redundant notes already merged into a module-level topic; always include a non-empty reason.'
     )
     lines.push('- Merge duplicate topics and update contradictory, obsolete or superseded notes.')
     lines.push(
@@ -2043,7 +2031,6 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
   const reservedSlugs = new Set(existingNotes.map((note) => note.slug))
   let plannedAdds = 0
   let plannedDeletes = 0
-  const deleteCap = maxAuditDeletesForRun(existingNotes.length)
   const requestedDeleteTrigger =
     typeof input.trigger === 'string' && input.trigger.trim() ? input.trigger.trim() : 'manual'
   const deleteTrigger = auditExisting ? 'audit' : requestedDeleteTrigger
@@ -2151,19 +2138,6 @@ function planAndApplyActions(input: PlanAndApplyInput): PlanAndApplyOutcome {
       }
       continue
     }
-    if (plannedDeletes >= deleteCap) {
-      plan[index] = {
-        action: 'delete',
-        status: 'skip',
-        targetSlug: existing.slug,
-        slug: existing.slug,
-        title: existing.title,
-        category: existing.category,
-        reason: 'delete-limit-reached'
-      }
-      continue
-    }
-
     plannedDeleteSlugs.add(existing.slug)
     plannedDeletes++
     reservedSlugs.delete(existing.slug)

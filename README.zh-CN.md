@@ -48,7 +48,7 @@ Project Memory 面向希望长期沉淀、可审阅记忆，但**不想给每段
 
 ## 核心能力
 
-- **每项目一份轻量 Markdown 记忆**：默认不设活跃记忆硬上限（可在全局或单项目通过 `maxNotes` 配置：`0` 表示不限，正整数范围 20–1000；活跃达到 80 条后仅显示不阻塞的软提醒，存量巡检会合并去重），单篇渲染后不超过 3072 字节；纯文本保存，frontmatter 风格简洁清晰。每条都要求写清 `Why`（为什么重要）与 `How to apply`（如何应用）；更新时把旧的 `[Current Memory]` 折叠进 `[Memory History]`（保留最近 3 条）。
+- **每项目一份轻量 Markdown 记忆**：默认不设活跃记忆硬上限（可在全局或单项目通过 `maxNotes` 配置：`0` 表示不限，正整数范围 20–1000；活跃达到 80 条后仅显示不阻塞的软提醒，存量巡检会合并去重），单篇渲染后不超过 16384 字节（16 KB）；纯文本保存，frontmatter 风格简洁清晰。每条都要求写清 `Why`（为什么重要）与 `How to apply`（如何应用）；更新时把旧的 `[Current Memory]` 折叠进 `[Memory History]`（保留最近 3 条）。
 - **自动生成索引**：每次变更后重建 `MEMORY.md`，顶部带固定边界注释，并按 `[reference]` / `[convention]` / `[temp]` 分类展示标题、slug、一句话简介与 `expiresAt`。索引条数跟随项目生效的 `maxNotes`：`0`（默认不限）列出全部活跃笔记、不再有 50 条硬上限；正数上限按该值展示，并在索引末尾附 `Showing X of Y` 一行，提示用 `pmem search` 查其余条目。
 - **0-Token 增量采集**：只读采集 Orca 编排库中与项目/工作树匹配的新已完成任务（`worker_done` 结论 + 截断的 spec）、Kimi Code 会话的轻量首尾元数据（绝不读完整日志），以及关联 Bot 与普通项目/worktree 手开 Chat 中配对的所有者拍板原话。首条 prompt 属于 Orca Worker 模板的 Kimi 会话直接跳过（权威记录已在 Orca 编排库）；按同 repoId 前缀与子 worktree 聚合采集；`worker_done` 严格按 payload 的 `taskId` / `dispatchId` 精确配对；剥离 `multi-agent-mode` 等子代理授权样板段并过滤「探针」「补发完整排查报告」等一次性噪点。没有新条目时直接跳过模型调用，零 Token 消耗；单批上限 30 条 / 32KB，Bot 与项目对话共享对话预算池（最多 10 条 / 8KB，按时间倒序混合分配）。
 - **双通道提炼执行器**：
@@ -56,12 +56,12 @@ Project Memory 面向希望长期沉淀、可审阅记忆，但**不想给每段
   - `Agent CLI`（可选）：自动发现本机已安装的兼容 CLI（`kimi`、`codex`、`opencode`）及 `orca agent models` 列出的模型，带超时保护地执行单次非交互 JSON 提炼。
 - **可自定义提炼规则**：内置克制版默认规则（融合 Claude Code「What NOT to save」与 Codex 双向合并 / `noop` 常态），明确 `noop` 是绝大多数轮次的正常预期，拉黑源码/文档可直接查到的单点细节（单个指标公式、单个列颜色/表头/留空/样式、单个按钮正常业务逻辑、单个接口字段增删、已合入代码的单次 Bug 修复流水账），只聚焦 4 类「代码之外、不记必踩大坑」的硬货：环境/构建/部署/数据分片/发布暗坑与代码仓外权威坐标（`reference`）、跨模块全局架构红线（`convention`）、反直觉设计取舍/死代码分水岭与反复纠偏后的团队硬约定（`convention`）、真正阻断部署或发布的短期技术门禁（`temp`，必填 `expiresAt`）；强制按模块聚合（同一模块最多 1~2 条高层主题）并鼓励双向维护（新知优先 `update` 合并，过时/重复条主动 `delete`，全部进 7 天回收站可找回），要求 `Why / How to apply`，严禁单次验收战报/统计数字、`/tmp/` 临时报告、待办清单、瞬时环境快照与一次性探针；旧版未定制默认规则加载时自动平滑升级，自定义规则保持不变；支持全局修改与单项目覆盖。
 - **Dry Run 审阅、选择性落盘与互斥锁**：预览完整展示每条建议的操作类型、分类、标题、摘要、Why、How 与到期时间；默认全选可执行项并支持逐条勾选/取消，可直接把已选条目落盘（复用预览结果，无需再调模型烧 Token，自动 Git commit 并更新水位线），也可单条「忽略并加入拒绝名单」；同一项目同时只允许 1 个提炼任务。
-- **存量记忆健康巡检（Audit / Tidy）**：凌晨定时整理与休眠补跑（`trigger: "scheduled"` / `"catch-up"`）默认开启 `auditExisting: true` 且**自动落盘**（新增、更新与合规删除直接执行并 Git 提交）；仅当 `config.json` 显式设置 `"auditAutoDelete": false` 时才降级为预览流程（默认 `true`）。即使没有新增条目，也会把全部现有笔记的完整字段（slug/title/category/description/expiresAt/why/how）连同当前提炼规则发给模型，按防错准入规则删除污染条目（带日期、验收批次、Lane 编号、具体测试单号如 OP/EXP/FC/TC、验收产物路径、验收战报、瞬时快照等）、合并重复主题、修正彼此矛盾或已被新规则推翻的旧条目；若全部健康则返回 `noop`。代码层硬护栏始终生效：未到期 `temp` 豁免删除，单次最多删除 5 条且不超过存量 20%，删除必须带非空 `reason`，提交失败绝不推进水位线；合规 `delete` 在 `debounce` / `manual` / `scheduled` / `catch-up` 所有模式下均可用（合并后清理过时、矛盾或重复旧条，全部进 7 天回收站可找回），普通非审计运行保留近 3 天更新条保护，显式 `auditExisting: true` 存量巡检可清理明显违反提取规则的近 3 天碎片旧条。白天准实时 `debounce` 与手动整理默认保持轻量增量，只有显式传入 `auditExisting: true` 才会巡检。**整理**页的「巡检存量（预览）」按钮可继续走 Dry Run 审阅、忽略进拒绝名单与「应用已选」落盘闭环；运行记录与水位线会标记 `auditExisting: true`（兼容旧记录），界面显示「存量巡检」徽标。
+- **存量记忆健康巡检（Audit / Tidy）**：凌晨定时整理与休眠补跑（`trigger: "scheduled"` / `"catch-up"`）默认开启 `auditExisting: true` 且**自动落盘**（新增、更新与合规删除直接执行并 Git 提交）；仅当 `config.json` 显式设置 `"auditAutoDelete": false` 时才降级为预览流程（默认 `true`）。即使没有新增条目，也会把全部现有笔记的完整字段（slug/title/category/description/expiresAt/why/how）连同当前提炼规则发给模型，按防错准入规则删除污染条目（带日期、验收批次、Lane 编号、具体测试单号如 OP/EXP/FC/TC、验收产物路径、验收战报、瞬时快照等）、源码/SQL/配置/文档里可直接查到的单点细节（单个指标公式、单个列颜色/表头/留空样式、单个按钮正常业务逻辑、单次 Bug 修复流水账）与已合并进模块级高层主题的冗余旧条，并合并重复主题、修正彼此矛盾或已被新规则推翻的旧条目；若全部健康则返回 `noop`。代码层硬护栏始终生效：未到期 `temp` 豁免删除，删除必须带非空 `reason`，提交失败绝不推进水位线；合规 `delete` 在 `debounce` / `manual` / `scheduled` / `catch-up` 所有模式下均可用且不设单次删除条数/比例上限（合并后一次清理全部过时、矛盾、重复与单点碎片条，单轮最多 200 个动作，全部进 7 天回收站可找回），普通非审计运行保留近 3 天更新条保护，显式 `auditExisting: true` 存量巡检可清理明显违反提取规则的近 3 天碎片旧条；审计 Prompt 会把每条现有笔记的 description/why/how 分别截断到 200/240/360 字以保持大批量巡检速度。白天准实时 `debounce` 与手动整理默认保持轻量增量，只有显式传入 `auditExisting: true` 才会巡检。**整理**页的「巡检存量（预览）」按钮可继续走 Dry Run 审阅、忽略进拒绝名单与「应用已选」落盘闭环；运行记录与水位线会标记 `auditExisting: true`（兼容旧记录），界面显示「存量巡检」徽标。
 - **7 天回收站与一键找回**：每次删除都会在 `<project>/trash/` 写入结构化可恢复条目（`<trashId>.json` 元数据 + `<trashId>.md` 备份），记录原 id/slug/标题/摘要/分类、删除原因、`deletedAt`、固定 `expiresAt`（`deletedAt + 7 天`）、触发源与完整 Markdown 正文。**记忆**页底部提供简洁的「回收站（7 天内可找回）」区：条目数徽标、标题、分类、删除原因、剩余可找回天数、展开正文，以及「恢复」和「彻底删除」按钮（对应 `pm.restoreTrash` / `pm.purgeTrash`）。恢复会原样写回 Markdown（原 slug 已存在时自动分配不冲突 slug）、移除对应 `rejected` 拒绝指纹、重建 `MEMORY.md` 并提交 `restore: <slug>`；超过 7 天的条目会在加载项目数据与整理结束时自动物理清理。
 - **模型超时前后端可配置**：全局设置页提供「模型超时（秒）」数字输入（范围 30–300，默认 120，自动保存）；后端超时范围夹紧在 10–300 秒，旧默认 60 秒可平滑升级为 120 秒；后台定时与防抖整理在 Worker 内部保留最长 300 秒模型超时。手动面板调用 `pm.consolidate` / `pm.applyPlan` 的 RPC `timeoutMs` 统一夹紧到 Orca Host 上限 **120 秒**，绝不向宿主传递超限值。
 - **拒绝名单**：记忆卡片与预览建议上的「忽略并拒绝」会保存标题/摘要指纹，离线提炼时强过滤，防止换个说法又被重新提炼回来。
 - **本地 Git 历史与安全回滚**：每个项目目录懒初始化独立仓库，配置局部 `user.name`/`user.email`（不依赖全局 git config）；每次保存、删除、离线提炼后自动提交。支持查看提交与 Diff，并通过恢复文件内容产生一条新的回滚提交——绝不使用 `git reset --hard` 丢失历史。整理与已选方案落盘收尾会尽力执行一次 `git gc --auto --quiet`（短超时、异常静默降级），控制松散对象体积且绝不改写或丢弃提交历史。
-- **内置硬性护栏**：写入前拦截常见凭据（`sk-...`、`ghp_...`、`AKIA...`、`Bearer ...`、私钥头等）；中文安全 slug（模型 `add` 需提供语义化英文 kebab-case slug；纯中文标题回退 `topic-<8位hash>`，中英混合标题若 ASCII 主干 ≤ 8 字符则自动拼接 `<主干>-<6位hash>`，撞名自动避让）；可配置记忆上限（默认不限，80 条起软提醒）与 3072 字节上限；`temp` 到期自动清理；原子写文件。
+- **内置硬性护栏**：写入前拦截常见凭据（`sk-...`、`ghp_...`、`AKIA...`、`Bearer ...`、私钥头等）；中文安全 slug（模型 `add` 需提供语义化英文 kebab-case slug；纯中文标题回退 `topic-<8位hash>`，中英混合标题若 ASCII 主干 ≤ 8 字符则自动拼接 `<主干>-<6位hash>`，撞名自动避让）；可配置记忆上限（默认不限，80 条起软提醒）与 16384 字节（16 KB）上限；`temp` 到期自动清理；原子写文件。
 - **感知休眠的定时调度**：支持 `daily` / `every-2-days` / `weekly`、本地时区 `HH:MM`、`weekday`（0~6），以及 Mac 休眠醒来后的 `catch-up` / `skip` 策略；插件停用时彻底清理定时器。
 - **准实时防抖整理（可选，0-Token 轻探针）**：全局或单项目可开启 `realtime`，配置新增条数阈值（`minItems`，默认 3）、空闲静默分钟（`idleMinutes`，默认 20）与冷却分钟（`cooldownMinutes`，默认 30）。后台每 2 分钟只读统计一次新增条数（0 Token，绝不调模型），仅在攒够阈值或空闲满足时触发；未达条件的安静探针绝不向 `runs.json` 写入 `skipped` 刷屏，真正触发时记为 `debounce`，并继续受项目级互斥锁保护。探针会把每会话 `sessionWatermarks`（`journal_chat_state.last_sequence`）与 Orca/Kimi 轻量源签名写入 `watermark.json`（无这些字段的旧文件完全兼容）：全部关联会话与任务源均无变化时直接短路返回，绝不查询 `journal_items`；有变化的会话按 `sequence > lastSeenSequence` 增量查询，把 prompt 与 assistant-prose 拆成两条分别命中 Orca 部分索引（`journal_items_status_prompt` / `journal_items_status_prose`）的查询，并单独补齐 `root != 1` 或 `command_entry != 0` 的边界回复，在内存中按 `(session_id, sequence)` 去重合并排序，彻底跳过 reasoning 行。采集在独立 Node worker 线程中执行，防抖整理直接复用探针采集结果避免二次扫库，面板 `pm.overview` 等 RPC 保持秒开。
 - **`pmem` 关键词检索**：`pmem.mjs search --project <path> --query "<关键词>"` 按标题/slug/摘要/Why/How/正文权重打分排序，支持中英文大小写不敏感多词检索，输出含命中词的精简摘录（或 `--json` 结构化结果），并同步写入生成的提示词块指引。
@@ -129,7 +129,7 @@ orca plugin dev watch .
 
 ## 轻量 CLI 助手
 
-Worker 启动时会把 `scripts/pmem.mjs` 原子同步到 `~/.orca/project-memory/bin/pmem.mjs`。所有子命令都是一次性执行、秒退；`index`（别名 `list`）会按项目生效的 `maxNotes` 从 topics 直接渲染完整索引，`read` 的 slug 既可位置传参（`pmem read <slug> --project <path>`）也可用 `--slug`；`index` / `read` / `search` / `save` / `prompt-block` 未显式传 `--project` 时，会从当前目录向上匹配已存储项目路径（含 worktree），优先最长前缀匹配；笔记超过 3072 字节时会提示拆分为单主题笔记或删去具体单号与大段清单：
+Worker 启动时会把 `scripts/pmem.mjs` 原子同步到 `~/.orca/project-memory/bin/pmem.mjs`。所有子命令都是一次性执行、秒退；`index`（别名 `list`）会按项目生效的 `maxNotes` 从 topics 直接渲染完整索引，`read` 的 slug 既可位置传参（`pmem read <slug> --project <path>`）也可用 `--slug`；`index` / `read` / `search` / `save` / `prompt-block` 未显式传 `--project` 时，会从当前目录向上匹配已存储项目路径（含 worktree），优先最长前缀匹配；笔记超过 16384 字节时会提示拆分为单主题笔记或删去具体单号与大段清单：
 
 ```sh
 # 输出项目记忆索引（list 是 index 的别名）
@@ -189,7 +189,7 @@ node ~/.orca/project-memory/bin/pmem.mjs sweep --project /path/to/repo
 ### 硬性限制
 
 - **默认不设活跃记忆硬上限**：可在全局 `config.json` 或单项目 `project.json` 配置 `maxNotes`（`0` 表示不限，正整数范围 20–1000）。设为不限或远大于 80 时，活跃达到 80 条后仅显示不阻塞的软提醒；可运行存量巡检合并去重。
-- 单篇渲染后最多 **3072 UTF-8 字节**，超限会明确报错拒绝。
+- 单篇渲染后最多 **16384 UTF-8 字节（16 KB）**，超限会明确报错拒绝。
 - 写入前拦截明显凭据（`sk-...`、`ghp_...`、`gho_...`、`AKIA...`、`Bearer ...`、`-----BEGIN ... PRIVATE KEY-----` 等），错误信息绝不回显密钥原文。
 - 模型 `add` 提供语义化英文 kebab-case slug；本地兜底：纯中文标题生成 `topic-<8位sha256>`，中英混合标题若 ASCII 主干 ≤ 8 字符自动拼接 `-<6位sha256>`，撞名自动追加 `-2`、`-3`……
 - `watermark.json` 被项目仓库忽略，Git 历史只记录记忆内容变更。
@@ -221,7 +221,7 @@ Worker 每 60 秒轮询一次，调度默认关闭。可配置周期（`daily` /
 
 ### 存量记忆健康巡检
 
-凌晨 `scheduled` 定时整理与 `catch-up` 补跑默认开启 `auditExisting: true` 且**自动落盘**（新增、更新与合规删除直接执行并 Git 提交）；不再停在预览态，仅当 `config.json` 显式设置 `"auditAutoDelete": false` 时才降级为持久化预览（默认 `true`）。即使没有新增条目，只要存在现有笔记，就不会直接跳过，而是把全部笔记的完整字段（slug/title/category/description/expiresAt/why/how）连同当前提炼规则发给模型，要求删除带日期、验收批次、Lane 编号、具体测试单号（OP/EXP/FC/TC）、验收产物路径、验收战报、瞬时快照等污染条目，合并重复主题，修正矛盾或已被新规则推翻的旧条目；若全部健康则返回 `noop`。硬护栏始终保留：未到期 `temp` 与近 3 天新增/更新笔记豁免、单次删除 ≤5 条且 ≤20%、删除必须带非空 `reason`、非审计模式禁删、提交失败不推进水位线；被删除的笔记进入 7 天回收站，可一键找回。白天准实时 `debounce` 与手动整理默认保持轻量增量，仅在显式传入 `auditExisting: true` 时巡检。巡检运行会在 `runs.json` 与项目水位线中标记 `auditExisting: true`，旧记录无此字段仍完全兼容。
+凌晨 `scheduled` 定时整理与 `catch-up` 补跑默认开启 `auditExisting: true` 且**自动落盘**（新增、更新与合规删除直接执行并 Git 提交）；不再停在预览态，仅当 `config.json` 显式设置 `"auditAutoDelete": false` 时才降级为持久化预览（默认 `true`）。即使没有新增条目，只要存在现有笔记，就不会直接跳过，而是把每条笔记的字段（slug/title/category/description/expiresAt/why/how，其中 description/why/how 分别截断到 200/240/360 字）连同当前提炼规则发给模型，要求删除带日期、验收批次、Lane 编号、具体测试单号（OP/EXP/FC/TC）、验收产物路径、验收战报、瞬时快照等污染条目、源码/SQL/配置/文档可直接查到的单点细节以及已合并进模块级主题的冗余旧条，合并重复主题，修正矛盾或已被新规则推翻的旧条目；若全部健康则返回 `noop`。硬护栏始终保留：未到期 `temp` 豁免、删除必须带非空 `reason`、普通非审计运行保留近 3 天更新条保护、提交失败不推进水位线；不再设单次删除条数/比例上限，一次巡检可清理全部违规单点碎片与重复旧条（单轮最多 200 个动作）；被删除的笔记进入 7 天回收站，可一键找回。白天准实时 `debounce` 与手动整理默认保持轻量增量，仅在显式传入 `auditExisting: true` 时巡检。巡检运行会在 `runs.json` 与项目水位线中标记 `auditExisting: true`，旧记录无此字段仍完全兼容。
 
 ### 准实时防抖整理（可选）
 

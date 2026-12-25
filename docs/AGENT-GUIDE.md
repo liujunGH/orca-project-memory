@@ -28,7 +28,7 @@ Default root: `~/.orca/project-memory/` (override with `ORCA_PROJECT_MEMORY_HOME
 └── <projectId>/               # Per-project isolation (with local .git history)
     ├── project.json           # Per-project toggle and model/schedule/rules/memory-limit overrides
     ├── MEMORY.md              # Auto-generated compact index (do not hand-edit)
-    ├── topics/<slug>.md       # Topic notes (≤3KB each, with Why / How to apply)
+    ├── topics/<slug>.md       # Topic notes (≤16KB each, with Why / How to apply)
     ├── rejected.json          # Blocklist preventing consolidation from re-adding deleted notes
     ├── trash/                 # 7-day recycle bin (<trashId>.json metadata + <trashId>.md backup)
     └── watermark.json         # Incremental collection watermark (ignored by local .git)
@@ -129,7 +129,7 @@ orca plugin dev request local.project-memory pm.purgeTrash \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","trashId":"<trash-id>"}' --json
 ```
 
-Scheduled and catch-up audits (`trigger: "scheduled"` / `"catch-up"`) auto-apply adds, updates and compliant deletes by default (`auditAutoDelete` defaults to `true`); set `"auditAutoDelete": false` in `config.json` only when a persisted dry-run preview is explicitly wanted. Deleted notes stay recoverable for 7 days in `<project>/trash/`, and expired entries are purged automatically on project loads and after consolidation. Compliant deletes are allowed in every consolidation mode (including realtime `debounce` and manual runs) so obsolete, contradicted or duplicate notes can be removed after merging; guardrails stay in place — unexpired `temp` notes are exempt, each run deletes at most 5 notes and 20% of existing notes, every delete needs a non-empty `reason`, and non-audit runs keep the 3-day recent-note protection (explicit `auditExisting: true` audits may also remove recent notes that clearly violate the rules). Consolidation finishes with a best-effort `git gc --auto --quiet` so loose objects stay bounded without rewriting history.
+Scheduled and catch-up audits (`trigger: "scheduled"` / `"catch-up"`) auto-apply adds, updates and compliant deletes by default (`auditAutoDelete` defaults to `true`); set `"auditAutoDelete": false` in `config.json` only when a persisted dry-run preview is explicitly wanted. Deleted notes stay recoverable for 7 days in `<project>/trash/`, and expired entries are purged automatically on project loads and after consolidation. Compliant deletes are allowed in every consolidation mode (including realtime `debounce` and manual runs) so obsolete, contradicted or duplicate notes can be removed after merging; guardrails stay in place — unexpired `temp` notes are exempt, every delete needs a non-empty `reason`, and non-audit runs keep the 3-day recent-note protection (explicit `auditExisting: true` audits may also remove recent notes that clearly violate the rules). There is no per-run delete count or ratio cap, so a single audit can clean up every violating single-point fragment and redundant old note (up to 200 actions per run); audit prompts trim existing-note description/why/how to 200/240/360 characters to keep large audits fast. Consolidation finishes with a best-effort `git gc --auto --quiet` so loose objects stay bounded without rewriting history.
 
 ---
 

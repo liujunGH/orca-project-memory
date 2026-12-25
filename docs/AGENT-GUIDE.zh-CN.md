@@ -28,7 +28,7 @@
 └── <projectId>/               # 按项目隔离（自带独立 .git 版本库）
     ├── project.json           # 单项目开关与模型/调度/规则/记忆上限覆写
     ├── MEMORY.md              # 自动生成的精简索引（勿手工编辑）
-    ├── topics/<slug>.md       # 单主题笔记（≤3KB，含 Why / How to apply）
+    ├── topics/<slug>.md       # 单主题笔记（≤16KB，含 Why / How to apply）
     ├── rejected.json          # 拒绝名单（离线整理永不重提）
     ├── trash/                 # 7 天回收站（<trashId>.json 元数据 + <trashId>.md 备份）
     └── watermark.json         # 增量采集水位线（被本地 .git 忽略）
@@ -171,7 +171,7 @@ orca plugin dev request local.project-memory pm.purgeTrash \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","trashId":"<trash-id>"}' --json
 ```
 
-定时与补跑存量巡检（`trigger: "scheduled"` / `"catch-up"`）默认自动落盘新增、更新与合规删除（`auditAutoDelete` 默认 `true`）；仅当 `config.json` 显式设为 `false` 时才降级为持久化 Dry Run 预览。被删除的记忆会在 `<project>/trash/` 保留 7 天，可随时一键恢复，过期条目会在加载项目数据与整理结束时自动清理。合规 `delete` 在 `debounce` / `manual` / `scheduled` / `catch-up` 所有整理模式下均可用，合并后可清理过时、矛盾或重复旧条；护栏保持不变——未到期 `temp` 豁免删除，单次最多删除 5 条且不超过存量 20%，删除必须带非空 `reason`，普通非审计运行保留近 3 天更新条保护（显式 `auditExisting: true` 巡检可清理明显违反规则的近 3 天碎片旧条）。整理收尾会尽力执行一次 `git gc --auto --quiet`，控制松散对象体积且绝不改写历史。
+定时与补跑存量巡检（`trigger: "scheduled"` / `"catch-up"`）默认自动落盘新增、更新与合规删除（`auditAutoDelete` 默认 `true`）；仅当 `config.json` 显式设为 `false` 时才降级为持久化 Dry Run 预览。被删除的记忆会在 `<project>/trash/` 保留 7 天，可随时一键恢复，过期条目会在加载项目数据与整理结束时自动清理。合规 `delete` 在 `debounce` / `manual` / `scheduled` / `catch-up` 所有整理模式下均可用，合并后可清理过时、矛盾或重复旧条；护栏保持不变——未到期 `temp` 豁免删除，删除必须带非空 `reason`，普通非审计运行保留近 3 天更新条保护（显式 `auditExisting: true` 巡检可清理明显违反规则的近 3 天碎片旧条）。不再设单次删除条数/比例上限，一次巡检可清理全部违规单点碎片与重复旧条（单轮最多 200 个动作）；审计 Prompt 会把现有笔记的 description/why/how 分别截断到 200/240/360 字，保持大批量巡检速度。整理收尾会尽力执行一次 `git gc --auto --quiet`，控制松散对象体积且绝不改写历史。
 
 ### 4.6 调优规则提示词与排障
 ```bash

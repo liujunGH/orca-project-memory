@@ -314,18 +314,29 @@ test('secret-like values are rejected without writing notes or echoing the secre
   assertOk(ok)
 })
 
-test('3072-byte rendered note limit is enforced', (t) => {
+test('16384-byte rendered note limit is enforced while merged notes above 3KB save', (t) => {
   const env = createEnv(t)
   const rejected = saveNote(env, env.project, {
     title: 'Oversized note',
     category: 'reference',
-    how: 'x'.repeat(4000)
+    how: 'x'.repeat(20000)
   })
   assertFail(rejected)
-  assert.match(rejected.stderr, /3072/)
+  assert.match(rejected.stderr, /16384/)
   assert.match(rejected.stderr, /single-topic notes/)
   assert.match(rejected.stderr, /ticket IDs/)
   assert.equal(fs.existsSync(env.root), false)
+
+  const merged = saveNote(env, env.project, {
+    title: 'Merged module note',
+    category: 'reference',
+    how: 'm'.repeat(5000)
+  })
+  assertOk(merged)
+  const { dir } = storageDir(env.root, env.project)
+  const mergedBytes = fs.statSync(path.join(dir, 'topics', 'merged-module-note.md')).size
+  assert.ok(mergedBytes > 3072, `expected > 3072 bytes, got ${mergedBytes}`)
+  assert.ok(mergedBytes <= 16384, `expected <= 16384 bytes, got ${mergedBytes}`)
 
   const accepted = saveNote(env, env.project, {
     title: 'Fits fine',
@@ -333,9 +344,8 @@ test('3072-byte rendered note limit is enforced', (t) => {
     how: 'y'.repeat(2000)
   })
   assertOk(accepted)
-  const { dir } = storageDir(env.root, env.project)
   const bytes = fs.statSync(path.join(dir, 'topics', 'fits-fine.md')).size
-  assert.ok(bytes <= 3072, `expected <= 3072 bytes, got ${bytes}`)
+  assert.ok(bytes <= 16384, `expected <= 16384 bytes, got ${bytes}`)
 })
 
 test('updating a slug keeps the id, folds old memory into history and keeps at most 3 entries', (t) => {

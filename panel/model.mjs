@@ -1642,8 +1642,8 @@ function localizeErrorMessageInner(locale, message, depth) {
   match = /^orca agent models failed:\s*(.*)$/.exec(trimmed)
   if (match) return redactSecrets(`orca agent models 执行失败：${match[1]}`)
 
-  match = /^Note is (\d+) bytes; the limit is 3072 bytes.*$/.exec(trimmed)
-  if (match) return `记忆内容为 ${match[1]} 字节，超过 3072 字节上限，请精简后再保存。`
+  match = /^Note is (\d+) bytes; the limit is 16384 bytes.*$/.exec(trimmed)
+  if (match) return `记忆内容为 ${match[1]} 字节，超过 16384 字节上限，请精简后再保存。`
 
   match = /^This project already has (\d+) active memories.*$/.exec(trimmed)
   if (match) return `该项目已有 ${match[1]} 条活跃记忆，请先删除或清理后再保存。`
@@ -1715,7 +1715,7 @@ const PLAN_REASON_EXACT_ZH = {
   'secret-detected': '检测到疑似凭据',
   rejected: '已在拒绝名单中',
   'limit-reached': '已达到活跃记忆上限',
-  'note-too-large': '超过 3072 字节上限',
+  'note-too-large': '超过 16384 字节上限',
   'not-found': '未找到目标记忆',
   'missing-slug': '缺少目标 slug',
   'save-failed': '保存失败'

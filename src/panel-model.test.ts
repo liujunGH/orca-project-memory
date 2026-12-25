@@ -807,8 +807,8 @@ test('localizeErrorMessage translates common validation and state errors to Chin
     ['description must be 500 characters or fewer.', '描述不能超过 500 个字符。'],
     ['source must be manual or auto.', '来源必须是 manual 或 auto。'],
     [
-      'Note is 123 bytes; the limit is 3072 bytes. Shorten the note.',
-      '记忆内容为 123 字节，超过 3072 字节上限，请精简后再保存。'
+      'Note is 123 bytes; the limit is 16384 bytes. Shorten the note.',
+      '记忆内容为 123 字节，超过 16384 字节上限，请精简后再保存。'
     ],
     ['This project already has 50 active memories: foo', '该项目已有 50 条活跃记忆，请先删除或清理后再保存。'],
     ['This project already has 30 active memories; delete or expire some first.', '该项目已有 30 条活跃记忆，请先删除或清理后再保存。'],
@@ -970,7 +970,7 @@ test('localizeErrorMessage keeps English messages intact in English mode', () =>
     'Model endpoint returned HTTP 500: boom',
     'Agent CLI timed out after 100ms.',
     'Project not found: x',
-    'Note is 123 bytes; the limit is 3072 bytes. Shorten the note.',
+    'Note is 123 bytes; the limit is 16384 bytes. Shorten the note.',
     'Something unexpected'
   ]
   for (const message of messages) {
@@ -1060,7 +1060,7 @@ test('localizePlanReason translates known plan reasons and falls back to error l
     ['secret-detected', '检测到疑似凭据'],
     ['rejected', '已在拒绝名单中'],
     ['limit-reached', '已达到活跃记忆上限'],
-    ['note-too-large', '超过 3072 字节上限'],
+    ['note-too-large', '超过 16384 字节上限'],
     ['not-found', '未找到目标记忆'],
     ['missing-slug', '缺少目标 slug'],
     ['save-failed', '保存失败'],

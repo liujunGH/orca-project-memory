@@ -1177,7 +1177,7 @@ testWithTemp('maxNotes caps globally, project override wins, and the error messa
   assert.equal(effectiveMaxNotesForProject(id, root), 30)
 })
 
-testWithTemp('note bytes limit is enforced at 3072 without writing', (base) => {
+testWithTemp('note bytes limit is enforced at 16384 without writing', (base) => {
   const { root, id } = makeProject(base)
   const now = new Date('2026-01-01T00:00:00.000Z')
   const fixed = {
@@ -1201,14 +1201,24 @@ testWithTemp('note bytes limit is enforced at 3072 without writing', (base) => {
     history: []
   }
   const baseBytes = Buffer.byteLength(buildNoteFile(dummy), 'utf8')
-  const whyLength = 3072 - baseBytes
+  const whyLength = 16384 - baseBytes
   assert.ok(whyLength > 0)
   const exactWhy = 'a'.repeat(whyLength)
-  assert.equal(Buffer.byteLength(buildNoteFile({ ...dummy, why: exactWhy }), 'utf8'), 3072)
+  assert.equal(Buffer.byteLength(buildNoteFile({ ...dummy, why: exactWhy }), 'utf8'), 16384)
+
+  // A merged module note above the old 3 KB limit still fits comfortably.
+  const merged = saveNote(
+    id,
+    { ...fixed, title: 'Merged Module Note', why: 'm'.repeat(5000) },
+    { root, now, commit: false }
+  )
+  assert.equal(merged.created, true)
+  assert.ok(Buffer.byteLength(merged.note.content, 'utf8') > 3072)
+  assert.ok(Buffer.byteLength(merged.note.content, 'utf8') <= 16384)
 
   const saved = saveNote(id, { ...fixed, why: exactWhy }, { root, now, commit: false })
   assert.equal(saved.created, true)
-  assert.equal(Buffer.byteLength(saved.note.content, 'utf8'), 3072)
+  assert.equal(Buffer.byteLength(saved.note.content, 'utf8'), 16384)
 
   const notePath = path.join(getProjectDir(id, root), 'topics', `${saved.note.slug}.md`)
   const before = fs.readFileSync(notePath, 'utf8')
@@ -1220,18 +1230,18 @@ testWithTemp('note bytes limit is enforced at 3072 without writing', (base) => {
         { root, now, commit: false }
       ),
     'NOTE_TOO_LARGE',
-    /^Note is 3073 bytes; the limit is 3072 bytes\. Split it into single-topic notes or remove specific ticket IDs and large lists\.$/
+    /^Note is 16385 bytes; the limit is 16384 bytes\. Split it into single-topic notes or remove specific ticket IDs and large lists\.$/
   )
-  assert.ok(over.message.includes('3073'))
+  assert.ok(over.message.includes('16385'))
   assert.equal(fs.readFileSync(notePath, 'utf8'), before)
-  assert.equal(listNotes(id, root).length, 1)
+  assert.equal(listNotes(id, root).length, 2)
 
   const beforeCount = listNotes(id, root).length
   expectMemoryError(
     () =>
       saveNote(
         id,
-        { ...fixed, title: 'Another Big', why: 'x'.repeat(4000) },
+        { ...fixed, title: 'Another Big', why: 'x'.repeat(20000) },
         { root, now, commit: false }
       ),
     'NOTE_TOO_LARGE'

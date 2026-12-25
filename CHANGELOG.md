@@ -4,6 +4,18 @@ All notable changes to Project Memory are documented in this file. The format fo
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.6] - 2026-12-25
+
+### Changed
+
+- **No artificial delete-count or ratio cap** — removed the `5 notes / 20% of existing notes` per-run delete limit and the `delete-limit-reached` skip. With the 7-day recycle bin, full Git history, unexpired-`temp` exemption and mandatory non-empty `reason`, a single audit can clean up every violating single-point fragment and redundant old note. The per-run action cap was raised from 25 to 200 so large existing-memory clean-ups fit in one pass. Non-audit runs keep the 3-day recent-note protection; explicit `auditExisting: true` audits may also remove recent notes that clearly violate the extraction rules.
+- **Single-note size limit raised from 3 KB to 16 KB** — `MAX_NOTE_BYTES` is now 16384 in both the plugin store and the `pmem` CLI, so module-level merged notes no longer hit `note-too-large`; writes above 16 KB are still rejected with the same clear error. Localized error messages in the panel/i18n were updated accordingly.
+- **Audit prompt aligned with the restrained rules and trimmed for speed** — audit mode now tells the model to delete (1) single-point details already answered by source/SQL/config/docs (a single formula/threshold, column color/header/blank/style, a button's normal logic, a one-off bug-fix log), (2) polluted notes with dates/Lane numbers/test ticket IDs/artifact paths/reports, and (3) redundant old notes already merged into a module-level topic; the stale "at most 5 notes / 20%" wording was removed and replaced with the 7-day-trash recoverability note. Existing-note fields in the audit prompt are trimmed to description ≤200, why ≤240 and how ≤360 characters to keep large audits fast.
+
+### Tests
+
+- Added coverage for deleting more than 5 compliant notes in one run into the 7-day trash, merged notes above 3 KB and up to 16 KB saving normally, >16 KB still rejected as `note-too-large`, temp/reason guardrails, and the aligned/truncated audit prompt.
+
 ## [1.2.5] - 2026-12-25
 
 ### Changed

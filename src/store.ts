@@ -54,7 +54,7 @@ import type {
   Watermark
 } from './model'
 
-export const MAX_NOTE_BYTES = 3072
+export const MAX_NOTE_BYTES = 16384
 export const MAX_HISTORY_ENTRIES = 3
 export const MAX_PROCESSED_IDS = 500
 export const MAX_RUNS = 20
@@ -2407,7 +2407,7 @@ export function maybeCompactGitRepo(projectDir: string): boolean {
   try {
     if (typeof projectDir !== 'string' || !projectDir.trim()) return false
     if (!fs.existsSync(path.join(projectDir, '.git'))) return false
-    execFileSync('git', ['-C', projectDir, 'gc', '--auto', '--quiet'], {
+    execFileSync('git', ['-C', projectDir, '-c', 'gc.autoDetach=false', 'gc', '--auto', '--quiet'], {
       timeout: GIT_TIMEOUT_MS,
       stdio: 'ignore',
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },

@@ -13,7 +13,7 @@ const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 const DEFAULT_MAX_NOTES = 0
 const MIN_MAX_NOTES = 20
 const MAX_MAX_NOTES = 1000
-const MAX_NOTE_BYTES = 3072
+const MAX_NOTE_BYTES = 16384
 const MAX_HISTORY = 3
 const INDEX_START =
   '<!-- project-memory:index:start (auto-generated; do not edit; edit topics/<slug>.md instead) -->'
