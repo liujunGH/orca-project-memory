@@ -3206,6 +3206,90 @@ option {
   overflow-wrap: anywhere;
 }
 
+.run-card-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  min-height: 0;
+  padding: 0 4px;
+  font-size: 11.5px;
+  color: var(--mut);
+}
+
+.run-card-toggle svg {
+  transition: transform .14s ease;
+}
+
+.run-card.is-open {
+  background: var(--bg);
+  border-color: var(--line-strong);
+}
+
+.run-card-details {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  animation: slide-down .18s ease;
+}
+
+.run-detail-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.run-detail-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.run-detail-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.run-detail-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.run-detail-label {
+  flex: none;
+  color: var(--mut);
+}
+
+.run-detail-value {
+  min-width: 0;
+  color: var(--fg);
+  text-align: right;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.run-detail-value.is-mono {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
 .run-trigger-badge {
   display: inline-flex;
   align-items: center;

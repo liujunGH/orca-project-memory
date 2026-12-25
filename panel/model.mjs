@@ -272,6 +272,12 @@ const EN = {
   'consolidate.projectLine': 'Project: {name}',
   'consolidate.pathLine': 'Path: {path}',
   'consolidate.viewAllRuns': 'View all async runs and token usage →',
+  'consolidate.lastRunSummary':
+    'Last run {time} · Added {added}, updated {updated}, deleted {deleted}',
+  'consolidate.lastRunSkipped': 'Last run {time} · No new work items (0 tokens)',
+  'consolidate.lastRunPreview':
+    'Last run {time} · Preview: added {added}, updated {updated}, deleted {deleted}',
+  'consolidate.lastRunFailed': 'Last run {time} · Failed',
 
   // Run history
   'run.expiredPart': 'expired {n}',
@@ -580,6 +586,17 @@ const EN = {
   'runs.auditBadge': 'audit',
   'runs.token.zero': '0 tok (no new work)',
   'runs.token.cliUnmeasured': 'CLI unmeasured',
+  'runs.token.detail': 'prompt {prompt} · completion {completion} · total {total}',
+  'runs.expand': 'Show details',
+  'runs.collapse': 'Hide details',
+  'runs.detail.summary': 'Summary',
+  'runs.detail.model': 'Model',
+  'runs.detail.mode': 'Mode',
+  'runs.detail.collected': 'Collected',
+  'runs.detail.tokens': 'Tokens',
+  'runs.detail.counts': 'Changes',
+  'runs.detail.duration': 'Duration',
+  'runs.detail.commit': 'Commit',
   'runs.errorReason': 'Error: {error}',
   'runs.emptyTitle': 'No runs yet',
   'runs.emptyDesc':
@@ -861,6 +878,10 @@ const ZH = {
   'consolidate.projectLine': '项目：{name}',
   'consolidate.pathLine': '路径：{path}',
   'consolidate.viewAllRuns': '查看全部异步调用记录与 Token 消耗 →',
+  'consolidate.lastRunSummary': '上次整理 {time} · 新增 {added}、更新 {updated}、删除 {deleted}',
+  'consolidate.lastRunSkipped': '上次整理 {time} · 没有新的工作内容（0 Token）',
+  'consolidate.lastRunPreview': '上次整理 {time} · 预览：新增 {added}、更新 {updated}、删除 {deleted}',
+  'consolidate.lastRunFailed': '上次整理 {time} · 失败',
 
   // Run history
   'run.expiredPart': '过期 {n}',
@@ -1153,6 +1174,17 @@ const ZH = {
   'runs.auditBadge': '存量巡检',
   'runs.token.zero': '0 tok（无新增任务）',
   'runs.token.cliUnmeasured': 'CLI 无法统计',
+  'runs.token.detail': '输入 {prompt} · 输出 {completion} · 合计 {total}',
+  'runs.expand': '展开明细',
+  'runs.collapse': '收起明细',
+  'runs.detail.summary': '摘要',
+  'runs.detail.model': '模型',
+  'runs.detail.mode': '模式',
+  'runs.detail.collected': '采集条数',
+  'runs.detail.tokens': 'Token 消耗',
+  'runs.detail.counts': '变更',
+  'runs.detail.duration': '耗时',
+  'runs.detail.commit': '提交',
   'runs.errorReason': '错误：{error}',
   'runs.emptyTitle': '暂无运行记录',
   'runs.emptyDesc': '当前时间范围内没有异步整理记录。执行一次整理或开启全局定时整理后再来查看。',
@@ -1761,6 +1793,31 @@ export function localizeRunSummary(locale, summary) {
   return value
 }
 
+export function consolidateStatusLine(locale, source) {
+  const item = source && typeof source === 'object' ? source : null
+  if (!item) return ''
+  const countsSource =
+    item.counts && typeof item.counts === 'object' && !Array.isArray(item.counts)
+      ? item.counts
+      : item
+  const added = safeNonNegativeCount(countsSource.added)
+  const updated = safeNonNegativeCount(countsSource.updated)
+  const deleted = safeNonNegativeCount(countsSource.deleted)
+  const time = formatClockTime(item.ranAt || item.at) || '—'
+  const status = typeof item.status === 'string' ? item.status : ''
+  const hasError = typeof item.error === 'string' && item.error.trim().length > 0
+  if (hasError || status === 'error') {
+    return translate(locale, 'consolidate.lastRunFailed', { time })
+  }
+  if (status === 'skipped' || (typeof item.skippedReason === 'string' && item.skippedReason.trim())) {
+    return translate(locale, 'consolidate.lastRunSkipped', { time })
+  }
+  if (item.dryRun === true || status === 'preview') {
+    return translate(locale, 'consolidate.lastRunPreview', { time, added, updated, deleted })
+  }
+  return translate(locale, 'consolidate.lastRunSummary', { time, added, updated, deleted })
+}
+
 export function localizeGitStat(locale, stat) {
   const value = typeof stat === 'string' ? stat : ''
   if (!value || !isZhLocale(locale)) return value
@@ -1826,6 +1883,12 @@ export function formatDateTime(iso) {
   return `${String(date.getFullYear()).padStart(4, '0')}-${pad2(date.getMonth() + 1)}-${pad2(
     date.getDate()
   )} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+}
+
+export function formatClockTime(iso) {
+  const date = toDate(iso)
+  if (!date) return ''
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
 }
 
 export function formatDate(iso) {
@@ -2878,6 +2941,74 @@ export function runTokenText(locale, run) {
     return `↑${prompt} ↓${completion}`
   }
   return '—'
+}
+
+export function runTokenDetailText(locale, run) {
+  const source = run && typeof run === 'object' ? run : {}
+  if (source.status === 'skipped') return translate(locale, 'runs.token.zero')
+  const tokens = source.tokens
+  if (source.mode === 'agent-cli' && (tokens === null || tokens === undefined)) {
+    return translate(locale, 'runs.token.cliUnmeasured')
+  }
+  if (tokens && typeof tokens === 'object' && !Array.isArray(tokens)) {
+    const prompt = safeNonNegativeCount(tokens.prompt)
+    const completion = safeNonNegativeCount(tokens.completion)
+    const rawTotal = safeNonNegativeCount(tokens.total)
+    const total = rawTotal > 0 ? rawTotal : prompt + completion
+    return translate(locale, 'runs.token.detail', { prompt, completion, total })
+  }
+  return '—'
+}
+
+export function runDetailRows(locale, run) {
+  const source = run && typeof run === 'object' ? run : {}
+  const countsSource =
+    source.counts && typeof source.counts === 'object' && !Array.isArray(source.counts)
+      ? source.counts
+      : {}
+  return [
+    {
+      key: 'model',
+      label: translate(locale, 'runs.detail.model'),
+      value: runModelText(locale, source)
+    },
+    {
+      key: 'mode',
+      label: translate(locale, 'runs.detail.mode'),
+      value: modeLabel(locale, source.mode)
+    },
+    {
+      key: 'collected',
+      label: translate(locale, 'runs.detail.collected'),
+      value: String(safeNonNegativeCount(source.collected))
+    },
+    {
+      key: 'tokens',
+      label: translate(locale, 'runs.detail.tokens'),
+      value: runTokenDetailText(locale, source)
+    },
+    {
+      key: 'counts',
+      label: translate(locale, 'runs.detail.counts'),
+      value: translate(locale, 'consolidate.countsLine', {
+        added: safeNonNegativeCount(countsSource.added),
+        updated: safeNonNegativeCount(countsSource.updated),
+        deleted: safeNonNegativeCount(countsSource.deleted),
+        expired: safeNonNegativeCount(countsSource.expired),
+        skipped: safeNonNegativeCount(countsSource.skipped)
+      })
+    },
+    {
+      key: 'duration',
+      label: translate(locale, 'runs.detail.duration'),
+      value: formatDurationMs(source.durationMs)
+    },
+    {
+      key: 'commit',
+      label: translate(locale, 'runs.detail.commit'),
+      value: typeof source.commit === 'string' && source.commit ? source.commit : '—'
+    }
+  ]
 }
 
 export function runCountsText(_locale, runOrCounts) {

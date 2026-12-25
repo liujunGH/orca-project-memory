@@ -41,6 +41,7 @@ const {
   CONSOLIDATION_POLL_MAX_DELAY_MS,
   computeNextRunAt,
   computePlanStats,
+  consolidateStatusLine,
   consolidationJobError,
   consolidationJobResult,
   consolidationPollDelayMs,
@@ -61,6 +62,7 @@ const {
   filterNotes,
   filterRunsForDisplay,
   formatAgentInstallLabel,
+  formatClockTime,
   formatDate,
   formatDateTime,
   formatDurationMs,
@@ -105,9 +107,11 @@ const {
   resolveLocale,
   resultStatusLabel,
   runCountsText,
+  runDetailRows,
   runModelText,
   runRangeLabel,
   runStatusLabel,
+  runTokenDetailText,
   runTokenText,
   runTriggerFilterLabel,
   runTriggerLabel,
@@ -2445,6 +2449,17 @@ test('formatDateTime returns an empty string for invalid or missing input', () =
   }
 })
 
+test('formatClockTime formats local HH:mm and rejects invalid input', () => {
+  const local = new Date(2026, 0, 2, 3, 4, 5)
+  assert.equal(formatClockTime(local), '03:04')
+  assert.equal(formatClockTime(local.toISOString()), '03:04')
+  const late = new Date(2026, 0, 2, 23, 59, 0)
+  assert.equal(formatClockTime(late.toISOString()), '23:59')
+  for (const bad of ['', '   ', 'not-a-date', null, undefined, Number.NaN, {}, [], new Date(Number.NaN)]) {
+    assert.equal(formatClockTime(bad), '', `formatClockTime rejects ${String(bad)}`)
+  }
+})
+
 test('formatDate formats local calendar dates and rejects invalid input', () => {
   const local = new Date(2026, 0, 2, 3, 4, 5)
   assert.equal(formatDate(local), '2026-01-02')
@@ -4139,6 +4154,176 @@ test('runTokenText formats skipped runs, CLI unmeasured runs and HTTP token coun
   assert.equal(runTokenText('en', { mode: 'openai-http', tokens: [] }), '—')
   assert.equal(runTokenText('en', { mode: 'openai-http', tokens: 'bad' }), '—')
   assert.equal(runTokenText('en', null), '—')
+})
+
+test('runTokenDetailText formats full prompt, completion and total token details', () => {
+  assert.equal(
+    runTokenDetailText('en', {
+      mode: 'openai-http',
+      tokens: { prompt: 120, completion: 80, total: 200 }
+    }),
+    'prompt 120 · completion 80 · total 200'
+  )
+  assert.equal(
+    runTokenDetailText('zh-CN', {
+      mode: 'openai-http',
+      tokens: { prompt: 120, completion: 80, total: 200 }
+    }),
+    '输入 120 · 输出 80 · 合计 200'
+  )
+  assert.equal(
+    runTokenDetailText('en', { mode: 'openai-http', tokens: { prompt: 12, completion: 3 } }),
+    'prompt 12 · completion 3 · total 15'
+  )
+  assert.equal(
+    runTokenDetailText('en', { status: 'skipped', tokens: { prompt: 1, completion: 2, total: 3 } }),
+    '0 tok (no new work)'
+  )
+  assert.equal(runTokenDetailText('zh-CN', { status: 'skipped' }), '0 tok（无新增任务）')
+  assert.equal(runTokenDetailText('en', { mode: 'agent-cli', tokens: null }), 'CLI unmeasured')
+  assert.equal(runTokenDetailText('zh-CN', { mode: 'agent-cli', tokens: null }), 'CLI 无法统计')
+  assert.equal(runTokenDetailText('en', { mode: 'openai-http', tokens: null }), '—')
+  assert.equal(runTokenDetailText('en', null), '—')
+})
+
+test('runDetailRows exposes summary-level execution details without dropping fields', () => {
+  const run = {
+    mode: 'openai-http',
+    model: 'qwen2.5',
+    collected: 4,
+    tokens: { prompt: 100, completion: 20, total: 120 },
+    counts: { added: 1, updated: 2, deleted: 3, expired: 4, skipped: 5 },
+    durationMs: 1500,
+    commit: 'abcdef1234567890abcdef1234567890abcdef12'
+  }
+  const en = runDetailRows('en', run)
+  assert.deepEqual(
+    en.map((row: { key: string }) => row.key),
+    ['model', 'mode', 'collected', 'tokens', 'counts', 'duration', 'commit']
+  )
+  const byKey = (rows: Array<{ key: string; label: string; value: string }>) =>
+    Object.fromEntries(rows.map((row) => [row.key, row]))
+  const enRows = byKey(en)
+  assert.equal(enRows.model.label, 'Model')
+  assert.equal(enRows.model.value, 'qwen2.5')
+  assert.equal(enRows.mode.label, 'Mode')
+  assert.equal(enRows.mode.value, 'OpenAI HTTP')
+  assert.equal(enRows.collected.label, 'Collected')
+  assert.equal(enRows.collected.value, '4')
+  assert.equal(enRows.tokens.label, 'Tokens')
+  assert.equal(enRows.tokens.value, 'prompt 100 · completion 20 · total 120')
+  assert.equal(enRows.counts.value, 'Added 1 · Updated 2 · Deleted 3 · Expired 4 · Skipped 5')
+  assert.equal(enRows.duration.value, '1.5s')
+  assert.equal(enRows.commit.label, 'Commit')
+  assert.equal(enRows.commit.value, run.commit)
+
+  const zhRows = byKey(runDetailRows('zh-CN', { ...run, mode: 'agent-cli', agent: 'kimi', model: '' }))
+  assert.equal(zhRows.model.label, '模型')
+  assert.equal(zhRows.model.value, 'kimi/default')
+  assert.equal(zhRows.mode.value, '本机 Agent CLI')
+  assert.equal(zhRows.collected.label, '采集条数')
+  assert.equal(zhRows.tokens.label, 'Token 消耗')
+  assert.equal(zhRows.tokens.value, '输入 100 · 输出 20 · 合计 120')
+  assert.equal(zhRows.counts.value, '新增 1 · 更新 2 · 删除 3 · 过期 4 · 跳过 5')
+  assert.equal(zhRows.duration.label, '耗时')
+  assert.equal(zhRows.commit.label, '提交')
+
+  const empty = byKey(runDetailRows('en', null))
+  assert.equal(empty.model.value, 'unknown model')
+  assert.equal(empty.collected.value, '0')
+  assert.equal(empty.tokens.value, '—')
+  assert.equal(empty.commit.value, '—')
+})
+
+test('consolidateStatusLine renders a compact one-line status for completed, skipped, preview and failed runs', () => {
+  const at = new Date(2026, 0, 2, 9, 12, 0).toISOString()
+  assert.equal(
+    consolidateStatusLine('zh-CN', {
+      status: 'completed',
+      ranAt: at,
+      counts: { added: 3, updated: 4, deleted: 0, expired: 2, skipped: 1 }
+    }),
+    '上次整理 09:12 · 新增 3、更新 4、删除 0'
+  )
+  assert.equal(
+    consolidateStatusLine('en', {
+      status: 'completed',
+      ranAt: at,
+      counts: { added: 3, updated: 4, deleted: 0 }
+    }),
+    'Last run 09:12 · Added 3, updated 4, deleted 0'
+  )
+  assert.equal(
+    consolidateStatusLine('zh-CN', {
+      status: 'skipped',
+      ranAt: at,
+      counts: { added: 0, updated: 0, deleted: 0 }
+    }),
+    '上次整理 09:12 · 没有新的工作内容（0 Token）'
+  )
+  assert.equal(
+    consolidateStatusLine('en', {
+      status: 'preview',
+      dryRun: true,
+      ranAt: at,
+      counts: { added: 1, updated: 2, deleted: 3 }
+    }),
+    'Last run 09:12 · Preview: added 1, updated 2, deleted 3'
+  )
+  assert.equal(
+    consolidateStatusLine('zh-CN', {
+      status: 'completed',
+      ranAt: at,
+      error: 'COMMIT_FAILED'
+    }),
+    '上次整理 09:12 · 失败'
+  )
+  // Watermark run records keep counts at the top level and mark skips with skippedReason.
+  assert.equal(
+    consolidateStatusLine('en', {
+      at,
+      added: 2,
+      updated: 1,
+      deleted: 4,
+      skippedReason: 'no-new-items'
+    }),
+    'Last run 09:12 · No new work items (0 tokens)'
+  )
+  assert.equal(
+    consolidateStatusLine('en', {
+      at,
+      added: 2,
+      updated: 1,
+      deleted: 4,
+      dryRun: true
+    }),
+    'Last run 09:12 · Preview: added 2, updated 1, deleted 4'
+  )
+  assert.equal(consolidateStatusLine('en', null), '')
+  assert.equal(consolidateStatusLine('en', 'bad'), '')
+  assert.equal(
+    consolidateStatusLine('en', { status: 'completed', ranAt: 'not-a-date' }),
+    'Last run — · Added 0, updated 0, deleted 0'
+  )
+})
+
+test('consolidateStatusLine and run detail copy stay bilingual', () => {
+  assert.equal(
+    EN['consolidate.lastRunSummary'],
+    'Last run {time} · Added {added}, updated {updated}, deleted {deleted}'
+  )
+  assert.equal(
+    ZH['consolidate.lastRunSummary'],
+    '上次整理 {time} · 新增 {added}、更新 {updated}、删除 {deleted}'
+  )
+  assert.equal(EN['runs.expand'], 'Show details')
+  assert.equal(ZH['runs.expand'], '展开明细')
+  assert.equal(EN['runs.collapse'], 'Hide details')
+  assert.equal(ZH['runs.collapse'], '收起明细')
+  assert.equal(EN['runs.detail.summary'], 'Summary')
+  assert.equal(ZH['runs.detail.summary'], '摘要')
+  assert.equal(EN['runs.detail.commit'], 'Commit')
+  assert.equal(ZH['runs.detail.commit'], '提交')
 })
 
 test('runCountsText renders added, updated and deleted counts from runs or raw counts', () => {

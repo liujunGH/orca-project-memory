@@ -28,6 +28,7 @@ import {
   categoryLabel,
   categoryShortLabel,
   computePlanStats,
+  consolidateStatusLine,
   consolidationJobError,
   consolidationJobResult,
   consolidationPollDelayMs,
@@ -79,6 +80,7 @@ import {
   resolveLocale,
   resultStatusLabel,
   runCountsText,
+  runDetailRows,
   runModelText,
   runRangeLabel,
   runStatusLabel,
@@ -136,6 +138,7 @@ const state = {
   promptBusy: false,
   consolidating: null, // null | 'dry' | 'audit' | 'run'
   consolidateResult: null,
+  consolidateError: '',
   consolidationJobId: null,
   consolidationPollTimer: null,
   consolidationPollAttempt: 0,
@@ -172,6 +175,7 @@ const state = {
   runsLoading: false,
   runsSeq: 0,
   runsError: '',
+  expandedRunId: null,
   // Project-scoped override editing (Project tab)
   modelEditing: false,
   modelSaving: false,
@@ -855,6 +859,7 @@ function resetProjectScopedState() {
   state.editorError = ''
   state.confirmDeleteSlug = null
   state.consolidateResult = null
+  state.consolidateError = ''
   state.planSelected = {}
   state.planIgnored = {}
   state.expandedPlans = new Set()
@@ -2658,25 +2663,34 @@ function renderConsolidateTab() {
   const isPreview = Boolean(result && result.status === 'preview')
   const actions = result && Array.isArray(result.actions) ? result.actions : []
   const stats = computePlanStats(result, state.planSelected, state.planIgnored)
+  const hasResultError = Boolean(
+    result && typeof result.error === 'string' && result.error.trim().length > 0
+  )
+  const showPreviewResult = Boolean(
+    result && isPreview && (actions.length === 0 || stats.selectable === 0)
+  )
 
-  const nodes = [
-    buildConsolidateActionCard(detail),
-    el(
-      'button',
-      { type: 'button', class: 'runs-shortcut', onclick: () => openRunsView() },
-      el('span', {}, t('consolidate.viewAllRuns'))
-    )
-  ]
+  const nodes = [buildConsolidateActionCard(detail)]
   if (state.detailLoading && !detail) {
     nodes.push(el('div', { class: 'empty-inline' }, t('common.loadingProjectDetails')))
   }
   if (result && isPreview && actions.length > 0) {
     nodes.push(buildReviewCard(result, actions, stats))
   }
-  if (result && (!isPreview || stats.selectable === 0)) {
+  if (showPreviewResult || hasResultError) {
     nodes.push(buildResultCard(result, actions))
   }
+  if (state.consolidateError) {
+    nodes.push(buildConsolidateErrorCard(state.consolidateError))
+  }
   nodes.push(buildGitCard(detail))
+  nodes.push(
+    el(
+      'button',
+      { type: 'button', class: 'runs-shortcut', onclick: () => openRunsView() },
+      el('span', {}, t('consolidate.viewAllRuns'))
+    )
+  )
   host.replaceChildren(...nodes)
 }
 
@@ -2685,24 +2699,18 @@ function buildConsolidateActionCard(detail) {
   const runs = detail && detail.watermark && Array.isArray(detail.watermark.runs) ? detail.watermark.runs : []
   let desc = ''
   if (result) {
-    const statusText = resultStatusLabel(state.locale, result.status)
-    const summaryRaw = localizeRunSummary(state.locale, result.summary)
-    const summary =
-      summaryRaw || (result.error ? localizeErrorMessage(state.locale, result.error) : '') || t('consolidate.noSummary')
-    desc = `${statusText} · ${summary}`
+    if (result.status === 'preview') {
+      const statusText = resultStatusLabel(state.locale, result.status)
+      const summaryRaw = localizeRunSummary(state.locale, result.summary)
+      const summary =
+        summaryRaw || (result.error ? localizeErrorMessage(state.locale, result.error) : '') || t('consolidate.noSummary')
+      desc = `${statusText} · ${summary}`
+    } else {
+      desc = consolidateStatusLine(state.locale, result) || t('consolidate.noSummary')
+    }
   } else if (runs.length > 0) {
     const latest = runs[0] && typeof runs[0] === 'object' ? runs[0] : {}
-    const summaryRaw = localizeRunSummary(state.locale, latest.summary)
-    const countsText = t('consolidate.countsLine', {
-      added: numberOr0(latest.added),
-      updated: numberOr0(latest.updated),
-      deleted: numberOr0(latest.deleted),
-      expired: numberOr0(latest.expired),
-      skipped: numberOr0(latest.skipped)
-    })
-    const when = formatDateTime(latest.at)
-    const body = summaryRaw || countsText
-    desc = when ? `${when} · ${body}` : body
+    desc = consolidateStatusLine(state.locale, latest) || t('consolidate.desc')
   } else {
     desc = t('consolidate.desc')
   }
@@ -3111,6 +3119,16 @@ function buildResultCard(result, actions) {
   )
 }
 
+function buildConsolidateErrorCard(message) {
+  const text = localizeErrorMessage(state.locale, message) || t('common.error')
+  return el(
+    'section',
+    { class: 'card result-card is-error', 'aria-label': t('consolidate.errorTitle') },
+    el('div', { class: 'result-head' }, el('span', { class: 'badge' }, t('consolidate.badgeError'))),
+    el('p', { class: 'result-error' }, text)
+  )
+}
+
 function buildRunsCard(detail) {
   const card = el(
     'section',
@@ -3390,10 +3408,13 @@ async function finishConsolidationJob(projectId, job) {
   if (job.status === 'failed' || !result) {
     state.consolidating = null
     const message = consolidationJobError(job)
+    state.consolidateResult = null
+    state.consolidateError = message || t('common.error')
     if (message) showError(localizeErrorMessage(state.locale, message))
     renderPreservingFocus()
     return
   }
+  state.consolidateError = ''
   const dryRun = Boolean(result.dryRun) || job.request?.dryRun === true
   const auditExisting = Boolean(result.auditExisting) || job.request?.auditExisting === true
   try {
@@ -3517,8 +3538,17 @@ async function hydrateConsolidationJob(projectId) {
       return
     }
     const result = consolidationJobResult(job)
+    if (job.status === 'failed') {
+      const message = consolidationJobError(job)
+      if (message && !state.consolidateResult) {
+        state.consolidateError = message
+        renderPreservingFocus()
+      }
+      return
+    }
     if (result && result.status === 'preview') {
       if (state.consolidateResult && state.consolidateResult.previewId === result.previewId) return
+      state.consolidateError = ''
       state.consolidateResult = result
       state.planSelected = initialPlanSelection(result)
       state.planIgnored = {}
@@ -3526,6 +3556,7 @@ async function hydrateConsolidationJob(projectId) {
       state.rejectingPlanKey = null
       renderPreservingFocus()
     } else if (result && !state.consolidateResult) {
+      state.consolidateError = ''
       state.consolidateResult = result
       renderPreservingFocus()
     }
@@ -3541,6 +3572,7 @@ async function runConsolidate(dryRun, auditExisting = false) {
   stopConsolidationPolling()
   state.consolidating = dryRun ? (auditExisting ? 'audit' : 'dry') : 'run'
   state.consolidateResult = null
+  state.consolidateError = ''
   clearPlanState()
   renderPreservingFocus()
   const startedAtMs = Date.now()
@@ -5239,8 +5271,16 @@ function runsProjectOptions(data) {
   return options
 }
 
+function toggleRunExpanded(runId) {
+  if (!runId) return
+  state.expandedRunId = state.expandedRunId === runId ? null : runId
+  renderPreservingFocus()
+}
+
 function buildRunCard(run) {
   const source = run && typeof run === 'object' ? run : {}
+  const runId = typeof source.id === 'string' ? source.id : ''
+  const expanded = Boolean(runId && state.expandedRunId === runId)
   const projectName =
     typeof source.projectName === 'string' && source.projectName.trim()
       ? source.projectName.trim()
@@ -5250,10 +5290,24 @@ function buildRunCard(run) {
   const trigger = typeof source.trigger === 'string' ? source.trigger : ''
   const status = typeof source.status === 'string' ? source.status : ''
   const ranAt = formatDateTime(source.ranAt) || '—'
+  const chevron = svgIcon('chevron-right', 14)
+  if (expanded) chevron.style.transform = 'rotate(90deg)'
+  const toggle = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn-text run-card-toggle',
+      'aria-expanded': String(expanded),
+      disabled: !runId,
+      onclick: () => toggleRunExpanded(runId)
+    },
+    chevron,
+    expanded ? t('runs.collapse') : t('runs.expand')
+  )
   const card = el(
     'article',
     {
-      class: 'run-card',
+      class: cx('run-card', expanded && 'is-open'),
       'data-run-id': source.id || null,
       'data-status': status || null
     },
@@ -5282,7 +5336,8 @@ function buildRunCard(run) {
       'div',
       { class: 'run-card-bottom' },
       el('span', {}, runTokenText(state.locale, source)),
-      el('span', {}, runCountsText(state.locale, source))
+      el('span', {}, runCountsText(state.locale, source)),
+      toggle
     )
   )
   const errorRaw = typeof source.error === 'string' ? source.error.trim() : ''
@@ -5301,6 +5356,39 @@ function buildRunCard(run) {
         'p',
         { class: 'run-card-error' },
         t('runs.errorReason', { error: runStatusLabel(state.locale, status) })
+      )
+    )
+  }
+  if (expanded) {
+    const summaryRaw = typeof source.summary === 'string' ? source.summary : ''
+    const summary = localizeRunSummary(state.locale, summaryRaw)
+    const rows = runDetailRows(state.locale, source)
+    card.append(
+      el(
+        'div',
+        { class: 'run-card-details' },
+        el(
+          'div',
+          { class: 'run-detail-block' },
+          el('span', { class: 'field-label' }, t('runs.detail.summary')),
+          el('p', { class: 'run-detail-summary' }, summary || t('consolidate.noSummary'))
+        ),
+        el(
+          'div',
+          { class: 'run-detail-grid' },
+          ...rows.map((row) =>
+            el(
+              'div',
+              { class: 'run-detail-row', 'data-detail': row.key },
+              el('span', { class: 'run-detail-label' }, row.label),
+              el(
+                'span',
+                { class: cx('run-detail-value', row.key === 'commit' && 'is-mono') },
+                row.value
+              )
+            )
+          )
+        )
       )
     )
   }
