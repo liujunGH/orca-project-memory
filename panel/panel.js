@@ -3473,7 +3473,7 @@ async function finishConsolidationJob(projectId, job) {
 function scheduleConsolidationPoll(projectId, jobId, attempt) {
   if (state.consolidationPollTimer) clearTimeout(state.consolidationPollTimer)
   // Delays are capped, but polling continues until the worker reports a terminal job state, so a
-  // 10-minute model request or a multi-group two-stage audit is never treated as a client timeout.
+  // 2-hour model request or a multi-group two-stage audit is never treated as a client timeout.
   const delay = consolidationPollDelayMs(attempt)
   state.consolidationPollTimer = setTimeout(() => {
     state.consolidationPollTimer = null

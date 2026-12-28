@@ -2606,13 +2606,13 @@ test('consolidate merges project/execution overrides and clamps timeouts', async
       dryRun: true,
       config: makeConfig({ mode: 'agent-cli', agent: 'kimi', model: 'global-model' }),
       projectMeta: cliMeta,
-      executionOverride: { timeoutMs: 999999 },
+      executionOverride: { timeoutMs: 9999999 },
       agentRunner,
       collectImpl: collectOnce(workItem('task_override_cli_high'))
     })
-    assert.equal(timeouts[1], 600000)
+    assert.equal(timeouts[1], 7200000)
     assert.equal(resolveExecution(makeConfig({ timeoutMs: 60000 }), env.meta).timeoutMs, 120000)
-    assert.equal(resolveExecution(makeConfig({ timeoutMs: 600000 }), env.meta).timeoutMs, 600000)
+    assert.equal(resolveExecution(makeConfig({ timeoutMs: 7200000 }), env.meta).timeoutMs, 7200000)
     assert.equal(
       resolveExecution(
         {

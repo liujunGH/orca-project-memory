@@ -26,10 +26,10 @@ export const DEFAULT_REALTIME_SCHEDULE = {
 }
 export const DEFAULT_TIMEOUT_MS = 120000
 export const MIN_TIMEOUT_MS = 10000
-export const MAX_TIMEOUT_MS = 600000
+export const MAX_TIMEOUT_MS = 7200000
 export const LEGACY_DEFAULT_TIMEOUT_MS = 60000
 export const SETTINGS_TIMEOUT_MIN_SECONDS = 30
-export const SETTINGS_TIMEOUT_MAX_SECONDS = 600
+export const SETTINGS_TIMEOUT_MAX_SECONDS = 7200
 export const SETTINGS_TIMEOUT_DEFAULT_SECONDS = 120
 export const DEFAULT_MAX_NOTES = 0
 export const MIN_MAX_NOTES = 20
@@ -396,8 +396,8 @@ const EN = {
   'settings.executionModeLabel': 'Execution mode',
   'settings.timeoutLabel': 'Model timeout (seconds)',
   'settings.timeoutPlaceholder': '120',
-  'settings.timeoutHelp': 'Model request timeout, 30–600 seconds (default 120). Applies to HTTP requests and Agent CLI runs, supporting up to a 10-minute (600s) single request. Background jobs poll asynchronously without a client-side timeout.',
-  'settings.timeoutError': 'Timeout must be a whole number between 30 and 600 seconds.',
+  'settings.timeoutHelp': 'Model request timeout, 30–7200 seconds (default 120). Applies to HTTP requests and Agent CLI runs, supporting up to a 2-hour (7200s) single request. Background jobs poll asynchronously without a client-side timeout.',
+  'settings.timeoutError': 'Timeout must be a whole number between 30 and 7200 seconds.',
   'settings.maxNotesLabel': 'Max memories per project (0 = unlimited)',
   'settings.maxNotesHelp':
     '0 means no hard limit on active memories. A positive value between 20 and 1000 becomes a hard cap. When unlimited or far above 80, 80+ active memories show a soft reminder only and never block new additions.',
@@ -995,8 +995,8 @@ const ZH = {
   'settings.executionModeLabel': '执行方式',
   'settings.timeoutLabel': '模型超时（秒）',
   'settings.timeoutPlaceholder': '120',
-  'settings.timeoutHelp': '模型请求超时时间，范围 30–600 秒（默认 120 秒），适用于 HTTP 请求与 Agent CLI；单次请求最长支持 10 分钟（600 秒），后台任务异步轮询且不会在客户端提前超时。',
-  'settings.timeoutError': '模型超时必须是 30 到 600 之间的整数（秒）。',
+  'settings.timeoutHelp': '模型请求超时时间，范围 30–7200 秒（默认 120 秒），适用于 HTTP 请求与 Agent CLI；单次请求最长支持 2 小时（7200 秒），后台任务异步轮询且不会在客户端提前超时。',
+  'settings.timeoutError': '模型超时必须是 30 到 7200 之间的整数（秒）。',
   'settings.maxNotesLabel': '单项目记忆上限（0 = 不限）',
   'settings.maxNotesHelp':
     '0 表示不设活跃记忆硬上限；填写 20–1000 的正整数会作为硬性上限。设为不限或远大于 80 时，活跃记忆达到 80 条后仅显示不阻塞的软提醒，绝不拦截新增。',
@@ -2845,7 +2845,7 @@ export function buildSettingsPayload(draft) {
 // ---------------------------------------------------------------------------------------------
 
 // Polling backoff is capped but never stops on elapsed wall time: a single model request may
-// take up to 10 minutes (600s) and a two-stage audit may run one request per merge group.
+// take up to 2 hours (7200s) and a two-stage audit may run one request per merge group.
 export const CONSOLIDATION_POLL_INTERVAL_MS = 1000
 export const CONSOLIDATION_POLL_MAX_DELAY_MS = 5000
 

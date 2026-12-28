@@ -2047,13 +2047,13 @@ test('pm.saveGlobalSettings and project model overrides normalize model timeouts
     })
     assert.equal(low.config.execution.timeoutMs, 10_000)
     const max = await worker.request('pm.saveGlobalSettings', {
-      execution: { timeoutMs: 600_000 }
+      execution: { timeoutMs: 7_200_000 }
     })
-    assert.equal(max.config.execution.timeoutMs, 600_000)
+    assert.equal(max.config.execution.timeoutMs, 7_200_000)
     const high = await worker.request('pm.saveGlobalSettings', {
-      execution: { timeoutMs: 999999 }
+      execution: { timeoutMs: 9999999 }
     })
-    assert.equal(high.config.execution.timeoutMs, 600_000)
+    assert.equal(high.config.execution.timeoutMs, 7_200_000)
     const custom = await worker.request('pm.saveGlobalSettings', {
       execution: { timeoutMs: 180_000 }
     })
@@ -2418,7 +2418,7 @@ test('long-running two-stage audit job stays running across polls without premat
         baseUrl: `http://127.0.0.1:${port}/v1`,
         model: 'demo-model',
         agent: 'kimi',
-        timeoutMs: 600_000
+        timeoutMs: 7_200_000
       }
     },
     env.root
@@ -2484,7 +2484,7 @@ test('long-running two-stage audit job stays running across polls without premat
     assert.equal(getNote(stored.id, 'long-source-b', env.root), null)
     assert.equal(loadConsolidateJob(stored.id, env.root)?.status, 'completed')
     const overview = await worker.request('pm.overview', { projectId: stored.id })
-    assert.equal(overview.config.execution.timeoutMs, 600_000)
+    assert.equal(overview.config.execution.timeoutMs, 7_200_000)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

@@ -145,12 +145,12 @@ orca plugin dev request local.project-memory pm.runs \
 # 1) 始终优先 Dry Run 预览（不改文件、不推进水位线）
 orca plugin dev request local.project-memory pm.consolidate \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","dryRun":true}' \
-  --timeout-ms 600000 --json
+  --timeout-ms 7200000 --json
 
 # 1b) 存量记忆健康巡检预览（清理污染/重复/矛盾/过时条目）
 orca plugin dev request local.project-memory pm.consolidate \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","dryRun":true,"auditExisting":true}' \
-  --timeout-ms 600000 --json
+  --timeout-ms 7200000 --json
 
 # 2) 查看某次本地 Git 提交的 Diff
 orca plugin dev request local.project-memory pm.commitDiff \

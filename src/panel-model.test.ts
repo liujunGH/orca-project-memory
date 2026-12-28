@@ -2983,7 +2983,8 @@ test('settingsDraftFromConfig stringifies timeout and weekday inputs with safe f
   assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: ' 45000 ' } }).timeoutMs, '45000')
   assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 1000 } }).timeoutMs, '10000')
   assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 600000 } }).timeoutMs, '600000')
-  assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 999999 } }).timeoutMs, '600000')
+  assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 7200000 } }).timeoutMs, '7200000')
+  assert.equal(settingsDraftFromConfig({ execution: { timeoutMs: 9999999 } }).timeoutMs, '7200000')
   for (const bad of [Number.NaN, '   ', '', null, undefined, {}, true, Number.POSITIVE_INFINITY]) {
     assert.equal(
       settingsDraftFromConfig({ execution: { timeoutMs: bad } }).timeoutMs,
@@ -3099,12 +3100,14 @@ test('buildSettingsPayload returns safe defaults for empty or malformed drafts',
   )
 })
 
-test('buildSettingsPayload keeps timeoutMs within 10000-600000, preserves explicit 60000 and falls back to 120000', () => {
+test('buildSettingsPayload keeps timeoutMs within 10000-7200000, preserves explicit 60000 and falls back to 120000', () => {
   assert.equal(buildSettingsPayload({ timeoutMs: 5000 }).execution.timeoutMs, 10000)
   assert.equal(buildSettingsPayload({ timeoutMs: 10000 }).execution.timeoutMs, 10000)
   assert.equal(buildSettingsPayload({ timeoutMs: 180000 }).execution.timeoutMs, 180000)
   assert.equal(buildSettingsPayload({ timeoutMs: 600000 }).execution.timeoutMs, 600000)
-  assert.equal(buildSettingsPayload({ timeoutMs: 999999 }).execution.timeoutMs, 600000)
+  assert.equal(buildSettingsPayload({ timeoutMs: 999999 }).execution.timeoutMs, 999999)
+  assert.equal(buildSettingsPayload({ timeoutMs: 7200000 }).execution.timeoutMs, 7200000)
+  assert.equal(buildSettingsPayload({ timeoutMs: 9999999 }).execution.timeoutMs, 7200000)
   // An explicit user-saved 60s timeout is preserved instead of being silently rewritten to 120s.
   assert.equal(buildSettingsPayload({ timeoutMs: 60000 }).execution.timeoutMs, 60000)
   assert.equal(buildSettingsPayload({ timeoutMs: '60000' }).execution.timeoutMs, 60000)
@@ -3231,7 +3234,8 @@ test('timeout helpers normalize seconds, legacy default and explicit 60s values'
   assert.equal(normalizeSettingsTimeoutMs(' 180000 '), 180000)
   assert.equal(normalizeSettingsTimeoutMs(1000), 10000)
   assert.equal(normalizeSettingsTimeoutMs(600000), 600000)
-  assert.equal(normalizeSettingsTimeoutMs(999999), 600000)
+  assert.equal(normalizeSettingsTimeoutMs(7200000), 7200000)
+  assert.equal(normalizeSettingsTimeoutMs(9999999), 7200000)
   assert.equal(normalizeSettingsTimeoutMs('bad'), 120000)
 
   assert.equal(timeoutMsToSeconds(120000), 120)
@@ -3240,20 +3244,22 @@ test('timeout helpers normalize seconds, legacy default and explicit 60s values'
   assert.equal(timeoutMsToSeconds(30000), 30)
   assert.equal(timeoutMsToSeconds(300000), 300)
   assert.equal(timeoutMsToSeconds(600000), 600)
+  assert.equal(timeoutMsToSeconds(7200000), 7200)
 
   assert.equal(timeoutSecondsToMs(30), 30000)
   assert.equal(timeoutSecondsToMs(60), 60000)
   assert.equal(timeoutSecondsToMs('120'), 120000)
   assert.equal(timeoutSecondsToMs(300), 300000)
   assert.equal(timeoutSecondsToMs(600), 600000)
-  for (const bad of [29, 601, 60.5, 'abc', '', '   ', null, undefined, {}, true]) {
+  assert.equal(timeoutSecondsToMs(7200), 7200000)
+  for (const bad of [29, 7201, 60.5, 'abc', '', '   ', null, undefined, {}, true]) {
     assert.equal(timeoutSecondsToMs(bad), null, `invalid seconds ${String(bad)}`)
   }
 
   assert.equal(translate('en', 'settings.timeoutLabel'), 'Model timeout (seconds)')
   assert.equal(translate('zh-CN', 'settings.timeoutLabel'), '模型超时（秒）')
-  assert.ok(translate('en', 'settings.timeoutHelp').includes('600'))
-  assert.ok(translate('zh-CN', 'settings.timeoutHelp').includes('600'))
+  assert.ok(translate('en', 'settings.timeoutHelp').includes('7200'))
+  assert.ok(translate('zh-CN', 'settings.timeoutHelp').includes('7200'))
   assert.equal(translate('en', 'consolidate.auditExisting'), 'Audit existing (Dry Run)')
   assert.equal(translate('zh-CN', 'consolidate.auditExisting'), '巡检存量（预览）')
   assert.equal(translate('en', 'runs.auditBadge'), 'audit')
@@ -5641,7 +5647,7 @@ test('consolidation job helpers report terminal states, results and poll backoff
   assert.equal(CONSOLIDATION_POLL_MAX_DELAY_MS, 5000)
   assert.equal(isConsolidationJobTerminal(null), true)
   assert.equal(isConsolidationJobTerminal({ status: 'running' }), false)
-  // A running job stays non-terminal no matter how long a 10-minute model request or multi-group
+  // A running job stays non-terminal no matter how long a 2-hour model request or multi-group
   // two-stage audit has been running; polling must never treat elapsed wall time as a timeout.
   assert.equal(
     isConsolidationJobTerminal({
