@@ -13,6 +13,8 @@ import {
   MISSED_POLICIES,
   RUN_RANGES,
   RUN_TRIGGERS,
+  SETTINGS_TIMEOUT_MAX_SECONDS,
+  SETTINGS_TIMEOUT_MIN_SECONDS,
   TABS,
   VIEWS,
   WEEKDAYS,
@@ -3470,6 +3472,8 @@ async function finishConsolidationJob(projectId, job) {
 
 function scheduleConsolidationPoll(projectId, jobId, attempt) {
   if (state.consolidationPollTimer) clearTimeout(state.consolidationPollTimer)
+  // Delays are capped, but polling continues until the worker reports a terminal job state, so a
+  // 10-minute model request or a multi-group two-stage audit is never treated as a client timeout.
   const delay = consolidationPollDelayMs(attempt)
   state.consolidationPollTimer = setTimeout(() => {
     state.consolidationPollTimer = null
@@ -5731,8 +5735,8 @@ function buildExecutionCard() {
       id: 'settings-timeout-seconds',
       class: 'input',
       type: 'number',
-      min: '30',
-      max: '300',
+      min: String(SETTINGS_TIMEOUT_MIN_SECONDS),
+      max: String(SETTINGS_TIMEOUT_MAX_SECONDS),
       step: '1',
       inputmode: 'numeric',
       value: String(timeoutMsToSeconds(settings.timeoutMs)),

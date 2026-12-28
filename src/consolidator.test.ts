@@ -2610,8 +2610,9 @@ test('consolidate merges project/execution overrides and clamps timeouts', async
       agentRunner,
       collectImpl: collectOnce(workItem('task_override_cli_high'))
     })
-    assert.equal(timeouts[1], 300000)
+    assert.equal(timeouts[1], 600000)
     assert.equal(resolveExecution(makeConfig({ timeoutMs: 60000 }), env.meta).timeoutMs, 120000)
+    assert.equal(resolveExecution(makeConfig({ timeoutMs: 600000 }), env.meta).timeoutMs, 600000)
     assert.equal(
       resolveExecution(
         {

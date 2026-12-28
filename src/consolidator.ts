@@ -88,6 +88,11 @@ export interface ConsolidateInput {
   /** Collection result from a realtime probe, reused to avoid scanning the databases twice. */
   precollected?: CollectResult
   collectorContext?: CollectorContext
+  /**
+   * Keep the persisted consolidate job file untouched on completion so the async job runner
+   * can atomically overwrite it with the finished record instead of briefly clearing it.
+   */
+  keepJob?: boolean
   agentRunner?: AgentCliRunner
   signal?: AbortSignal
 }
@@ -3661,7 +3666,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
         }
         maybeCompactGitRepo(getProjectDir(projectId, root))
       }
-      clearConsolidateJob(projectId, root)
+      if (input.keepJob !== true) clearConsolidateJob(projectId, root)
       const counts: ConsolidationCounts = {
         added: outcome.added,
         updated: outcome.updated,

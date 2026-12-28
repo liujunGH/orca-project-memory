@@ -9,6 +9,7 @@ import {
   appendGlobalRun,
   deleteNote,
   ensureProject,
+  getNote,
   getProjectMeta,
   loadConfig,
   loadConsolidateJob,
@@ -2045,10 +2046,14 @@ test('pm.saveGlobalSettings and project model overrides normalize model timeouts
       execution: { timeoutMs: 1000 }
     })
     assert.equal(low.config.execution.timeoutMs, 10_000)
+    const max = await worker.request('pm.saveGlobalSettings', {
+      execution: { timeoutMs: 600_000 }
+    })
+    assert.equal(max.config.execution.timeoutMs, 600_000)
     const high = await worker.request('pm.saveGlobalSettings', {
       execution: { timeoutMs: 999999 }
     })
-    assert.equal(high.config.execution.timeoutMs, 300_000)
+    assert.equal(high.config.execution.timeoutMs, 600_000)
     const custom = await worker.request('pm.saveGlobalSettings', {
       execution: { timeoutMs: 180_000 }
     })
@@ -2332,6 +2337,154 @@ test('pm.startConsolidate returns a jobId quickly and pm.getConsolidateJob persi
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
     assert.equal(nextJob?.status, 'completed')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await closeServer(server)
+    env.cleanup()
+  }
+})
+
+test('long-running two-stage audit job stays running across polls without premature timeout or clearing', async () => {
+  const env = makeTempEnv()
+  let callCount = 0
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += String(chunk)
+    })
+    req.on('end', () => {
+      callCount += 1
+      const index = callCount
+      const content =
+        index === 1
+          ? JSON.stringify({
+              summary: 'Two merge groups planned.',
+              deletes: [],
+              mergeGroups: [
+                { targetSlug: 'long-target-a', sourceSlugs: ['long-source-a'], goal: 'merge a' },
+                { targetSlug: 'long-target-b', sourceSlugs: ['long-source-b'], goal: 'merge b' }
+              ]
+            })
+          : index === 2
+            ? JSON.stringify({
+                action: 'update',
+                slug: 'long-target-a',
+                title: 'Target A merged',
+                category: 'reference',
+                description: 'Merged A',
+                why: 'Why A',
+                how: 'How A',
+                expiresAt: null,
+                reason: 'merge a'
+              })
+            : JSON.stringify({
+                action: 'update',
+                slug: 'long-target-b',
+                title: 'Target B merged',
+                category: 'reference',
+                description: 'Merged B',
+                why: 'Why B',
+                how: 'How B',
+                expiresAt: null,
+                reason: 'merge b'
+              })
+      const delayMs = index === 1 ? 120 : 260
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+        res.end(
+          JSON.stringify({
+            id: `chatcmpl-long-${index}`,
+            choices: [
+              {
+                index: 0,
+                message: { role: 'assistant', content },
+                finish_reason: 'stop'
+              }
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
+          })
+        )
+      }, delayMs)
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  saveConfig(
+    {
+      execution: {
+        mode: 'openai-http',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        model: 'demo-model',
+        agent: 'kimi',
+        timeoutMs: 600_000
+      }
+    },
+    env.root
+  )
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Demo Repo', enabled: true },
+    env.root
+  )
+  const oldNow = new Date('2026-12-01T00:00:00.000Z')
+  for (const slug of [
+    'long-target-a',
+    'long-source-a',
+    'long-target-b',
+    'long-source-b'
+  ]) {
+    saveNote(
+      stored.id,
+      {
+        slug,
+        title: `Note ${slug}`,
+        category: 'reference',
+        description: `Description for ${slug}`,
+        why: `Why for ${slug}`,
+        how: `How for ${slug}`
+      },
+      { root: env.root, now: oldNow, commit: false }
+    )
+  }
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const started = await worker.request('pm.startConsolidate', {
+      projectId: stored.id,
+      path: env.projectPath,
+      name: 'Demo Repo',
+      trigger: 'scheduled'
+    })
+    assert.equal(started.status, 'running')
+    const jobId = started.jobId
+    const statuses: string[] = []
+    let finalJob: any = null
+    const deadline = Date.now() + 6000
+    while (Date.now() < deadline) {
+      const job = await worker.request('pm.getConsolidateJob', { projectId: stored.id, jobId })
+      assert.ok(job, 'running job must stay persisted while model requests are in flight')
+      statuses.push(job.status)
+      if (job.status === 'completed') {
+        finalJob = job
+        break
+      }
+      assert.equal(job.status, 'running')
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    assert.ok(finalJob, `job did not finish: ${JSON.stringify(statuses)}`)
+    assert.ok(statuses.filter((status) => status === 'running').length >= 5)
+    assert.equal(statuses.includes('failed'), false)
+    assert.equal(callCount, 3)
+    assert.equal(finalJob.result.status, 'completed')
+    assert.deepEqual(finalJob.result.counts, { added: 0, updated: 2, deleted: 2, expired: 0, skipped: 0 })
+    assert.equal(getNote(stored.id, 'long-target-a', env.root)?.description, 'Merged A')
+    assert.equal(getNote(stored.id, 'long-target-b', env.root)?.description, 'Merged B')
+    assert.equal(getNote(stored.id, 'long-source-a', env.root), null)
+    assert.equal(getNote(stored.id, 'long-source-b', env.root), null)
+    assert.equal(loadConsolidateJob(stored.id, env.root)?.status, 'completed')
+    const overview = await worker.request('pm.overview', { projectId: stored.id })
+    assert.equal(overview.config.execution.timeoutMs, 600_000)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

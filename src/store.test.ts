@@ -229,7 +229,12 @@ testWithTemp('config defaults, deep merge, normalization and read-only missing r
     { execution: { timeoutMs: 999999 } } as unknown as Partial<GlobalConfig>,
     root
   )
-  assert.equal(highTimeout.execution.timeoutMs, 300000)
+  assert.equal(highTimeout.execution.timeoutMs, 600000)
+  const maxTimeout = saveConfig(
+    { execution: { timeoutMs: 600000 } } as unknown as Partial<GlobalConfig>,
+    root
+  )
+  assert.equal(maxTimeout.execution.timeoutMs, 600000)
   const customTimeout = saveConfig(
     { execution: { timeoutMs: 180000 } } as unknown as Partial<GlobalConfig>,
     root

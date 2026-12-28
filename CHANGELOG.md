@@ -4,6 +4,18 @@ All notable changes to Project Memory are documented in this file. The format fo
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.8] - 2026-12-28
+
+### Changed
+
+- **Model request timeout raised to 10 minutes (600s / 600000ms)** — `MAX_TIMEOUT_MS` is now 600000 in both the worker (`src/model.ts`, shared by `src/consolidator.ts`, `src/worker.ts` and `src/store.ts`) and the panel (`panel/model.mjs`); the settings input accepts 30–600 seconds with `min=30` / `max=600` and matching bilingual help/error copy (`panel/model.mjs`, `panel/panel.js`, `src/i18n.ts`). The 10-second lower bound, 120-second default and legacy 60-second migration are unchanged.
+- **Async job polling safe for long requests and multi-group audits** — the panel continues polling `pm.getConsolidateJob` with a capped 5-second backoff until the worker reports a terminal state, with no client-side wall-clock timeout, so a single request near 10 minutes or a two-stage audit spanning several merge groups never gets misjudged as timed out. The async job runner now keeps the persisted running job file intact and atomically overwrites it with the completed/failed record (`keepJob`), closing the transient window where polling could previously see a missing job and stop early.
+- **Version 1.2.8** — `orca-plugin.json` bumped to `1.2.8`; README (EN/ZH), `docs/AGENT-GUIDE` and panel copy updated for the 30–600 second range and unbounded async polling.
+
+### Tests
+
+- Updated timeout clamp/normalization expectations to 600000ms across model, panel, store and worker settings; added 600000ms acceptance and panel copy/second-validation coverage, polling backoff/no-wall-clock-timeout assertions, and an end-to-end worker test polling a delayed multi-group two-stage audit job to confirm it stays `running` until completion.
+
 ## [1.2.7] - 2026-12-26
 
 ### Changed

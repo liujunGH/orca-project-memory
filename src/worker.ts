@@ -1067,7 +1067,8 @@ function startConsolidationJob(
         dryRun,
         trigger: dryRun ? 'preview' : trigger,
         ...(typeof input?.auditExisting === 'boolean' ? { auditExisting: input.auditExisting } : {}),
-        collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot)
+        collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot),
+        keepJob: true
       })
       const finished: ConsolidateJobView = {
         ...job,

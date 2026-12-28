@@ -105,12 +105,12 @@ orca plugin dev request local.project-memory pm.runs --data '{"range":"7d"}' --j
 # Preview consolidation without writing files (recommended before applying)
 orca plugin dev request local.project-memory pm.consolidate \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","dryRun":true}' \
-  --timeout-ms 100000 --json
+  --timeout-ms 600000 --json
 
 # Audit and tidy existing memories without writing files
 orca plugin dev request local.project-memory pm.consolidate \
   --data '{"projectId":"<project-id>","path":"<repo-path>","name":"<project-name>","dryRun":true,"auditExisting":true}' \
-  --timeout-ms 100000 --json
+  --timeout-ms 600000 --json
 
 # Inspect local Git diff or safely roll back (creates a forward rollback commit; never reset --hard)
 orca plugin dev request local.project-memory pm.commitDiff \
