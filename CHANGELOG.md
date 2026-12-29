@@ -4,6 +4,24 @@ All notable changes to Project Memory are documented in this file. The format fo
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.9] - 2026-12-30
+
+### Changed
+
+- **回收站独立视图与批量操作面板** — 「记忆」页底部不再平铺已删除回收站区块，改为工具栏「回收站 (N)」按钮进入独立的已删除内容视图（带返回按钮）；支持逐条勾选、全选（含半选态）、批量恢复/追回所选、批量彻底删除所选与一键清空回收站（不可逆操作采用内联确认，单次批量恢复仅产生一个 Git 提交）。正常记忆列表新增可收起的「多选」模式，支持全选当前可见列表并批量软删进 7 天回收站（单次 Git 提交）；仅搜索或 `pm.getNote` 取回的格式残缺条目以只读详情展示，不提供编辑/删除按钮以避免误生成重复笔记。
+
+- **当前有效记忆优先 / 历史与过期显式召回** — `pmem search` 默认只检索当前有效记忆（排除已过期 `temp` 与 `[Memory History]` 历史修订）；新增 `--include-history`（结果附 `matchedIn: current|both|history`，历史命中时摘要取自历史段）、`--include-expired` 与 `--category <all|reference|convention|temp>`。`index` / `list`、`prompt-block` 与 `save` 生成的 `MEMORY.md` 默认不再包含已过期 `temp` 记忆（`sweep` 之前即生效）；`search` 文本输出在隐藏过期 `temp` 时追加提示，JSON 维持原有 6 个字段（`--include-history` 时增加 `matchedIn`）。`prompt-block` 与 `store.buildPromptBlock` 统一采用 CLI 的完整 zh-CN / en 引导文案。
+- **prompt-block 注入预算** — `prompt-block` 默认限制为 200 行 / 25,000 字符（`--max-lines`、`--max-chars`，0 表示该项不限），超限时按完整条目边界截断（索引渲染会把 title/description 中的换行折成单行，保证一条目一行）并在块内追加中英文 `WARNING` / `提示`，其中总数取全部活跃记忆数 `active.length`、已载入数为完整保留条目数、省略数为两者之差；未超限时输出与旧版逐字节一致。
+- **共享纯核心与单遍扫描** — 新增零依赖纯 ESM 核心 `scripts/pmem-core.mjs`（附类型声明 `scripts/pmem-core.d.mts`），统一 CLI 与 worker 的解析、评分、索引、提示块渲染逻辑。CLI `search` 改为单遍扫描且每文件只读一次（旧版为 2N 次；`searchNotes` 接受同步 `Iterable`，CLI/worker 以生成器流式送入，避免一次性持有全部正文数组），`index` / `prompt-block` / `save` / `sweep` 使用轻量元数据 `parseTopicMeta` 快路径；`save` 更新路径仅额外读取目标文件一次（N+1），并按全量 slug 查重（未清理的过期 `temp` slug 仍保留占用）。
+- **视图实时化与 RPC 扩展** — `MEMORY.md` 与 `detail.index` 改为纯生成视图：`store.rebuildIndex`、`detail.index` 与 `store.buildPromptBlock` 实时从 `topics/` 渲染（过期 `temp` 不写入，畸形主题按 CLI lenient 口径可见；面板浏览列表 `listNotes` 保持 strict 解析）。新增只读 RPC `pm.search`（支持 `limit` 1–500、`includeHistory`、`includeExpired`、`category`，返回 `items/total/expiredHidden`）与 `pm.getNote`（按 slug lenient 读取原始内容，含 `expired` 标记；仅接受 `topics/` 内普通文件，`lstat` 拒绝 symlink/目录，与 `search` 的 `isFile` 过滤集合一致），均不写盘、不发 `pm.changed`。
+- **回收站独立视图与批量删除/恢复 RPC** — 新增 `pm.deleteNotesBatch`（一次批量软删、逐条容错并汇总 `missingSlugs`，整批只重建一次索引并提交一个 `mem: delete N notes` commit）、`pm.restoreTrashBatch`（`trashIds` 去重或 `all:true` 全量恢复，自动冲突改名并清除 rejected 指纹，整批只提交一个 `restore: N memories` commit）与 `pm.purgeTrashBatch`（按 id 批量彻底删除或 `all:true` 清空回收站并顺带清理过期/孤儿文件，保持不提交 git 语义）；`deleteNote` 新增可选 `deferIndex`、`restoreTrashNote` 新增第 5 个可选 `{ commit: false }` 参数，默认行为保持 100% 原样；三个新 RPC 校验 `trashIds`/`slugs` 上限 500 与合法字符集，且仅在发生实际数据变更时广播一次 `pm.changed`。
+- **CLI 部署与 Git 子进程精简** — `installCliHelper` 同时部署 `bin/pmem-core.mjs` 与 `bin/pmem.mjs`，先写核心再写入口，任一失败不覆盖旧入口；`pm.installCli` 的 `installed` 表示本次是否实际写入。`gitCommit` 仅在 `git init` 时写入 3 条 `git config`，后续提交依靠 `-c` 参数，单次更新由 7 次 git 子进程降至 4 次（仍禁用 gpgsign 与 hooks）。
+
+### Tests
+
+- 扩展 `scripts/pmem.test.mjs` 覆盖：默认排除历史 / 过期与 `--include-history` 三种 `matchedIn`、`--include-expired` 与 `expiredHidden`、prompt-block 行/字符预算与中英文警告、`save` 单遍扫描与全量重扫 `MEMORY.md` 逐字节一致及过期 slug 查重、全局 `gpgsign=true` 下的提交与 git 子进程计数、独立 `<root>/bin` 副本运行。
+- 新增 `src/pmem-core.test.ts` 覆盖畸形样本的 strict/lenient 解析差分与索引渲染、评分权重、历史命中、prompt-block 预算与 `renderTopic` 往返；`src/store.test.ts` 与 `src/worker.test.ts` 覆盖 CLI 与 store 的 `prompt-block` / `search` 逐字节一致、实时 `detail.index`、`pm.search` / `pm.getNote` 只读与参数校验、双文件安装升级及核心写入失败保护；另覆盖回收站批量删除/恢复/彻底删除（单 commit、`all:true` 清空含过期清理、冲突改名、rejected 清理、无效参数与广播次数）。
+
 ## [1.2.8] - 2026-12-28
 
 ### Changed

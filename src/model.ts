@@ -693,3 +693,98 @@ export interface InstallCliResponse {
   path: string
   installed: boolean
 }
+
+export interface SearchNotesInput {
+  projectId: string
+  path?: string
+  name?: string
+  query: string
+  limit?: number
+  includeHistory?: boolean
+  includeExpired?: boolean
+  category?: 'all' | 'reference' | 'convention' | 'temp'
+}
+
+export interface SearchResultItem {
+  slug: string
+  title: string
+  category: string
+  score: number
+  snippet: string
+  expiresAt: string | null
+  updated: string
+  matchedIn?: 'current' | 'both' | 'history'
+}
+
+export interface SearchNotesResponse {
+  items: SearchResultItem[]
+  total: number
+  expiredHidden: number
+}
+
+export interface GetNoteInput {
+  projectId: string
+  path?: string
+  name?: string
+  slug: string
+}
+
+export interface GetNoteResult {
+  slug: string
+  title: string
+  category: string
+  description: string
+  updated: string
+  expiresAt: string | null
+  why: string
+  how: string
+  content: string
+  expired: boolean
+}
+
+export interface DeleteNotesBatchInput {
+  projectId: string
+  path?: string
+  name?: string
+  slugs: string[]
+  reject?: boolean
+}
+
+export interface DeleteNotesBatchResponse {
+  requested: number
+  deletedCount: number
+  missingSlugs: string[]
+  commit: string | null
+  detail: ProjectDetailResponse
+}
+
+export interface RestoreTrashBatchInput {
+  projectId: string
+  path?: string
+  name?: string
+  trashIds?: string[]
+  all?: boolean
+}
+
+export interface RestoreTrashBatchResponse {
+  requested: number
+  restoredCount: number
+  failedCount: number
+  restoredSlugs: string[]
+  commit: string | null
+  detail: ProjectDetailResponse
+}
+
+export interface PurgeTrashBatchInput {
+  projectId: string
+  path?: string
+  name?: string
+  trashIds?: string[]
+  all?: boolean
+}
+
+export interface PurgeTrashBatchResponse {
+  requested: number
+  removedCount: number
+  detail: ProjectDetailResponse
+}

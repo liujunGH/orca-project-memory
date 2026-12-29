@@ -15,6 +15,7 @@ import {
   resolveEffectiveMaxNotes
 } from './model'
 import { DEFAULT_EXTRACTION_RULES, isLegacyDefaultRules } from './rules'
+import * as core from '../scripts/pmem-core.mjs'
 import { resolveLocale } from './i18n'
 import {
   DEFAULT_REALTIME_SCHEDULE,
@@ -47,6 +48,9 @@ import type {
   SaveNoteInput,
   ScheduleConfig,
   ScheduleFrequency,
+  SearchNotesResponse,
+  SearchResultItem,
+  GetNoteResult,
   SourceWatermarks,
   TokenUsage,
   TrashEntry,
@@ -306,7 +310,7 @@ export function projectExists(projectId: string, root?: string): boolean {
 // Slugs, fingerprints and secret detection
 // ---------------------------------------------------------------------------
 
-function isSafeSlug(value: unknown): value is string {
+export function isSafeSlug(value: unknown): value is string {
   return typeof value === 'string' && SLUG_RE.test(value)
 }
 
@@ -820,10 +824,7 @@ export function ensureProject(
     }
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     writeJsonAtomic(path.join(dir, 'project.json'), meta)
-    atomicWrite(
-      path.join(dir, 'MEMORY.md'),
-      renderIndex(listNotes(projectId, rootDir), effectiveMaxNotesForProject(projectId, rootDir))
-    )
+    atomicWrite(path.join(dir, 'MEMORY.md'), renderProjectIndex(projectId, rootDir))
     return meta
   }
 
@@ -851,10 +852,7 @@ export function ensureProject(
     writeJsonAtomic(path.join(dir, 'project.json'), next)
   }
   if (!fs.existsSync(path.join(dir, 'MEMORY.md'))) {
-    atomicWrite(
-      path.join(dir, 'MEMORY.md'),
-      renderIndex(listNotes(projectId, rootDir), effectiveMaxNotesForProject(projectId, rootDir))
-    )
+    atomicWrite(path.join(dir, 'MEMORY.md'), renderProjectIndex(projectId, rootDir))
   }
   return next
 }
@@ -943,128 +941,13 @@ export function buildNoteFile(
   return `${lines.join('\n')}\n`
 }
 
-function parseFrontmatterValue(raw: string): string {
-  if (!raw) return ''
-  if (raw.startsWith('"')) {
-    try {
-      const parsed = JSON.parse(raw) as unknown
-      if (typeof parsed === 'string') return parsed
-    } catch {
-      // fall through to raw
-    }
-  }
-  return raw
-}
-
-function parseWhyHowBlock(lines: string[]): { why: string; how: string } | null {
-  let whyIndex = -1
-  let howIndex = -1
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim()
-    if (whyIndex < 0 && trimmed === 'Why:') {
-      whyIndex = i
-    } else if (whyIndex >= 0 && howIndex < 0 && trimmed === 'How to apply:') {
-      howIndex = i
-      break
-    }
-  }
-  if (whyIndex < 0 || howIndex < 0) return null
-  const why = lines.slice(whyIndex + 1, howIndex).join('\n').trim()
-  const how = lines.slice(howIndex + 1).join('\n').trim()
-  return { why, how }
-}
-
-function parseBodyParts(
-  bodyLines: string[]
-): { why: string; how: string; history: HistoryEntry[] } | null {
-  let currentIndex = -1
-  let historyIndex = -1
-  for (let i = 0; i < bodyLines.length; i++) {
-    const trimmed = bodyLines[i].trim()
-    if (trimmed === '[Current Memory]' && currentIndex < 0) currentIndex = i
-    if (trimmed === '[Memory History]' && currentIndex >= 0 && historyIndex < 0) {
-      historyIndex = i
-      break
-    }
-  }
-  if (currentIndex < 0) return null
-  const currentLines = bodyLines.slice(currentIndex + 1, historyIndex >= 0 ? historyIndex : bodyLines.length)
-  const current = parseWhyHowBlock(currentLines)
-  if (!current) return null
-  const history: HistoryEntry[] = []
-  if (historyIndex >= 0) {
-    const historyLines = bodyLines.slice(historyIndex + 1)
-    let i = 0
-    while (i < historyLines.length) {
-      const trimmed = historyLines[i].trim()
-      if (!trimmed.startsWith('### ')) {
-        i++
-        continue
-      }
-      const updated = parseFrontmatterValue(trimmed.slice(4).trim())
-      let j = i + 1
-      while (j < historyLines.length && !historyLines[j].trim().startsWith('### ')) j++
-      const parsed = parseWhyHowBlock(historyLines.slice(i + 1, j))
-      if (parsed) history.push({ updated, why: parsed.why, how: parsed.how })
-      i = j
-    }
-  }
-  return { why: current.why, how: current.how, history }
-}
-
 function parseNoteFileFull(
   content: string,
   fallbackSlug?: string
 ): { note: Note; history: HistoryEntry[] } | null {
-  if (typeof content !== 'string' || !content) return null
-  const lines = content.split(/\r?\n/)
-  if (lines[0] !== '---') return null
-  let closeIndex = -1
-  for (let i = 1; i < lines.length; i++) {
-    if (lines[i] === '---') {
-      closeIndex = i
-      break
-    }
-  }
-  if (closeIndex < 0) return null
-  const frontmatter: Record<string, string> = {}
-  for (let i = 1; i < closeIndex; i++) {
-    const line = lines[i]
-    if (!line.trim()) continue
-    const colon = line.indexOf(':')
-    if (colon <= 0) continue
-    const key = line.slice(0, colon).trim()
-    frontmatter[key] = parseFrontmatterValue(line.slice(colon + 1).trim())
-  }
-  const id = (frontmatter.id ?? '').trim()
-  const title = frontmatter.title ?? ''
-  const categoryRaw = (frontmatter.category ?? '').trim()
-  const updated = (frontmatter.updated ?? '').trim()
-  if (!id || !title.trim() || !updated) return null
-  if (!isCategory(categoryRaw)) return null
-  const body = parseBodyParts(lines.slice(closeIndex + 1))
-  if (!body) return null
-  const expiresRaw = (frontmatter.expiresAt ?? '').trim()
-  let expiresAt: string | null = null
-  if (expiresRaw) {
-    const time = Date.parse(expiresRaw)
-    if (!Number.isNaN(time)) expiresAt = new Date(time).toISOString()
-  }
-  const note: Note = {
-    id,
-    slug: fallbackSlug ?? '',
-    title,
-    category: categoryRaw,
-    description: frontmatter.description ?? '',
-    updated,
-    expiresAt,
-    source: frontmatter.source === 'auto' ? 'auto' : 'manual',
-    why: body.why,
-    how: body.how,
-    content,
-    historyCount: body.history.length
-  }
-  return { note, history: body.history }
+  const parsed = core.parseNoteForStore(content, fallbackSlug)
+  if (!parsed) return null
+  return { note: parsed.note, history: parsed.history }
 }
 
 export function parseNoteFile(content: string, fallbackSlug?: string): Note | null {
@@ -1124,6 +1007,146 @@ export function toNoteView(note: Note, now?: Date): NoteView {
     expired,
     bytes: Buffer.byteLength(note.content ?? '', 'utf8'),
     expiresInMs: hasExpiry ? expiresMs - nowMs : null
+  }
+}
+
+export interface SearchProjectOptions {
+  query: string
+  limit?: number
+  includeHistory?: boolean
+  includeExpired?: boolean
+  category?: 'all' | 'reference' | 'convention' | 'temp'
+  /** Test hook; defaults to Date.now(). */
+  nowMs?: number
+}
+
+function listTopicMetas(projectId: string, root?: string): core.TopicMeta[] {
+  const topicsDir = path.join(getProjectDir(projectId, root), 'topics')
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(topicsDir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const metas: core.TopicMeta[] = []
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const name = entry.name
+    if (!name.endsWith('.md')) continue
+    const slug = name.slice(0, -3)
+    if (!isSafeSlug(slug)) continue
+    let raw: string
+    try {
+      raw = fs.readFileSync(path.join(topicsDir, name), 'utf8')
+    } catch {
+      continue
+    }
+    metas.push(core.parseTopicMeta(raw, slug))
+  }
+  return metas
+}
+
+function* iterTopicFullEntries(projectId: string, root?: string): Generator<core.TopicFull> {
+  const topicsDir = path.join(getProjectDir(projectId, root), 'topics')
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(topicsDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const name = entry.name
+    if (!name.endsWith('.md')) continue
+    const slug = name.slice(0, -3)
+    if (!isSafeSlug(slug)) continue
+    let raw: string
+    try {
+      raw = fs.readFileSync(path.join(topicsDir, name), 'utf8')
+    } catch {
+      continue
+    }
+    try {
+      yield core.parseTopicFull(raw, slug)
+    } catch {
+      continue
+    }
+  }
+}
+
+/**
+ * Read-only keyword search over a project's topics using the same lenient parsing, scoring
+ * and ordering as the CLI. Never writes to disk.
+ */
+export function searchProjectNotes(
+  projectId: string,
+  root: string | undefined,
+  options: SearchProjectOptions
+): SearchNotesResponse {
+  const includeHistory = options?.includeHistory === true
+  const includeExpired = options?.includeExpired === true
+  const category = options?.category ?? 'all'
+  const limit = options?.limit ?? 100
+  const outcome = core.searchNotes(iterTopicFullEntries(projectId, root), {
+    query: typeof options?.query === 'string' ? options.query : '',
+    limit,
+    includeHistory,
+    includeExpired,
+    category,
+    nowMs: typeof options?.nowMs === 'number' ? options.nowMs : Date.now()
+  })
+  const items: SearchResultItem[] = outcome.results.map((result) => {
+    const item: SearchResultItem = {
+      slug: result.slug,
+      title: result.title,
+      category: result.category,
+      score: result.score,
+      snippet: result.snippet,
+      expiresAt: result.expiresAt,
+      updated: result.updated
+    }
+    if (includeHistory && result.matchedIn) item.matchedIn = result.matchedIn
+    return item
+  })
+  return { items, total: outcome.total, expiredHidden: outcome.expiredHidden }
+}
+
+/**
+ * Read a single topic by slug leniently (including malformed notes that listNotes would drop).
+ * Never writes to disk.
+ */
+export function readNoteBySlug(projectId: string, slug: string, root?: string): GetNoteResult {
+  if (typeof slug !== 'string' || !isSafeSlug(slug)) {
+    throw new MemoryError('INVALID_SLUG', 'invalid slug: must match /^[a-z0-9][a-z0-9-]{0,63}$/')
+  }
+  const topicPath = path.join(getProjectDir(projectId, root), 'topics', `${slug}.md`)
+  let stat: fs.Stats
+  try {
+    stat = fs.lstatSync(topicPath)
+  } catch {
+    throw new MemoryError('NOTE_NOT_FOUND', `memory not found: ${slug}`)
+  }
+  if (!stat.isFile()) {
+    throw new MemoryError('NOTE_NOT_FOUND', `memory not found: ${slug}`)
+  }
+  let raw: string
+  try {
+    raw = fs.readFileSync(topicPath, 'utf8')
+  } catch {
+    throw new MemoryError('NOTE_NOT_FOUND', `memory not found: ${slug}`)
+  }
+  const parsed = core.parseTopicFull(raw, slug)
+  return {
+    slug,
+    title: parsed.title,
+    category: parsed.category,
+    description: parsed.description,
+    updated: parsed.updated,
+    expiresAt: parsed.expiresAt,
+    why: parsed.why,
+    how: parsed.how,
+    content: raw,
+    expired: core.isExpiredNote(parsed, Date.now())
   }
 }
 
@@ -1357,7 +1380,7 @@ function trashDirFor(projectDir: string): string {
   return path.join(projectDir, 'trash')
 }
 
-function isSafeTrashId(value: unknown): value is string {
+export function isSafeTrashId(value: unknown): value is string {
   return typeof value === 'string' && TRASH_ID_RE.test(value)
 }
 
@@ -1453,7 +1476,12 @@ function allocateTrashId(projectDir: string, base: string): string {
 export function deleteNote(
   projectId: string,
   slugOrId: string,
-  options?: StoreWriteOptions & { reject?: boolean; reason?: string; trigger?: string }
+  options?: StoreWriteOptions & {
+    reject?: boolean
+    reason?: string
+    trigger?: string
+    deferIndex?: boolean
+  }
 ): DeleteNoteResult {
   const rootDir = resolveRoot(options?.root)
   const now = options?.now instanceof Date ? options.now : new Date()
@@ -1507,7 +1535,9 @@ export function deleteNote(
     )
     rejected = added.entry
   }
-  rebuildIndex(projectId, { root: rootDir, now, commit: false })
+  if (options?.deferIndex !== true) {
+    rebuildIndex(projectId, { root: rootDir, now, commit: false })
+  }
   let commit: string | null = null
   if (options?.commit !== false) {
     commit = commitProject(projectId, `mem: delete ${note.slug}`, rootDir)
@@ -1594,7 +1624,8 @@ export function restoreTrashNote(
   projectId: string,
   trashId: string,
   root?: string,
-  now?: Date
+  now?: Date,
+  options?: { commit?: boolean }
 ): { note: Note; commit: string | null; removedRejected: number } {
   if (!isSafeTrashId(trashId)) throw new MemoryError('INVALID_INPUT', 'Invalid trash id.')
   const rootDir = resolveRoot(root)
@@ -1627,13 +1658,178 @@ export function restoreTrashNote(
     writeJsonAtomic(path.join(projectDir, 'rejected.json'), remaining)
   }
   removeTrashFiles(projectDir, trashId)
-  rebuildIndex(projectId, { root: rootDir, now: nowDate, commit: false })
-  const commit = commitProject(projectId, `restore: ${slug}`, rootDir)
+  let commit: string | null = null
+  if (options?.commit !== false) {
+    rebuildIndex(projectId, { root: rootDir, now: nowDate, commit: false })
+    commit = commitProject(projectId, `restore: ${slug}`, rootDir)
+  }
   const restored = parseNoteFileFull(content, slug)
   if (!restored) {
     throw new MemoryError('INVALID_INPUT', 'Trash entry content is not restorable.')
   }
   return { note: restored.note, commit, removedRejected }
+}
+
+export interface DeleteNotesBatchResult {
+  requested: number
+  deletedCount: number
+  missingSlugs: string[]
+  commit: string | null
+}
+
+export function deleteNotesBatch(
+  projectId: string,
+  slugs: string[],
+  options?: { root?: string; reject?: boolean; now?: Date }
+): DeleteNotesBatchResult {
+  const rootDir = resolveRoot(options?.root)
+  const now = options?.now instanceof Date ? options.now : new Date()
+  const seen = new Set<string>()
+  const uniqueSlugs: string[] = []
+  for (const raw of Array.isArray(slugs) ? slugs : []) {
+    if (typeof raw !== 'string' || seen.has(raw)) continue
+    seen.add(raw)
+    uniqueSlugs.push(raw)
+  }
+  const reject = options?.reject === true
+  const missingSlugs: string[] = []
+  let deletedCount = 0
+  for (const slug of uniqueSlugs) {
+    try {
+      deleteNote(projectId, slug, {
+        root: rootDir,
+        now,
+        reject,
+        reason: reject ? 'rejected' : 'manual',
+        trigger: 'manual',
+        commit: false,
+        deferIndex: true
+      })
+      deletedCount += 1
+    } catch {
+      missingSlugs.push(slug)
+    }
+  }
+  let commit: string | null = null
+  if (deletedCount > 0) {
+    rebuildIndex(projectId, { root: rootDir, now, commit: false })
+    commit = commitProject(projectId, `mem: delete ${deletedCount} notes`, rootDir)
+  }
+  return { requested: uniqueSlugs.length, deletedCount, missingSlugs, commit }
+}
+
+export interface RestoreTrashBatchResult {
+  requested: number
+  restoredCount: number
+  failedCount: number
+  restoredSlugs: string[]
+  commit: string | null
+}
+
+export function restoreTrashBatch(
+  projectId: string,
+  trashIds: string[],
+  options?: { root?: string; now?: Date }
+): RestoreTrashBatchResult {
+  const rootDir = resolveRoot(options?.root)
+  const nowDate = options?.now instanceof Date ? options.now : new Date()
+  const seen = new Set<string>()
+  const uniqueIds: string[] = []
+  for (const raw of Array.isArray(trashIds) ? trashIds : []) {
+    if (typeof raw !== 'string' || seen.has(raw)) continue
+    seen.add(raw)
+    uniqueIds.push(raw)
+  }
+  const restoredSlugs: string[] = []
+  let restoredCount = 0
+  for (const trashId of uniqueIds) {
+    try {
+      const result = restoreTrashNote(projectId, trashId, rootDir, nowDate, { commit: false })
+      restoredCount += 1
+      restoredSlugs.push(result.note.slug)
+    } catch {
+      // Missing, expired, corrupt or concurrently removed entries fail individually.
+    }
+  }
+  let commit: string | null = null
+  if (restoredCount > 0) {
+    rebuildIndex(projectId, { root: rootDir, now: nowDate, commit: false })
+    commit = commitProject(projectId, `restore: ${restoredCount} memories`, rootDir)
+  }
+  return {
+    requested: uniqueIds.length,
+    restoredCount,
+    failedCount: uniqueIds.length - restoredCount,
+    restoredSlugs,
+    commit
+  }
+}
+
+export interface PurgeTrashBatchResult {
+  requested: number
+  removedCount: number
+}
+
+export function purgeTrashBatch(
+  projectId: string,
+  trashIds: string[] = [],
+  options?: { root?: string; all?: boolean }
+): PurgeTrashBatchResult {
+  const rootDir = resolveRoot(options?.root)
+  if (options?.all === true) {
+    const activeIds = listTrash(projectId, rootDir).map((entry) => entry.trashId)
+    let requested = activeIds.length
+    let removedCount = 0
+    for (const trashId of activeIds) {
+      if (purgeTrashItem(projectId, trashId, rootDir).removed) removedCount += 1
+    }
+    const expired = purgeExpiredTrash(projectId, rootDir)
+    requested += expired.removed.length
+    removedCount += expired.removed.length
+    // Clean up any remaining orphan trash files so clear-all leaves trash/ empty.
+    const projectDir = getProjectDir(projectId, rootDir)
+    const leftovers = new Set<string>()
+    try {
+      const entries = fs.readdirSync(trashDirFor(projectDir), { withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isFile()) continue
+        const name = entry.name
+        const trashId = name.endsWith('.json')
+          ? name.slice(0, -5)
+          : name.endsWith('.md')
+            ? name.slice(0, -3)
+            : ''
+        if (trashId && isSafeTrashId(trashId)) leftovers.add(trashId)
+      }
+    } catch {
+      // Missing trash directory means there is nothing left to clear.
+    }
+    for (const trashId of leftovers) {
+      if (purgeTrashItem(projectId, trashId, rootDir).removed) {
+        requested += 1
+        removedCount += 1
+      }
+    }
+    return { requested, removedCount }
+  }
+  const seen = new Set<string>()
+  const uniqueIds: string[] = []
+  for (const raw of Array.isArray(trashIds) ? trashIds : []) {
+    if (typeof raw !== 'string') throw new MemoryError('INVALID_INPUT', 'Invalid trash id.')
+    const trashId = raw.trim()
+    if (!trashId || !isSafeTrashId(trashId)) {
+      throw new MemoryError('INVALID_INPUT', 'Invalid trash id.')
+    }
+    if (!seen.has(trashId)) {
+      seen.add(trashId)
+      uniqueIds.push(trashId)
+    }
+  }
+  let removedCount = 0
+  for (const trashId of uniqueIds) {
+    if (purgeTrashItem(projectId, trashId, rootDir).removed) removedCount += 1
+  }
+  return { requested: uniqueIds.length, removedCount }
 }
 
 export function sweepExpired(
@@ -1671,45 +1867,20 @@ export function sweepExpired(
 // MEMORY.md index
 // ---------------------------------------------------------------------------
 
-function compareNotesForIndex(a: Note, b: Note): number {
-  const diff = noteTime(b) - noteTime(a)
-  if (diff !== 0) return diff
-  return compareStrings(a.slug, b.slug)
-}
-
-function indexOverflowNote(shown: number, total: number, maxNotes: number): string {
-  return `_Showing ${shown} of ${total} memories (maxNotes=${maxNotes}). Use \`pmem search --project <path> --query "<keywords>"\` to find the rest._`
-}
-
-function renderIndex(notes: Note[], maxNotes: number = DEFAULT_MAX_NOTES): string {
-  const buckets: Record<Category, Note[]> = { reference: [], convention: [], temp: [] }
-  for (const note of notes) {
-    if (isCategory(note.category)) buckets[note.category].push(note)
-  }
-  const total = CATEGORIES.reduce((sum, category) => sum + buckets[category].length, 0)
-  const limit = normalizeMaxNotes(maxNotes)
-  const visible = limit > 0 ? Math.min(limit, total) : total
-  const lines: string[] = [INDEX_START, '', '# Project Memory Index', '']
-  let emitted = 0
-  let emittedSection = false
-  for (const category of CATEGORIES) {
-    const remaining = visible - emitted
-    if (remaining <= 0) break
-    const entries = buckets[category].slice().sort(compareNotesForIndex).slice(0, remaining)
-    if (entries.length === 0) continue
-    if (emittedSection) lines.push('')
-    lines.push(`## [${category}]`)
-    for (const note of entries) {
-      const expires = note.expiresAt ? ` — expiresAt: ${note.expiresAt}` : ''
-      lines.push(`- **${note.title}** — \`${note.slug}\` — ${note.description}${expires}`)
-      emitted++
-    }
-    emittedSection = true
-  }
-  if (!emittedSection) lines.push('_No memories yet._')
-  if (emitted < total) lines.push('', indexOverflowNote(emitted, total, limit))
-  lines.push('', INDEX_END)
-  return `${lines.join('\n')}\n`
+export function renderProjectIndex(
+  projectId: string,
+  root?: string,
+  options?: { now?: Date }
+): string {
+  const rootDir = resolveRoot(root)
+  const nowMs =
+    options?.now instanceof Date && !Number.isNaN(options.now.getTime())
+      ? options.now.getTime()
+      : Date.now()
+  const metas = listTopicMetas(projectId, rootDir).filter(
+    (meta) => !core.isExpiredNote(meta, nowMs)
+  )
+  return core.renderIndex(metas, effectiveMaxNotesForProject(projectId, rootDir))
 }
 
 export function rebuildIndex(
@@ -1717,8 +1888,7 @@ export function rebuildIndex(
   options?: { root?: string; now?: Date; commit?: boolean; message?: string }
 ): string {
   const rootDir = resolveRoot(options?.root)
-  const notes = listNotes(projectId, rootDir)
-  const content = renderIndex(notes, effectiveMaxNotesForProject(projectId, rootDir))
+  const content = renderProjectIndex(projectId, rootDir, { now: options?.now })
   const dir = getProjectDir(projectId, rootDir)
   atomicWrite(path.join(dir, 'MEMORY.md'), content)
   if (options?.commit === true) {
@@ -2615,26 +2785,6 @@ export function rollbackToCommit(
 // Prompt block
 // ---------------------------------------------------------------------------
 
-function stripIndexComments(content: string): string {
-  const lines = content.split(/\r?\n/)
-  const kept = lines.filter((line) => {
-    const trimmed = line.trim()
-    return (
-      !trimmed.startsWith('<!-- project-memory:index:start') &&
-      !trimmed.startsWith('<!-- project-memory:index:end')
-    )
-  })
-  return kept.join('\n').trim()
-}
-
-function escapeXmlAttribute(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
-
 export interface PromptBlockOptions {
   language?: string | null
   env?: Record<string, string | undefined>
@@ -2659,41 +2809,6 @@ export function resolvePromptBlockLocale(options?: PromptBlockOptions): Resolved
   return resolveLocale(toLanguageSetting(options?.language), hints)
 }
 
-function promptBlockGuidance(locale: ResolvedLocale, cliPath: string, projectPath: string): string[] {
-  if (locale === 'zh-CN') {
-    return [
-      '## 开工先查',
-      '- 先看上方项目记忆索引（MEMORY.md）；需要查看完整索引时运行：',
-      `  node ${cliPath} index --project "${projectPath}"`,
-      '- 遇到相关主题，用以下命令读取详情（slug 取自上方的 `slug`）：',
-      `  node ${cliPath} read --project "${projectPath}" --slug <slug>`,
-      '- 记不清主题或想按关键词查找时，运行：',
-      `  node ${cliPath} search --project "${projectPath}" --query "<关键词>"`,
-      '- 历史记忆与最新代码冲突时，以代码为准。',
-      '',
-      '## 收口实时记',
-      '- 发 worker_done 前自查一次：仅当本轮产生了「后续 Worker 不知道就会写错代码、踩环境坑或报假 Bug」的长期规则、权威坐标或短期发版技术门禁时，才运行下方命令实时落盘：',
-      `  node ${cliPath} save --project "${projectPath}" --title "<标题>" --category <reference|convention|temp> --description "<一句话摘要>" --why "<为什么>" --how "<怎么应用>" [--expires <ISO>]`,
-      '- 严禁写入验收战报、/tmp/ 临时待办、瞬时环境状态或密钥；没有就不写。'
-    ]
-  }
-  return [
-    '## Check before starting',
-    '- Start with the project memory index above (MEMORY.md); to view the full index, run:',
-    `  node ${cliPath} index --project "${projectPath}"`,
-    '- When a topic looks relevant, read it with:',
-    `  node ${cliPath} read --project "${projectPath}" --slug <slug>`,
-    '- To look up memories by keyword when the topic is unclear, run:',
-    `  node ${cliPath} search --project "${projectPath}" --query "<keywords>"`,
-    '- If stored memories conflict with the latest code, follow the code.',
-    '',
-    '## Record before finishing',
-    '- Before sending worker_done, check once: only when this run produced a durable rule, authoritative location, or short-term release gate that a future Worker must know to avoid writing wrong code, hitting environment pitfalls, or reporting false bugs, save it immediately with:',
-    `  node ${cliPath} save --project "${projectPath}" --title "<title>" --category <reference|convention|temp> --description "<one line>" --why "<why>" --how "<how>" [--expires <ISO>]`,
-    '- Never write acceptance reports, /tmp/ scratch todos, transient environment state, or secrets; if nothing qualifies, write nothing.'
-  ]
-}
-
 export function buildPromptBlock(
   projectId: string,
   root?: string,
@@ -2705,23 +2820,16 @@ export function buildPromptBlock(
   const name = meta?.name?.trim() || derivedName
   const rawProjectPath = meta?.path?.trim() || ''
   const projectPath = rawProjectPath ? path.resolve(expandHomePath(rawProjectPath)) : derivedName
-  const notes = listNotes(projectId, rootDir)
-  const nowMs = Date.now()
-  const activeCount = notes.filter((note) => !noteExpiredAt(note, nowMs)).length
   const locale = resolvePromptBlockLocale(options)
-  let rawIndex = readIndex(projectId, rootDir)
-  if (!rawIndex.trim() && notes.length > 0) {
-    rawIndex = renderIndex(notes, effectiveMaxNotesForProject(projectId, rootDir))
-  }
-  const stripped = stripIndexComments(rawIndex)
-  const body = stripped || (locale === 'zh-CN' ? '（暂无记忆）' : '(no memories yet)')
-  const cliPath = path.resolve(rootDir, 'bin', 'pmem.mjs')
-  const lines = [
-    `<project-memory-index project="${escapeXmlAttribute(name)}" path="${escapeXmlAttribute(projectPath)}" notes="${activeCount}">`,
-    body,
-    '',
-    ...promptBlockGuidance(locale, cliPath, projectPath),
-    '</project-memory-index>'
-  ]
-  return lines.join('\n')
+  return core.renderPromptBlock({
+    name,
+    projectPath,
+    cliPath: path.resolve(rootDir, 'bin', 'pmem.mjs'),
+    language: locale,
+    notes: listTopicMetas(projectId, rootDir),
+    maxNotes: effectiveMaxNotesForProject(projectId, rootDir),
+    nowMs: Date.now(),
+    maxLines: 200,
+    maxChars: 25000
+  })
 }

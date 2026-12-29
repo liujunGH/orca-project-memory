@@ -3,7 +3,9 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import * as crypto from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import * as core from '../scripts/pmem-core.mjs'
 import {
   MAX_GLOBAL_RUNS,
   MemoryError,
@@ -17,6 +19,7 @@ import {
   containsSecret,
   defaultConfig,
   deleteNote,
+  deleteNotesBatch,
   effectiveMaxNotesForProject,
   ensureProject,
   filterNotRejected,
@@ -46,15 +49,20 @@ import {
   projectExists,
   projectIdFor,
   purgeExpiredTrash,
+  purgeTrashBatch,
   purgeTrashItem,
   readIndex,
   rebuildIndex,
   removeRejected,
   resolveRoot,
+  restoreTrashBatch,
   restoreTrashNote,
   rollbackToCommit,
+  readNoteBySlug,
+  renderProjectIndex,
   saveConfig,
   saveConsolidateJob,
+  searchProjectNotes,
   saveGlobalRuns,
   saveNote,
   saveProjectMeta,
@@ -2769,4 +2777,600 @@ testWithTemp('consolidation jobs persist per project and can be cleared', (base)
   assert.equal(loadConsolidateJob('missing-12345678', root), null)
   clearConsolidateJob('demo-12345678', root)
   assert.equal(loadConsolidateJob('demo-12345678', root), null)
+})
+
+// ---------------------------------------------------------------------------
+// Shared core integration: CLI parity, lenient search/read, live index
+// ---------------------------------------------------------------------------
+
+const cliScriptPath = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'scripts',
+  'pmem.mjs'
+)
+
+function runCli(root: string, args: string[]): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(process.execPath, [cliScriptPath, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, ORCA_PROJECT_MEMORY_HOME: root },
+    timeout: 30000,
+    windowsHide: true
+  })
+  return {
+    status: result.status,
+    stdout: typeof result.stdout === 'string' ? result.stdout : '',
+    stderr: typeof result.stderr === 'string' ? result.stderr : ''
+  }
+}
+
+function writeRawTopic(projectDir: string, slug: string, content: string): void {
+  const topicsDir = path.join(projectDir, 'topics')
+  fs.mkdirSync(topicsDir, { recursive: true })
+  fs.writeFileSync(path.join(topicsDir, `${slug}.md`), content)
+}
+
+function topicMarkdown(
+  slug: string,
+  opts: {
+    title?: string
+    category?: string
+    description?: string
+    updated?: string
+    expiresAt?: string
+    why?: string
+    how?: string
+    history?: { updated: string; why: string; how: string }[]
+  } = {}
+): string {
+  const fm = [
+    '---',
+    `id: "note_${slug.slice(0, 12).padEnd(12, '0')}"`,
+    `title: ${JSON.stringify(opts.title ?? slug)}`,
+    `category: ${JSON.stringify(opts.category ?? 'reference')}`,
+    `description: ${JSON.stringify(opts.description ?? `Description ${slug}`)}`,
+    `updated: ${JSON.stringify(opts.updated ?? '2026-01-01T00:00:00.000Z')}`
+  ]
+  if (opts.expiresAt) fm.push(`expiresAt: ${JSON.stringify(opts.expiresAt)}`)
+  fm.push('source: "manual"', '---', '')
+  let out = `${fm.join('\n')}\n\n# ${opts.title ?? slug}\n\n[Current Memory]\nWhy:\n${opts.why ?? `Why ${slug}`}\n\nHow to apply:\n${opts.how ?? `How ${slug}`}\n`
+  if (opts.history && opts.history.length > 0) {
+    out += '\n[Memory History]\n'
+    out += opts.history.map((h) => `### ${h.updated}\nWhy:\n${h.why}\n\nHow to apply:\n${h.how}`).join('\n\n')
+    out += '\n'
+  }
+  return out
+}
+
+testWithTemp('buildPromptBlock matches CLI prompt-block byte-for-byte and uses lenient meta', (base) => {
+  const { root, repo, id, projectDir } = makeProject(base, { repoName: 'parity-repo', name: 'Parity Demo' })
+  saveProjectMeta(id, { name: 'R&D <"Tools">' }, { root })
+  saveNote(id, baseNote({ title: 'Alpha rule', category: 'reference', description: 'Alpha desc' }), {
+    root,
+    now: new Date('2026-01-01T00:00:00.000Z'),
+    commit: false
+  })
+  saveNote(id, baseNote({ title: 'Beta rule', category: 'convention', description: 'Beta desc' }), {
+    root,
+    now: new Date('2026-01-02T00:00:00.000Z'),
+    commit: false
+  })
+  saveNote(
+    id,
+    baseNote({
+      title: 'Future temp',
+      category: 'temp',
+      description: 'Future temp desc',
+      expiresAt: '2999-01-01T00:00:00.000Z'
+    }),
+    { root, now: new Date('2026-01-03T00:00:00.000Z'), commit: false }
+  )
+  saveNote(
+    id,
+    baseNote({
+      title: 'Expired temp',
+      category: 'temp',
+      description: 'Expired temp desc',
+      expiresAt: '2020-01-01T00:00:00.000Z'
+    }),
+    { root, now: new Date('2026-01-04T00:00:00.000Z'), commit: false }
+  )
+  // Lenient-only note: strict listNotes drops it, CLI meta + prompt-block include it.
+  writeRawTopic(
+    projectDir,
+    'lenient-broken',
+    '---\ntitle: "Lenient Broken"\ndescription: "Only lenient parsers see this"\nupdated: "2026-01-05T00:00:00.000Z"\n---\n\n# Lenient Broken\n\nPlain prose without markers.\n'
+  )
+
+  const strictSlugs = listNotes(id, root).map((note) => note.slug)
+  assert.equal(strictSlugs.includes('lenient-broken'), false)
+  assert.equal(strictSlugs.includes('expired-temp'), true)
+
+  for (const language of ['en', 'zh-CN']) {
+    const storeBlock = buildPromptBlock(id, root, { language, env: {} })
+    const cli = runCli(root, ['prompt-block', '--project', repo, '--root', root, '--lang', language])
+    assert.equal(cli.status, 0, cli.stderr)
+    assert.equal(cli.stdout, `${storeBlock}\n`, `${language} prompt block must match CLI bytes`)
+    assert.ok(storeBlock.includes('`lenient-broken`'))
+    assert.ok(storeBlock.includes('`future-temp`'))
+    assert.equal(storeBlock.includes('Expired temp'), false)
+    assert.equal(storeBlock.includes('expired-temp'), false)
+    assert.match(storeBlock.split('\n')[0], /notes="4"/)
+  }
+
+  // The block is rendered live from topics, never from the persisted (or corrupted) MEMORY.md.
+  const before = buildPromptBlock(id, root, { language: 'en', env: {} })
+  fs.writeFileSync(path.join(projectDir, 'MEMORY.md'), 'GARBAGE INDEX')
+  const afterGarbage = buildPromptBlock(id, root, { language: 'en', env: {} })
+  assert.equal(afterGarbage, before)
+  writeRawTopic(
+    projectDir,
+    'external-edit',
+    topicMarkdown('external-edit', { title: 'External Edit', description: 'Written outside store' })
+  )
+  const afterExternal = buildPromptBlock(id, root, { language: 'en', env: {} })
+  assert.ok(afterExternal.includes('External Edit'))
+  assert.equal(afterExternal.includes('GARBAGE INDEX'), false)
+  const cliAfter = runCli(root, ['prompt-block', '--project', repo, '--root', root, '--lang', 'en'])
+  assert.equal(cliAfter.status, 0, cliAfter.stderr)
+  assert.equal(cliAfter.stdout, `${afterExternal}\n`)
+
+  // renderProjectIndex / rebuildIndex follow the same lenient active-only rules.
+  const liveIndex = renderProjectIndex(id, root)
+  assert.ok(liveIndex.includes('`lenient-broken`'))
+  assert.ok(liveIndex.includes('`external-edit`'))
+  assert.equal(liveIndex.includes('expired-temp'), false)
+  const rebuilt = rebuildIndex(id, { root, now: new Date('2026-06-01T00:00:00.000Z'), commit: false })
+  assert.equal(rebuilt, liveIndex)
+  const cliIndex = runCli(root, ['index', '--project', repo, '--root', root])
+  assert.equal(cliIndex.status, 0, cliIndex.stderr)
+  assert.equal(cliIndex.stdout, rebuilt)
+})
+
+testWithTemp('searchProjectNotes matches CLI search across history/expired/category/limit options', (base) => {
+  const { root, repo, id, projectDir } = makeProject(base, { repoName: 'search-parity', name: 'Search Parity' })
+  writeRawTopic(
+    projectDir,
+    'ledger-rollover',
+    topicMarkdown('ledger-rollover', {
+      title: 'Ledger rollover',
+      description: 'Rollover behavior notes',
+      updated: '2026-01-01T00:00:00.000Z',
+      why: 'Modern rollover guard applies',
+      how: 'New rollover steps',
+      history: [
+        { updated: '2025-12-01T00:00:00.000Z', why: 'Legacy quasar guard', how: 'Old steps' }
+      ]
+    })
+  )
+  writeRawTopic(
+    projectDir,
+    'settlement-timer',
+    topicMarkdown('settlement-timer', {
+      title: 'Settlement timer',
+      description: 'Settlement behavior notes',
+      updated: '2026-01-02T00:00:00.000Z',
+      why: 'Quasar current settlement rule',
+      how: 'Current settlement steps',
+      history: [
+        { updated: '2025-12-02T00:00:00.000Z', why: 'Quasar legacy settlement', how: 'Old settlement' }
+      ]
+    })
+  )
+  writeRawTopic(
+    projectDir,
+    'payout-scheduler',
+    topicMarkdown('payout-scheduler', {
+      title: 'Payout scheduler',
+      description: 'Payout behavior notes',
+      updated: '2026-01-03T00:00:00.000Z',
+      why: 'Quasar payout rule is current',
+      how: 'Payout steps',
+      history: [
+        { updated: '2025-12-03T00:00:00.000Z', why: 'Initial payout rule', how: 'Initial payout steps' }
+      ]
+    })
+  )
+  writeRawTopic(
+    projectDir,
+    'expired-temp',
+    topicMarkdown('expired-temp', {
+      title: 'Expired temp quasar',
+      category: 'temp',
+      description: 'quasar temp hidden',
+      updated: '2026-01-04T00:00:00.000Z',
+      expiresAt: '2020-01-01T00:00:00.000Z',
+      why: 'quasar temp why',
+      how: 'quasar temp how'
+    })
+  )
+  writeRawTopic(
+    projectDir,
+    'future-temp',
+    topicMarkdown('future-temp', {
+      title: 'Future temp quasar',
+      category: 'temp',
+      description: 'quasar temp future',
+      updated: '2026-01-05T00:00:00.000Z',
+      expiresAt: '2999-01-01T00:00:00.000Z',
+      why: 'quasar temp future why',
+      how: 'quasar temp future how'
+    })
+  )
+  writeRawTopic(
+    projectDir,
+    'lenient-broken',
+    '---\ntitle: "Broken wobble"\ndescription: "quasar wording from lenient note"\nupdated: "2026-01-06T00:00:00.000Z"\n---\n\n# Broken wobble\n\nplain prose quasar wobble\n'
+  )
+
+  const cases: Array<{
+    query: string
+    includeHistory?: boolean
+    includeExpired?: boolean
+    category?: 'all' | 'reference' | 'convention' | 'temp'
+    limit?: number
+    expectedHidden?: number
+  }> = [
+    { query: 'quasar', expectedHidden: 1 },
+    { query: 'quasar', includeHistory: true, expectedHidden: 1 },
+    { query: 'quasar', includeExpired: true },
+    { query: 'quasar', includeHistory: true, includeExpired: true },
+    { query: 'quasar', category: 'temp' },
+    { query: 'quasar', category: 'temp', includeExpired: true },
+    { query: 'quasar', category: 'reference' },
+    { query: 'quasar wobble', includeHistory: true },
+    { query: 'history', includeHistory: true },
+    { query: 'wobble' },
+    { query: 'zzz-nothing' },
+    { query: 'quasar', limit: 1 }
+  ]
+
+  for (const item of cases) {
+    const cliArgs = ['search', '--project', repo, '--root', root, '--query', item.query, '--json', '--limit', String(item.limit ?? 500)]
+    if (item.includeHistory) cliArgs.push('--include-history')
+    if (item.includeExpired) cliArgs.push('--include-expired')
+    if (item.category) cliArgs.push('--category', item.category)
+    const cli = runCli(root, cliArgs)
+    assert.equal(cli.status, 0, cli.stderr)
+    const cliResults = JSON.parse(cli.stdout) as Array<Record<string, unknown>>
+    const storeResult = searchProjectNotes(id, root, {
+      query: item.query,
+      limit: item.limit ?? 500,
+      includeHistory: item.includeHistory === true,
+      includeExpired: item.includeExpired === true,
+      category: item.category ?? 'all'
+    })
+    assert.equal(storeResult.items.length, cliResults.length, JSON.stringify(item))
+    for (let i = 0; i < cliResults.length; i++) {
+      const cliItem = cliResults[i]
+      const storeItem = storeResult.items[i] as unknown as Record<string, unknown>
+      assert.equal(storeItem.slug, cliItem.slug)
+      assert.equal(storeItem.title, cliItem.title)
+      assert.equal(storeItem.category, cliItem.category)
+      assert.equal(storeItem.score, cliItem.score)
+      assert.equal(storeItem.snippet, cliItem.snippet)
+      assert.equal(storeItem.expiresAt, cliItem.expiresAt)
+      assert.equal(storeItem.matchedIn, cliItem.matchedIn)
+      assert.equal(typeof storeItem.updated, 'string')
+      if (!item.includeHistory) assert.equal('matchedIn' in storeItem, false)
+    }
+    if (item.limit === undefined) assert.equal(storeResult.total, storeResult.items.length)
+    if (item.expectedHidden !== undefined) {
+      assert.equal(storeResult.expiredHidden, item.expectedHidden, JSON.stringify(item))
+    }
+  }
+
+  // [Memory History] marker-only hits are classified as history hits through the same core.
+  const markerHits = searchProjectNotes(id, root, { query: 'history', limit: 500, includeHistory: true })
+  const markerBySlug = new Map(markerHits.items.map((item) => [item.slug, item]))
+  assert.equal(markerBySlug.get('ledger-rollover')?.matchedIn, 'history')
+  assert.match(markerBySlug.get('ledger-rollover')?.snippet ?? '', /history/i)
+  assert.equal(markerBySlug.get('settlement-timer')?.matchedIn, 'history')
+  assert.equal(markerBySlug.get('expired-temp'), undefined)
+
+  // Limit truncation preserves total and expiredHidden from the full scan.
+  const limited = searchProjectNotes(id, root, { query: 'quasar', limit: 1, includeHistory: true })
+  assert.equal(limited.items.length, 1)
+  assert.ok(limited.total > 1)
+  assert.equal(limited.expiredHidden, 1)
+
+  // Malformed lenient note is searchable even though strict listNotes omits it.
+  assert.equal(listNotes(id, root).some((note) => note.slug === 'lenient-broken'), false)
+  const wobble = searchProjectNotes(id, root, { query: 'wobble' })
+  assert.deepEqual(wobble.items.map((item) => item.slug), ['lenient-broken'])
+})
+
+testWithTemp('readNoteBySlug parses leniently, reports expiry and rejects unsafe slugs', (base) => {
+  const { root, id, projectDir } = makeProject(base, { repoName: 'read-lenient', name: 'Read Lenient' })
+  writeRawTopic(
+    projectDir,
+    'broken-note',
+    '---\ntitle: "Broken One"\ndescription: "Lenient read"\nupdated: "2026-01-01T00:00:00.000Z"\n---\n\n# Broken One\n\n[Current Memory]\nWhy:\nOnly why present\n'
+  )
+  const broken = readNoteBySlug(id, 'broken-note', root)
+  assert.equal(broken.slug, 'broken-note')
+  assert.equal(broken.title, 'Broken One')
+  assert.equal(broken.category, 'reference')
+  assert.equal(broken.description, 'Lenient read')
+  assert.equal(broken.updated, '2026-01-01T00:00:00.000Z')
+  assert.equal(broken.expiresAt, null)
+  assert.equal(broken.why, 'Only why present')
+  assert.equal(broken.how, '')
+  assert.equal(broken.expired, false)
+  assert.equal(broken.content, fs.readFileSync(path.join(projectDir, 'topics', 'broken-note.md'), 'utf8'))
+
+  saveNote(
+    id,
+    baseNote({
+      title: 'Expired readable temp',
+      category: 'temp',
+      description: 'expired',
+      expiresAt: '2020-01-01T00:00:00.000Z'
+    }),
+    { root, commit: false }
+  )
+  const expired = readNoteBySlug(id, 'expired-readable-temp', root)
+  assert.equal(expired.expired, true)
+  assert.equal(expired.expiresAt, '2020-01-01T00:00:00.000Z')
+
+  expectMemoryError(() => readNoteBySlug(id, '../escape', root), 'INVALID_SLUG')
+  expectMemoryError(() => readNoteBySlug(id, 'UPPER', root), 'INVALID_SLUG')
+  expectMemoryError(() => readNoteBySlug(id, 'does-not-exist', root), 'NOTE_NOT_FOUND')
+  expectMemoryError(() => readNoteBySlug('missing-12345678', 'broken-note', root), 'NOTE_NOT_FOUND')
+})
+
+testWithTemp('store buildNoteFile output matches core renderTopic for standard notes', (base) => {
+  const { root, id } = makeProject(base)
+  const saved = saveNote(
+    id,
+    baseNote({
+      title: 'Format parity',
+      category: 'convention',
+      description: 'Same rendered bytes',
+      why: 'Why line1\nline2',
+      how: 'How line1\nline2'
+    }),
+    { root, now: new Date('2026-01-01T00:00:00.000Z'), commit: false }
+  )
+  const rendered = core.renderTopic({
+    id: saved.note.id,
+    title: saved.note.title,
+    category: saved.note.category,
+    description: saved.note.description,
+    updated: saved.note.updated,
+    expiresAt: saved.note.expiresAt,
+    source: saved.note.source,
+    why: saved.note.why,
+    how: saved.note.how,
+    history: []
+  })
+  assert.equal(saved.note.content, rendered)
+  assert.equal(saved.note.content, buildNoteFile(saved.note))
+})
+
+testWithTemp('readNoteBySlug rejects symlinks and directories like search does', (base) => {
+  const { root, id, projectDir } = makeProject(base, { repoName: 'symlink-reject', name: 'Symlink Reject' })
+  writeRawTopic(
+    projectDir,
+    'normal-note',
+    topicMarkdown('normal-note', { title: 'Normal Note', description: 'Normal symlinkterm body' })
+  )
+  const outsidePath = path.join(base, 'outside-topic.md')
+  fs.writeFileSync(
+    outsidePath,
+    topicMarkdown('outside', { title: 'Outside Symlink', description: 'Outside symlinkterm secret' })
+  )
+  const topicsDir = path.join(projectDir, 'topics')
+  fs.symlinkSync(outsidePath, path.join(topicsDir, 'sym.md'))
+  fs.mkdirSync(path.join(topicsDir, 'dir-note.md'))
+
+  const found = searchProjectNotes(id, root, { query: 'symlinkterm' })
+  assert.deepEqual(found.items.map((item) => item.slug), ['normal-note'])
+  expectMemoryError(() => readNoteBySlug(id, 'sym', root), 'NOTE_NOT_FOUND')
+  expectMemoryError(() => readNoteBySlug(id, 'dir-note', root), 'NOTE_NOT_FOUND')
+  const normal = readNoteBySlug(id, 'normal-note', root)
+  assert.equal(normal.title, 'Normal Note')
+  assert.equal(normal.expired, false)
+})
+
+testWithTemp('deleteNote deferIndex and restoreTrashNote commit:false preserve opt-in skipping only', (base) => {
+  const { root, id } = makeProject(base)
+  const t0 = new Date('2026-12-30T00:00:00.000Z')
+  const t1 = new Date('2026-12-30T00:10:00.000Z')
+  const t2 = new Date('2026-12-30T00:20:00.000Z')
+  saveNote(id, baseNote({ slug: 'defer-note', title: 'Defer Note' }), { root, now: t0, commit: true })
+  assert.ok(readIndex(id, root).includes('`defer-note`'))
+
+  const deleted = deleteNote(id, 'defer-note', {
+    root,
+    now: t1,
+    commit: false,
+    deferIndex: true
+  })
+  assert.equal(getNote(id, 'defer-note', root), null)
+  assert.ok(readIndex(id, root).includes('`defer-note`'), 'deferIndex must skip index rebuild')
+  assert.equal(listTrash(id, root, t1).length, 1)
+
+  rebuildIndex(id, { root, now: t1, commit: false })
+  assert.equal(readIndex(id, root).includes('`defer-note`'), false)
+  const restored = restoreTrashNote(id, deleted.trash.trashId, root, t2, { commit: false })
+  assert.equal(restored.note.slug, 'defer-note')
+  assert.equal(restored.commit, null)
+  assert.equal(getNote(id, 'defer-note', root)?.title, 'Defer Note')
+  assert.equal(readIndex(id, root).includes('`defer-note`'), false, 'commit:false must skip index rebuild')
+  assert.equal(listTrash(id, root, t2).length, 0)
+  rebuildIndex(id, { root, now: t2, commit: false })
+  assert.ok(readIndex(id, root).includes('`defer-note`'))
+})
+
+testWithTemp('deleteNotesBatch deletes existing slugs, reports missing and commits once', (base) => {
+  const { root, id } = makeProject(base, { repoName: 'batch-delete', name: 'Batch Delete' })
+  const t0 = new Date('2026-12-30T00:00:00.000Z')
+  const t1 = new Date('2026-12-30T01:00:00.000Z')
+  saveNote(id, baseNote({ slug: 'batch-a', title: 'Batch A' }), { root, now: t0, commit: true })
+  saveNote(id, baseNote({ slug: 'batch-b', title: 'Batch B' }), { root, now: t0, commit: true })
+  saveNote(id, baseNote({ slug: 'batch-c', title: 'Batch C' }), { root, now: t0, commit: true })
+  const historyBefore = getHistory(id, 50, root).length
+
+  const result = deleteNotesBatch(id, ['batch-a', 'batch-b', 'batch-a', 'missing-one'], {
+    root,
+    now: t1
+  })
+  assert.equal(result.requested, 3)
+  assert.equal(result.deletedCount, 2)
+  assert.deepEqual(result.missingSlugs, ['missing-one'])
+  assert.match(result.commit ?? '', /^[0-9a-f]{40}$/)
+  assert.deepEqual(
+    listNotes(id, root).map((note) => note.slug),
+    ['batch-c']
+  )
+  const trash = listTrash(id, root, t1)
+  assert.deepEqual(trash.map((entry) => entry.slug).sort(), ['batch-a', 'batch-b'])
+  assert.equal(getHistory(id, 50, root).length, historyBefore + 1)
+  assert.equal(
+    execFileSync('git', ['log', '-1', '--format=%s'], { cwd: getProjectDir(id, root), encoding: 'utf8' }).trim(),
+    'mem: delete 2 notes'
+  )
+  const index = readIndex(id, root)
+  assert.ok(index.includes('`batch-c`'))
+  assert.equal(index.includes('`batch-a`'), false)
+
+  const historyAfterFirst = getHistory(id, 50, root).length
+  const indexAfterFirst = readIndex(id, root)
+  const allMissing = deleteNotesBatch(id, ['missing-x', 'missing-y'], { root, now: t1 })
+  assert.equal(allMissing.requested, 2)
+  assert.equal(allMissing.deletedCount, 0)
+  assert.deepEqual(allMissing.missingSlugs, ['missing-x', 'missing-y'])
+  assert.equal(allMissing.commit, null)
+  assert.equal(getHistory(id, 50, root).length, historyAfterFirst)
+  assert.equal(readIndex(id, root), indexAfterFirst)
+
+  // reject: true records rejected fingerprints for each deleted note.
+  const rejectedBatch = deleteNotesBatch(id, ['batch-c'], { root, now: t1, reject: true })
+  assert.equal(rejectedBatch.deletedCount, 1)
+  const rejectedTitles = getRejected(id, root).map((entry) => entry.title)
+  assert.ok(rejectedTitles.includes('Batch C'))
+  assert.equal(listTrash(id, root, t1).some((entry) => entry.slug === 'batch-c' && entry.reason === 'rejected'), true)
+})
+
+testWithTemp('restoreTrashBatch restores valid ids, resolves conflicts and skips failed entries with one commit', (base) => {
+  const { root, id } = makeProject(base, { repoName: 'batch-restore', name: 'Batch Restore' })
+  const t0 = new Date('2026-12-30T00:00:00.000Z')
+  const deleteAt = new Date('2026-12-30T01:00:00.000Z')
+  const restoreAt = new Date('2026-12-30T02:00:00.000Z')
+  saveNote(id, baseNote({ slug: 'restore-a', title: 'Restore A' }), { root, now: t0, commit: true })
+  saveNote(id, baseNote({ slug: 'restore-b', title: 'Restore B' }), { root, now: t0, commit: true })
+  saveNote(id, baseNote({ slug: 'conflict-note', title: 'Conflict Old' }), { root, now: t0, commit: true })
+  saveNote(id, baseNote({ slug: 'expired-trash-note', title: 'Expired Trash' }), { root, now: t0, commit: true })
+
+  const deletedA = deleteNotesBatch(id, ['restore-a'], { root, now: deleteAt, reject: true })
+  const deletedB = deleteNotesBatch(id, ['restore-b'], { root, now: deleteAt })
+  const deletedConflict = deleteNotesBatch(id, ['conflict-note'], { root, now: deleteAt })
+  assert.equal(deletedA.deletedCount, 1)
+  assert.equal(deletedB.deletedCount, 1)
+  assert.equal(deletedConflict.deletedCount, 1)
+  saveNote(id, baseNote({ slug: 'conflict-note', title: 'Conflict Replacement' }), {
+    root,
+    now: deleteAt,
+    commit: true
+  })
+  const expiredDeleted = deleteNote(id, 'expired-trash-note', {
+    root,
+    now: new Date('2020-01-01T00:00:00.000Z'),
+    commit: false
+  })
+  assert.equal(getRejected(id, root).some((entry) => entry.title === 'Restore A'), true)
+
+  const trash = listTrash(id, root, restoreAt)
+  const bySlug = new Map(trash.map((entry) => [entry.slug, entry.trashId]))
+  const historyBefore = getHistory(id, 50, root).length
+  const result = restoreTrashBatch(
+    id,
+    [
+      bySlug.get('restore-a')!,
+      bySlug.get('restore-b')!,
+      bySlug.get('conflict-note')!,
+      bySlug.get('restore-a')!,
+      'missing-trash-id',
+      expiredDeleted.trash.trashId
+    ],
+    { root, now: restoreAt }
+  )
+  assert.equal(result.requested, 5)
+  assert.equal(result.restoredCount, 3)
+  assert.equal(result.failedCount, 2)
+  assert.deepEqual(result.restoredSlugs.slice().sort(), ['conflict-note-2', 'restore-a', 'restore-b'])
+  assert.match(result.commit ?? '', /^[0-9a-f]{40}$/)
+  assert.equal(getHistory(id, 50, root).length, historyBefore + 1)
+  assert.equal(
+    execFileSync('git', ['log', '-1', '--format=%s'], { cwd: getProjectDir(id, root), encoding: 'utf8' }).trim(),
+    'restore: 3 memories'
+  )
+  assert.equal(getNote(id, 'restore-a', root)?.title, 'Restore A')
+  assert.equal(getNote(id, 'restore-b', root)?.title, 'Restore B')
+  assert.equal(getNote(id, 'conflict-note', root)?.title, 'Conflict Replacement')
+  assert.equal(getNote(id, 'conflict-note-2', root)?.title, 'Conflict Old')
+  assert.equal(getNote(id, 'expired-trash-note', root), null)
+  assert.equal(getRejected(id, root).some((entry) => entry.title === 'Restore A'), false)
+  assert.equal(listTrash(id, root, restoreAt).length, 0)
+  const index = readIndex(id, root)
+  assert.ok(index.includes('`restore-a`'))
+  assert.ok(index.includes('`conflict-note-2`'))
+
+  const historyAfterRestore = getHistory(id, 50, root).length
+  const none = restoreTrashBatch(id, ['missing-only'], { root, now: restoreAt })
+  assert.deepEqual(none, {
+    requested: 1,
+    restoredCount: 0,
+    failedCount: 1,
+    restoredSlugs: [],
+    commit: null
+  })
+  assert.equal(getHistory(id, 50, root).length, historyAfterRestore)
+})
+
+testWithTemp('purgeTrashBatch purges selected ids, clear-all removes expired leftovers and never commits', (base) => {
+  const { root, id, projectDir } = makeProject(base, { repoName: 'batch-purge', name: 'Batch Purge' })
+  const t0 = new Date('2026-12-30T00:00:00.000Z')
+  const deleteAt = new Date('2026-12-30T01:00:00.000Z')
+  saveNote(id, baseNote({ slug: 'purge-a', title: 'Purge A' }), { root, now: t0, commit: false })
+  saveNote(id, baseNote({ slug: 'purge-b', title: 'Purge B' }), { root, now: t0, commit: false })
+  saveNote(id, baseNote({ slug: 'purge-c', title: 'Purge C' }), { root, now: t0, commit: false })
+  saveNote(id, baseNote({ slug: 'live-note', title: 'Live Note' }), { root, now: t0, commit: false })
+  saveNote(id, baseNote({ slug: 'purge-expired', title: 'Purge Expired' }), { root, now: t0, commit: false })
+  deleteNotesBatch(id, ['purge-a', 'purge-b', 'purge-c'], { root, now: deleteAt })
+  const expiredDeleted = deleteNote(id, 'purge-expired', {
+    root,
+    now: new Date('2020-01-01T00:00:00.000Z'),
+    commit: false
+  })
+  const expiredId = expiredDeleted.trash.trashId
+  const trashDir = path.join(projectDir, 'trash')
+  assert.equal(fs.existsSync(path.join(trashDir, `${expiredId}.json`)), true)
+
+  const bySlug = new Map(
+    listTrash(id, root, deleteAt).map((entry) => [entry.slug, entry.trashId])
+  )
+  const idA = bySlug.get('purge-a')!
+  const selected = purgeTrashBatch(id, [idA, 'missing-trash-id', idA], { root })
+  assert.deepEqual(selected, { requested: 2, removedCount: 1 })
+  assert.equal(listTrash(id, root, deleteAt).length, 2)
+  assert.equal(listNotes(id, root).some((note) => note.slug === 'live-note'), true)
+  expectMemoryError(() => purgeTrashBatch(id, ['../escape'], { root }), 'INVALID_INPUT')
+
+  const cleared = purgeTrashBatch(id, [], { root, all: true })
+  assert.equal(cleared.requested, 3)
+  assert.equal(cleared.removedCount, 3)
+  assert.equal(listTrash(id, root, deleteAt).length, 0)
+  assert.equal(fs.existsSync(path.join(trashDir, `${expiredId}.json`)), false)
+  assert.equal(
+    fs.readdirSync(trashDir).filter((name) => name.endsWith('.json') || name.endsWith('.md')).length,
+    0
+  )
+  assert.equal(listNotes(id, root).some((note) => note.slug === 'live-note'), true)
+
+  const again = purgeTrashBatch(id, ['missing-after-clear'], { root })
+  assert.deepEqual(again, { requested: 1, removedCount: 0 })
+  const emptyClear = purgeTrashBatch(id, [], { root, all: true })
+  assert.deepEqual(emptyClear, { requested: 0, removedCount: 0 })
 })

@@ -8,6 +8,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import * as core from './pmem-core.mjs'
 
 const scriptPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pmem.mjs')
 
@@ -1535,4 +1536,1043 @@ test('project auto-detection from cwd matches nested paths, worktrees and longes
   assertFail(missing)
   assert.match(missing.stderr, /missing required option --project/)
   assert.match(missing.stderr, /no stored project matches current directory/)
+})
+
+
+function makeTopicMarkdown(slug, opts = {}) {
+  const fm = [
+    '---',
+    `id: ${JSON.stringify(opts.id ?? `note_${slug.slice(0, 12).padEnd(12, '0')}`)}`,
+    `title: ${JSON.stringify(opts.title ?? slug)}`,
+    `category: ${JSON.stringify(opts.category ?? 'reference')}`,
+    `description: ${JSON.stringify(opts.description ?? `Description for ${slug}`)}`,
+    `updated: ${JSON.stringify(opts.updated ?? '2026-01-01T00:00:00.000Z')}`
+  ]
+  if (opts.expiresAt) fm.push(`expiresAt: ${JSON.stringify(opts.expiresAt)}`)
+  fm.push(`source: ${JSON.stringify(opts.source ?? 'manual')}`, '---', '')
+  let out = `${fm.join('\n')}\n\n# ${opts.title ?? slug}\n\n[Current Memory]\nWhy:\n${opts.why ?? `Why ${slug}`}\n\nHow to apply:\n${opts.how ?? `How ${slug}`}\n`
+  if (Array.isArray(opts.history) && opts.history.length > 0) {
+    out += '\n[Memory History]\n'
+    out += opts.history
+      .map((h) => `### ${h.updated}\nWhy:\n${h.why}\n\nHow to apply:\n${h.how}`)
+      .join('\n\n')
+    out += '\n'
+  }
+  return out
+}
+
+function writeTopicFile(dir, slug, opts = {}) {
+  const topicsDir = path.join(dir, 'topics')
+  fs.mkdirSync(topicsDir, { recursive: true })
+  fs.writeFileSync(path.join(topicsDir, `${slug}.md`), makeTopicMarkdown(slug, opts))
+}
+
+function expectedIndexFromDisk(dir, nowMs = Date.now()) {
+  const topicsDir = path.join(dir, 'topics')
+  let entries = []
+  try {
+    entries = fs.readdirSync(topicsDir, { withFileTypes: true })
+  } catch {
+    return core.renderIndex([], 0)
+  }
+  const metas = []
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+    const slug = entry.name.slice(0, -3)
+    if (!core.SLUG_RE.test(slug)) continue
+    const raw = fs.readFileSync(path.join(topicsDir, entry.name), 'utf8')
+    metas.push(core.parseTopicMeta(raw, slug))
+  }
+  return core.renderActiveIndex(metas, 0, nowMs)
+}
+
+function findExecutable(name) {
+  const pathValue = process.env.PATH || ''
+  for (const dir of pathValue.split(path.delimiter)) {
+    if (!dir) continue
+    const candidate = path.join(dir, name)
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        fs.accessSync(candidate, fs.constants.X_OK)
+        return candidate
+      }
+    } catch {}
+  }
+  return null
+}
+
+test('search excludes [Memory History] by default and reports matchedIn with --include-history', (t) => {
+  const env = createEnv(t)
+  const baseOpts = { category: 'reference', description: 'Rollover behavior notes' }
+  assertOk(
+    saveNote(env, env.project, {
+      ...baseOpts,
+      title: 'Ledger rollover',
+      slug: 'ledger-rollover',
+      why: 'Legacy quasar guard applies during rollover',
+      how: 'Old rollover steps'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      ...baseOpts,
+      title: 'Ledger rollover',
+      slug: 'ledger-rollover',
+      why: 'Modern rollover guard applies',
+      how: 'New rollover steps'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      ...baseOpts,
+      title: 'Payout scheduler',
+      slug: 'payout-scheduler',
+      why: 'Initial payout rule',
+      how: 'Initial payout steps'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      ...baseOpts,
+      title: 'Payout scheduler',
+      slug: 'payout-scheduler',
+      why: 'Quasar payout rule is current',
+      how: 'Current payout steps'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      ...baseOpts,
+      title: 'Settlement timer',
+      slug: 'settlement-timer',
+      why: 'Quasar legacy settlement rule',
+      how: 'Legacy settlement steps'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      ...baseOpts,
+      title: 'Settlement timer',
+      slug: 'settlement-timer',
+      why: 'Quasar current settlement rule',
+      how: 'Current settlement steps'
+    })
+  )
+
+  const def = env.run(['search', '--project', env.project, '--query', 'quasar', '--json'])
+  assertOk(def)
+  const defResults = JSON.parse(def.stdout)
+  assert.deepEqual(defResults.map((r) => r.slug).sort(), ['payout-scheduler', 'settlement-timer'])
+  for (const item of defResults) {
+    assert.deepEqual(Object.keys(item).sort(), [
+      'category',
+      'expiresAt',
+      'score',
+      'slug',
+      'snippet',
+      'title'
+    ])
+  }
+  assert.equal(defResults.some((r) => r.slug === 'ledger-rollover'), false)
+  assert.match(defResults.find((r) => r.slug === 'settlement-timer').snippet, /current settlement/i)
+
+  const hist = env.run([
+    'search',
+    '--project',
+    env.project,
+    '--query',
+    'quasar',
+    '--include-history',
+    '--json'
+  ])
+  assertOk(hist)
+  const histResults = JSON.parse(hist.stdout)
+  assert.deepEqual(histResults.map((r) => r.slug).sort(), [
+    'ledger-rollover',
+    'payout-scheduler',
+    'settlement-timer'
+  ])
+  for (const item of histResults) {
+    assert.deepEqual(Object.keys(item).sort(), [
+      'category',
+      'expiresAt',
+      'matchedIn',
+      'score',
+      'slug',
+      'snippet',
+      'title'
+    ])
+  }
+  const bySlug = new Map(histResults.map((r) => [r.slug, r]))
+  assert.equal(bySlug.get('ledger-rollover').matchedIn, 'history')
+  assert.equal(bySlug.get('payout-scheduler').matchedIn, 'current')
+  assert.equal(bySlug.get('settlement-timer').matchedIn, 'both')
+  assert.match(bySlug.get('ledger-rollover').snippet, /Legacy quasar guard/)
+  assert.match(bySlug.get('settlement-timer').snippet, /current settlement/i)
+
+  // Text output keeps the legacy shape; --include-history does not change the human format.
+  const human = env.run(['search', '--project', env.project, '--query', 'quasar'])
+  assertOk(human)
+  assert.match(human.stdout, /^Found 2 memories for "quasar"\./)
+  assert.equal(human.stdout.includes('ledger-rollover'), false)
+})
+
+test('expired temp memories are excluded from search, index, prompt-block and save without sweep', (t) => {
+  const env = createEnv(t)
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Active reference rule',
+      category: 'reference',
+      description: 'Visible zephyr reference note',
+      why: 'Zephyr why',
+      how: 'Zephyr how'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Expired temp note',
+      category: 'temp',
+      description: 'Hidden zephyr uniqueterm temp note',
+      why: 'Temp why',
+      how: 'Temp how',
+      expires: '2020-01-01T00:00:00.000Z'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Future temp note',
+      category: 'temp',
+      description: 'Future temp note',
+      why: 'Future why',
+      how: 'Future how',
+      expires: '2999-01-01T00:00:00.000Z'
+    })
+  )
+  const { dir } = storageDir(env.root, env.project)
+  const topicsDir = path.join(dir, 'topics')
+  assert.ok(fs.existsSync(path.join(topicsDir, 'expired-temp-note.md')))
+
+  const savedIndex = fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf8')
+  assert.ok(savedIndex.includes('Active reference rule'))
+  assert.ok(savedIndex.includes('Future temp note'))
+  assert.equal(savedIndex.includes('Expired temp note'), false)
+
+  const idx = env.run(['index', '--project', env.project, '--json'])
+  assertOk(idx)
+  const idxPayload = JSON.parse(idx.stdout)
+  assert.equal(idxPayload.noteCount, 2)
+  assert.equal(idxPayload.index.includes('Expired temp note'), false)
+  assert.ok(idxPayload.index.includes('Future temp note'))
+  assert.equal(idxPayload.index, savedIndex)
+
+  const prompt = env.run(['prompt-block', '--project', env.project, '--lang', 'en'])
+  assertOk(prompt)
+  const bodyLines = prompt.stdout.split('\n')
+  const entryCount = bodyLines.filter((line) => line.startsWith('- **')).length
+  assert.match(prompt.stdout.split('\n')[0], /notes="2"/)
+  assert.equal(entryCount, 2)
+  assert.equal(prompt.stdout.includes('Expired temp note'), false)
+  assert.ok(prompt.stdout.includes('Future temp note'))
+  assert.ok(!prompt.stdout.includes('WARNING:'))
+
+  const defSearch = env.run(['search', '--project', env.project, '--query', 'zephyr', '--json'])
+  assertOk(defSearch)
+  assert.deepEqual(
+    JSON.parse(defSearch.stdout).map((r) => r.slug),
+    ['active-reference-rule']
+  )
+  const defText = env.run(['search', '--project', env.project, '--query', 'zephyr'])
+  assertOk(defText)
+  assert.match(defText.stdout, /^Found 1 memory for "zephyr"\./)
+  assert.ok(
+    defText.stdout.trimEnd().endsWith(
+      'Note: 1 expired temp memories hidden (use --include-expired to include).'
+    ),
+    defText.stdout
+  )
+
+  const onlyExpired = env.run(['search', '--project', env.project, '--query', 'uniqueterm'])
+  assertOk(onlyExpired)
+  assert.match(onlyExpired.stdout, /^Found 0 memories for "uniqueterm"\./)
+  assert.ok(onlyExpired.stdout.includes('Note: 1 expired temp memories hidden'))
+  const onlyExpiredJson = env.run([
+    'search',
+    '--project',
+    env.project,
+    '--query',
+    'uniqueterm',
+    '--json'
+  ])
+  assertOk(onlyExpiredJson)
+  assert.deepEqual(JSON.parse(onlyExpiredJson.stdout), [])
+  const expiredCategoryOnly = env.run([
+    'search',
+    '--project',
+    env.project,
+    '--query',
+    'uniqueterm',
+    '--category',
+    'reference'
+  ])
+  assertOk(expiredCategoryOnly)
+  assert.equal(expiredCategoryOnly.stdout.includes('expired temp memories hidden'), false)
+
+  const withExpired = env.run([
+    'search',
+    '--project',
+    env.project,
+    '--query',
+    'zephyr',
+    '--include-expired',
+    '--json'
+  ])
+  assertOk(withExpired)
+  const withExpiredResults = JSON.parse(withExpired.stdout)
+  assert.deepEqual(withExpiredResults.map((r) => r.slug).sort(), [
+    'active-reference-rule',
+    'expired-temp-note'
+  ])
+
+  // expiredHidden respects --category and is omitted from text output when it is zero.
+  const referenceOnly = env.run([
+    'search',
+    '--project',
+    env.project,
+    '--query',
+    'zephyr',
+    '--category',
+    'reference'
+  ])
+  assertOk(referenceOnly)
+  assert.equal(referenceOnly.stdout.includes('expired temp memories hidden'), false)
+  const futureOnly = env.run([
+    'search',
+    '--project',
+    env.project,
+    '--query',
+    'future',
+    '--category',
+    'temp',
+    '--json'
+  ])
+  assertOk(futureOnly)
+  assert.deepEqual(JSON.parse(futureOnly.stdout).map((r) => r.slug), ['future-temp-note'])
+  const tempOnly = env.run([
+    'search',
+    '--project',
+    env.project,
+    '--query',
+    'uniqueterm',
+    '--category',
+    'temp',
+    '--json'
+  ])
+  assertOk(tempOnly)
+  assert.deepEqual(JSON.parse(tempOnly.stdout), [])
+  assert.match(
+    env.run(['search', '--project', env.project, '--query', 'uniqueterm', '--category', 'temp']).stdout,
+    /Note: 1 expired temp memories hidden/
+  )
+  assertFail(
+    env.run(['search', '--project', env.project, '--query', 'zephyr', '--category', 'bogus'])
+  )
+
+  // A project with only expired temp notes renders the empty placeholder and notes="0".
+  const onlyExpiredProject = path.join(env.base, 'only-expired')
+  fs.mkdirSync(onlyExpiredProject)
+  assertOk(
+    saveNote(env, onlyExpiredProject, {
+      title: 'Lone expired temp',
+      category: 'temp',
+      description: 'Only expired note',
+      why: 'Temp',
+      how: 'Remove',
+      expires: '2020-01-01T00:00:00.000Z'
+    })
+  )
+  const loneDir = storageDir(env.root, onlyExpiredProject).dir
+  assert.equal(
+    fs.readFileSync(path.join(loneDir, 'MEMORY.md'), 'utf8').includes('Lone expired temp'),
+    false
+  )
+  const emptyEn = env.run(['prompt-block', '--project', onlyExpiredProject, '--lang', 'en'])
+  assertOk(emptyEn)
+  assert.match(emptyEn.stdout.split('\n')[0], /notes="0"/)
+  assert.ok(emptyEn.stdout.includes('\n(no memories yet)\n'))
+  assert.equal(emptyEn.stdout.includes('- **'), false)
+  const emptyZh = env.run(['prompt-block', '--project', onlyExpiredProject, '--lang', 'zh-CN'])
+  assertOk(emptyZh)
+  assert.match(emptyZh.stdout.split('\n')[0], /notes="0"/)
+  assert.ok(emptyZh.stdout.includes('\n（暂无记忆）\n'))
+  const loneIdx = env.run(['index', '--project', onlyExpiredProject, '--json'])
+  assertOk(loneIdx)
+  assert.equal(JSON.parse(loneIdx.stdout).noteCount, 0)
+  assert.ok(JSON.parse(loneIdx.stdout).index.includes('_No memories yet._'))
+})
+
+test('prompt-block enforces injection budget with line/char truncation and warnings', (t) => {
+  const env = createEnv(t)
+  // Seed a stored project, then write topics directly to keep the fixture fast.
+  assertOk(saveNote(env, env.project, { title: 'Seed note', category: 'reference' }))
+  const { dir, real } = storageDir(env.root, env.project)
+  for (let i = 0; i < 210; i++) {
+    const slug = `budget-note-${String(i).padStart(3, '0')}`
+    writeTopicFile(dir, slug, {
+      title: `Budget note ${String(i).padStart(3, '0')}`,
+      description: `Budget description ${i}`,
+      updated: `2026-01-01T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`
+    })
+  }
+  // Remove the seed note so only the 210 budget notes remain.
+  fs.unlinkSync(path.join(dir, 'topics', 'seed-note.md'))
+
+  const full = env.run([
+    'prompt-block',
+    '--project',
+    env.project,
+    '--lang',
+    'en',
+    '--max-lines',
+    '0',
+    '--max-chars',
+    '0'
+  ])
+  assertOk(full)
+  assert.equal(full.stdout.includes('WARNING:'), false)
+  assert.match(full.stdout.split('\n')[0], /notes="210"/)
+  assert.equal(full.stdout.split('\n').filter((line) => line.startsWith('- **')).length, 210)
+
+  const clamped = env.run(['prompt-block', '--project', env.project, '--lang', 'en'])
+  assertOk(clamped)
+  const clampedLines = clamped.stdout.split('\n')
+  assert.match(clampedLines[0], /notes="210"/)
+  const warningIdx = clampedLines.findIndex((line) => line.startsWith('> WARNING:'))
+  assert.ok(warningIdx > 0)
+  const bodyBeforeWarning = clampedLines.slice(1, warningIdx - 1)
+  assert.equal(bodyBeforeWarning.length, 200, 'index body must be capped at 200 lines before warning')
+  assert.equal(clampedLines[warningIdx - 1], '')
+  assert.equal(
+    clampedLines[warningIdx],
+    `> WARNING: This index has 210 memories; only the first 197 are loaded due to the prompt budget (13 omitted). Use pmem search --project "${real}" --query "<keywords>" to find the rest.`
+  )
+  const keptEntries = bodyBeforeWarning.filter((line) => line.startsWith('- **'))
+  assert.equal(keptEntries.length, 197)
+  assert.ok(clamped.stdout.includes('## Check before starting'))
+  assert.ok(clamped.stdout.includes('## Record before finishing'))
+  assert.ok(
+    clamped.stdout.includes(
+      '- Never write acceptance reports, /tmp/ scratch todos, transient environment state, or secrets; if nothing qualifies, write nothing.'
+    )
+  )
+  assert.equal(clamped.stdout.endsWith('</project-memory-index>\n'), true)
+  assert.equal(clamped.stdout.trimEnd().split('\n').at(-1), '</project-memory-index>')
+  assert.equal(clamped.stdout.replace(/\n+$/, '').endsWith('</project-memory-index>'), true)
+
+  // Explicit 200/25000 matches the default byte for byte.
+  const explicit = env.run([
+    'prompt-block',
+    '--project',
+    env.project,
+    '--lang',
+    'en',
+    '--max-lines',
+    '200',
+    '--max-chars',
+    '25000'
+  ])
+  assertOk(explicit)
+  assert.equal(explicit.stdout, clamped.stdout)
+
+  const zhClamped = env.run([
+    'prompt-block',
+    '--project',
+    env.project,
+    '--lang',
+    'zh-CN',
+    '--max-lines',
+    '50'
+  ])
+  assertOk(zhClamped)
+  assert.ok(
+    zhClamped.stdout.includes(
+      `> 提示：索引共 210 条，受注入预算限制仅载入前 47 条（其余 163 条未显示）；请用 pmem search --project "${real}" --query "<关键词>" 检索其余记忆。`
+    ),
+    zhClamped.stdout.slice(0, 4000)
+  )
+  assert.ok(zhClamped.stdout.includes('## 收口实时记'))
+
+  assertFail(
+    env.run(['prompt-block', '--project', env.project, '--max-lines', '-1'])
+  )
+  assertFail(
+    env.run(['prompt-block', '--project', env.project, '--max-chars', 'abc'])
+  )
+  assertFail(
+    env.run(['prompt-block', '--project', env.project, '--max-lines', '1.5'])
+  )
+
+  // Character budget: 40 notes with long descriptions, cut at a line boundary.
+  const charProject = path.join(env.base, 'char-budget-project')
+  fs.mkdirSync(charProject)
+  assertOk(saveNote(env, charProject, { title: 'Char seed', category: 'reference' }))
+  const charDir = storageDir(env.root, charProject).dir
+  fs.unlinkSync(path.join(charDir, 'topics', 'char-seed.md'))
+  for (let i = 0; i < 40; i++) {
+    writeTopicFile(charDir, `char-note-${String(i).padStart(2, '0')}`, {
+      title: `Character Budget Note ${i}`,
+      description: `Long description ${'x'.repeat(60)} ${i}`,
+      updated: `2026-01-02T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`
+    })
+  }
+  const charFull = env.run([
+    'prompt-block',
+    '--project',
+    charProject,
+    '--lang',
+    'en',
+    '--max-lines',
+    '0',
+    '--max-chars',
+    '0'
+  ])
+  assertOk(charFull)
+  const charBudget = env.run([
+    'prompt-block',
+    '--project',
+    charProject,
+    '--lang',
+    'en',
+    '--max-chars',
+    '500'
+  ])
+  assertOk(charBudget)
+  const charWarnIdx = charBudget.stdout.split('\n').findIndex((l) => l.startsWith('> WARNING:'))
+  assert.ok(charWarnIdx > 0)
+  const charWarning = charBudget.stdout.split('\n')[charWarnIdx]
+  const match = /only the first (\d+) are loaded due to the prompt budget \((\d+) omitted\)/.exec(
+    charWarning
+  )
+  assert.ok(match, charWarning)
+  assert.equal(Number(match[1]) + Number(match[2]), 40)
+  const charKept = charBudget.stdout.split('\n').slice(3, charWarnIdx - 1)
+  const fullLines = new Set(charFull.stdout.split('\n').map((line) => line.trim()))
+  for (const line of charKept) {
+    if (!line) continue
+    assert.ok(fullLines.has(line.trim()), `truncated half line: ${line}`)
+  }
+  const keptEntryCount = charBudget.stdout
+    .split('\n')
+    .slice(0, charWarnIdx)
+    .filter((l) => l.startsWith('- **')).length
+  assert.equal(keptEntryCount, Number(match[1]))
+
+  // Hard cut when the very first line exceeds the character budget.
+  const tiny = env.run([
+    'prompt-block',
+    '--project',
+    charProject,
+    '--lang',
+    'en',
+    '--max-chars',
+    '10'
+  ])
+  assertOk(tiny)
+  const tinyLines = tiny.stdout.split('\n')
+  const tinyWarnIdx = tinyLines.findIndex((l) => l.startsWith('> WARNING:'))
+  assert.ok(tinyWarnIdx > 0)
+  assert.equal(tinyLines[1], '# Project ')
+  assert.equal(
+    tinyLines[tinyWarnIdx],
+    '> WARNING: This index has 40 memories; only the first 0 are loaded due to the prompt budget (40 omitted). Use pmem search --project "' +
+      storageDir(env.root, charProject).real +
+      '" --query "<keywords>" to find the rest.'
+  )
+})
+
+test('save metadata fast path matches a full topics rescan and keeps expired slugs reserved', (t) => {
+  const env = createEnv(t)
+  const base = { title: 'Deploy "quoted" 🚀 note', category: 'convention', slug: 'deploy-notes' }
+  assertOk(
+    saveNote(env, env.project, {
+      ...base,
+      description: 'Line one "quoted" 🚀',
+      why: '旧原因 🚀 line1\nline2',
+      how: '旧步骤 🚀 step1\nstep2',
+      expires: undefined
+    })
+  )
+  const { dir } = storageDir(env.root, env.project)
+  // Seed an expired temp topic on disk that must stay out of MEMORY.md but keep its slug taken.
+  writeTopicFile(dir, 'expired-keep', {
+    title: 'Expired Keep',
+    category: 'temp',
+    expiresAt: '2020-01-01T00:00:00.000Z'
+  })
+  for (let i = 0; i < 3; i++) {
+    assertOk(
+      saveNote(env, env.project, {
+        ...base,
+        // Keep base fields equal so the last update folds history deterministically.
+        title: base.title,
+        description: base.description,
+        why: i % 2 === 0 ? `New why 🚀 ${i}` : 'New why 🚀 stable',
+        how: i % 2 === 0 ? `New how 🚀 line1\nline2 ${i}` : 'New how 🚀 stable\nline2'
+      })
+    )
+    const diskIndex = fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf8')
+    assert.equal(diskIndex, expectedIndexFromDisk(dir))
+    assert.equal(diskIndex.includes('Expired Keep'), false)
+  }
+  const topic = fs.readFileSync(path.join(dir, 'topics', 'deploy-notes.md'), 'utf8')
+  assert.equal((topic.match(/^### /gm) || []).length, 3)
+  assert.ok(topic.includes('旧原因 🚀 line1'))
+
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Brand new note',
+      category: 'reference',
+      description: 'Fresh description',
+      why: 'Fresh why',
+      how: 'Fresh how'
+    })
+  )
+  assert.equal(fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf8'), expectedIndexFromDisk(dir))
+
+  // Expired temp slug still participates in unique slug allocation.
+  writeTopicFile(dir, 'collision-title', {
+    title: 'Collision Title',
+    category: 'temp',
+    expiresAt: '2020-01-01T00:00:00.000Z'
+  })
+  const collision = saveNote(env, env.project, {
+    title: 'Collision Title',
+    category: 'reference',
+    description: 'Should get suffix',
+    why: 'Why',
+    how: 'How'
+  })
+  assertOk(collision)
+  assert.equal(collision.stdout.trim(), 'Saved collision-title-2 (created)')
+  assert.equal(fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf8'), expectedIndexFromDisk(dir))
+  assert.equal(fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf8').includes('Collision Title'), true)
+  // Only the active collision title entry is in the index (one line), not the expired one.
+  const collisionLines = fs
+    .readFileSync(path.join(dir, 'MEMORY.md'), 'utf8')
+    .split('\n')
+    .filter((line) => line.includes('`collision-title'))
+  assert.equal(collisionLines.length, 1)
+  assert.match(collisionLines[0], /`collision-title-2`/)
+})
+
+test('git commit ignores global gpgsign, configures repo once on init and spawns four git calls per update', (t) => {
+  const env = createEnv(t)
+  const realGit = findExecutable('git')
+  assert.ok(realGit, 'git must be available for CLI tests')
+  // Force signing globally in the isolated HOME to prove -c overrides still work.
+  fs.writeFileSync(
+    path.join(env.home, '.gitconfig'),
+    '[user]\n\tname = Global User\n\temail = global@example.com\n[commit]\n\tgpgsign = true\n'
+  )
+  const wrapperDir = path.join(env.base, 'git-wrapper')
+  fs.mkdirSync(wrapperDir)
+  const logPath = path.join(env.base, 'git-calls.log')
+  const wrapperPath = path.join(wrapperDir, 'git')
+  fs.writeFileSync(
+    wrapperPath,
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> "${logPath}"\nexec "${realGit}" "$@"\n`,
+    { mode: 0o755 }
+  )
+  fs.chmodSync(wrapperPath, 0o755)
+  const envWithWrapper = {
+    PATH: `${wrapperDir}${path.delimiter}${process.env.PATH || ''}`,
+    PMEM_GIT_LOG: logPath
+  }
+  // Run the CLI directly with the wrapper env so every git invocation is logged.
+  const runWrapped = (args) =>
+    spawnSync(process.execPath, [scriptPath, ...args], {
+      cwd: env.base,
+      encoding: 'utf8',
+      env: { ...env.env, ...envWithWrapper },
+      timeout: 30000,
+      windowsHide: true
+    })
+  const created = runWrapped([
+    'save',
+    '--project',
+    env.project,
+    '--title',
+    'Signed safe note',
+    '--category',
+    'reference',
+    '--description',
+    'Works with global gpgsign',
+    '--why',
+    'Signing must be disabled',
+    '--how',
+    'Use -c commit.gpgsign=false'
+  ])
+  assertOk(created)
+  const { dir } = storageDir(env.root, env.project)
+  const firstCalls = fs.readFileSync(logPath, 'utf8').trim().split('\n')
+  assert.ok(firstCalls.some((line) => line.startsWith('init -q')), firstCalls.join('\n'))
+  assert.equal(firstCalls.filter((line) => line.startsWith('config ')).length, 3)
+  // 8 storage-repo calls plus one read-only git-common-dir probe while resolving the new project.
+  assert.equal(firstCalls.length, 9)
+  assert.ok(firstCalls.includes('rev-parse --git-common-dir'))
+  assert.equal(firstCalls.filter((line) => line === 'rev-parse --git-common-dir').length, 1)
+  assert.equal(firstCalls.filter((line) => line.startsWith('config ')).length, 3)
+
+  fs.writeFileSync(logPath, '')
+  const updated = runWrapped([
+    'save',
+    '--project',
+    env.project,
+    '--title',
+    'Signed safe note',
+    '--category',
+    'reference',
+    '--slug',
+    'signed-safe-note',
+    '--description',
+    'Works with global gpgsign',
+    '--why',
+    'Signing must stay disabled',
+    '--how',
+    'Use -c commit.gpgsign=false'
+  ])
+  assertOk(updated)
+  const updateCalls = fs.readFileSync(logPath, 'utf8').trim().split('\n')
+  assert.equal(updateCalls.length, 4, updateCalls.join('\n'))
+  assert.equal(updateCalls.some((line) => line.startsWith('config ')), false)
+  assert.equal(updateCalls[0], 'add -A')
+  assert.equal(updateCalls[1], 'diff --cached --name-only')
+  assert.ok(updateCalls[2].includes('-c user.name=Project Memory'))
+  assert.ok(updateCalls[2].includes('-c user.email=project-memory@local'))
+  assert.ok(updateCalls[2].includes('-c commit.gpgsign=false'))
+  assert.ok(updateCalls[2].includes('-c core.hooksPath=/dev/null'))
+  assert.ok(updateCalls[2].includes('commit --no-verify'))
+  assert.equal(updateCalls[3], 'rev-parse HEAD')
+
+  const log = git(dir, env.env, ['log', '--format=%s|%an <%ae>'])
+  assert.equal(log.status, 0, log.stderr)
+  assert.equal(
+    log.stdout.trim().split('\n')[0],
+    'mem: update signed-safe-note|Project Memory <project-memory@local>'
+  )
+  assert.equal(log.stdout.trim().split('\n')[1], 'mem: add signed-safe-note|Project Memory <project-memory@local>')
+  assert.equal(git(dir, env.env, ['status', '--porcelain']).stdout.trim(), '')
+  assert.match(fs.readFileSync(path.join(dir, '.gitignore'), 'utf8'), /^watermark\.json$/m)
+})
+
+test('deployed <root>/bin copy runs standalone with sibling pmem-core.mjs', (t) => {
+  const env = createEnv(t)
+  const repoScripts = path.dirname(scriptPath)
+  const binDir = path.join(env.base, 'standalone-bin')
+  fs.mkdirSync(binDir)
+  fs.copyFileSync(path.join(repoScripts, 'pmem.mjs'), path.join(binDir, 'pmem.mjs'))
+  fs.copyFileSync(path.join(repoScripts, 'pmem-core.mjs'), path.join(binDir, 'pmem-core.mjs'))
+  const deployed = path.join(binDir, 'pmem.mjs')
+  const run = (args, options = {}) =>
+    spawnSync(process.execPath, [deployed, ...args], {
+      cwd: options.cwd || env.base,
+      encoding: 'utf8',
+      env: { ...env.env, ...(options.env || {}) },
+      timeout: 30000,
+      windowsHide: true
+    })
+
+  const saved = run([
+    'save',
+    '--project',
+    env.project,
+    '--title',
+    'Standalone deploy note',
+    '--category',
+    'reference',
+    '--description',
+    'Runs from bin without repo scripts',
+    '--why',
+    'Distribution only copies two files',
+    '--how',
+    'Run deployed pmem.mjs'
+  ])
+  assertOk(saved)
+  assert.equal(saved.stdout.trim(), 'Saved standalone-deploy-note (created)')
+
+  const searched = run(['search', '--project', env.project, '--query', 'standalone', '--json'])
+  assertOk(searched)
+  assert.equal(JSON.parse(searched.stdout)[0].slug, 'standalone-deploy-note')
+
+  const idx = run(['index', '--project', env.project])
+  assertOk(idx)
+  assert.ok(idx.stdout.includes('Standalone deploy note'))
+  const list = run(['list', '--project', env.project])
+  assertOk(list)
+  assert.equal(list.stdout, idx.stdout)
+
+  const prompt = run(['prompt-block', '--project', env.project, '--lang', 'en'])
+  assertOk(prompt)
+  assert.ok(prompt.stdout.includes('Standalone deploy note'))
+  assert.ok(prompt.stdout.includes('## Check before starting'))
+
+  const read = run(['read', '--project', env.project, '--slug', 'standalone-deploy-note', '--json'])
+  assertOk(read)
+  assert.equal(JSON.parse(read.stdout).note.title, 'Standalone deploy note')
+
+  const badTemp = run([
+    'save',
+    '--project',
+    env.project,
+    '--title',
+    'Standalone expired',
+    '--category',
+    'temp',
+    '--description',
+    'Old',
+    '--why',
+    'Old',
+    '--how',
+    'Old',
+    '--expires',
+    '2020-01-01T00:00:00.000Z'
+  ])
+  assertOk(badTemp)
+  const hidden = run(['search', '--project', env.project, '--query', 'standalone', '--json'])
+  assertOk(hidden)
+  assert.deepEqual(JSON.parse(hidden.stdout).map((r) => r.slug), ['standalone-deploy-note'])
+
+  const swept = run(['sweep', '--project', env.project, '--json'])
+  assertOk(swept)
+  assert.deepEqual(JSON.parse(swept.stdout).removed, ['standalone-expired'])
+})
+
+test('prompt-block budget counts all active notes and keeps multiline entries on one line', (t) => {
+  const env = createEnv(t)
+  assertOk(saveNote(env, env.project, { title: 'Seed note', category: 'reference' }))
+  const { dir, real } = storageDir(env.root, env.project)
+  fs.unlinkSync(path.join(dir, 'topics', 'seed-note.md'))
+  for (let i = 0; i < 30; i++) {
+    const category = i < 15 ? 'reference' : 'convention'
+    const slug = `budget30-${String(i).padStart(2, '0')}`
+    const opts = {
+      title: `Budget30 note ${String(i).padStart(2, '0')}`,
+      category,
+      description: `Description ${i}`,
+      updated: `2026-01-03T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`
+    }
+    if (i === 0) {
+      opts.title = 'Line A\n- **Fake**'
+      opts.description = 'Desc A\n- **Fake Desc**'
+    }
+    if (i === 1) {
+      opts.title = 'Double  Space'
+      opts.description = 'Desc  Double'
+    }
+    writeTopicFile(dir, slug, opts)
+  }
+  // maxNotes=20 keeps the rendered index at 20 visible entries while 30 memories stay active.
+  const metaPath = path.join(dir, 'project.json')
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+  meta.maxNotes = 20
+  fs.writeFileSync(metaPath, `${JSON.stringify(meta, null, 2)}\n`)
+
+  const full = env.run([
+    'prompt-block',
+    '--project',
+    env.project,
+    '--lang',
+    'en',
+    '--max-lines',
+    '0',
+    '--max-chars',
+    '0'
+  ])
+  assertOk(full)
+  const fullLines = full.stdout.split('\n')
+  assert.match(fullLines[0], /notes="30"/)
+  const fullEntryLines = fullLines.filter((line) => line.startsWith('- **'))
+  assert.equal(fullEntryLines.length, 20)
+  assert.ok(
+    fullEntryLines.some(
+      (line) =>
+        line === '- **Line A - **Fake**** — `budget30-00` — Desc A - **Fake Desc**'
+    ),
+    fullEntryLines.slice(0, 5).join('\n')
+  )
+  assert.ok(
+    fullEntryLines.some((line) => line === '- **Double  Space** — `budget30-01` — Desc  Double')
+  )
+  assert.equal(fullLines.some((line) => line.trim() === '- **Fake**'), false)
+  assert.ok(full.stdout.includes('_Showing 20 of 30 memories (maxNotes=20).'))
+
+  const clamped = env.run([
+    'prompt-block',
+    '--project',
+    env.project,
+    '--lang',
+    'en',
+    '--max-lines',
+    '10'
+  ])
+  assertOk(clamped)
+  const clampedLines = clamped.stdout.split('\n')
+  const warningIdx = clampedLines.findIndex((line) => line.startsWith('> WARNING:'))
+  assert.ok(warningIdx > 0)
+  const bodyBeforeWarning = clampedLines.slice(1, warningIdx - 1)
+  assert.equal(bodyBeforeWarning.length, 10)
+  assert.equal(bodyBeforeWarning.filter((line) => line.startsWith('- **')).length, 7)
+  assert.equal(
+    clampedLines[warningIdx],
+    `> WARNING: This index has 30 memories; only the first 7 are loaded due to the prompt budget (23 omitted). Use pmem search --project "${real}" --query "<keywords>" to find the rest.`
+  )
+
+  // Stopping right after a new section header must drop the dangling header and blank line.
+  const dangling = env.run([
+    'prompt-block',
+    '--project',
+    env.project,
+    '--lang',
+    'en',
+    '--max-lines',
+    '20'
+  ])
+  assertOk(dangling)
+  const danglingLines = dangling.stdout.split('\n')
+  const danglingWarnIdx = danglingLines.findIndex((line) => line.startsWith('> WARNING:'))
+  assert.ok(danglingWarnIdx > 0)
+  const danglingBody = danglingLines.slice(1, danglingWarnIdx - 1)
+  assert.equal(danglingBody.filter((line) => line.startsWith('- **')).length, 15)
+  assert.ok(danglingBody.includes('## [reference]'))
+  assert.equal(danglingBody.includes('## [convention]'), false)
+  assert.equal(danglingBody[danglingBody.length - 1].startsWith('- **'), true)
+  assert.equal(
+    danglingLines[danglingWarnIdx],
+    `> WARNING: This index has 30 memories; only the first 15 are loaded due to the prompt budget (15 omitted). Use pmem search --project "${real}" --query "<keywords>" to find the rest.`
+  )
+
+  const zhClamped = env.run([
+    'prompt-block',
+    '--project',
+    env.project,
+    '--lang',
+    'zh-CN',
+    '--max-lines',
+    '10'
+  ])
+  assertOk(zhClamped)
+  assert.ok(
+    zhClamped.stdout.includes(
+      `> 提示：索引共 30 条，受注入预算限制仅载入前 7 条（其余 23 条未显示）；请用 pmem search --project "${real}" --query "<关键词>" 检索其余记忆。`
+    )
+  )
+
+  // Exact character boundary: the full prefix including the first entry fits; one char less drops it whole.
+  const fullBody = fullLines.slice(1, fullLines.indexOf('## Check before starting') - 1)
+  const exactPrefix = fullBody.slice(0, 4).join('\n')
+  const exact = env.run([
+    'prompt-block',
+    '--project',
+    env.project,
+    '--lang',
+    'en',
+    '--max-chars',
+    String(exactPrefix.length)
+  ])
+  assertOk(exact)
+  const exactLines = exact.stdout.split('\n')
+  const exactWarnIdx = exactLines.findIndex((line) => line.startsWith('> WARNING:'))
+  assert.ok(exactWarnIdx > 0)
+  assert.equal(exactLines.slice(1, exactWarnIdx - 1).join('\n'), exactPrefix)
+  assert.equal(
+    exactLines[exactWarnIdx],
+    `> WARNING: This index has 30 memories; only the first 1 are loaded due to the prompt budget (29 omitted). Use pmem search --project "${real}" --query "<keywords>" to find the rest.`
+  )
+  const shortOne = env.run([
+    'prompt-block',
+    '--project',
+    env.project,
+    '--lang',
+    'en',
+    '--max-chars',
+    String(exactPrefix.length - 1)
+  ])
+  assertOk(shortOne)
+  const shortLines = shortOne.stdout.split('\n')
+  const shortWarnIdx = shortLines.findIndex((line) => line.startsWith('> WARNING:'))
+  assert.ok(shortWarnIdx > 0)
+  assert.deepEqual(shortLines.slice(1, shortWarnIdx - 1), ['# Project Memory Index'])
+  assert.equal(
+    shortLines[shortWarnIdx],
+    `> WARNING: This index has 30 memories; only the first 0 are loaded due to the prompt budget (30 omitted). Use pmem search --project "${real}" --query "<keywords>" to find the rest.`
+  )
+})
+
+test('search --include-history classifies [Memory History] marker matches as history hits', (t) => {
+  const env = createEnv(t)
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Marker only A',
+      category: 'reference',
+      slug: 'marker-only-note',
+      description: 'Marker description A',
+      why: 'Legacy why A',
+      how: 'Legacy how A'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Marker only A',
+      category: 'reference',
+      slug: 'marker-only-note',
+      description: 'Marker description A',
+      why: 'Fresh why A',
+      how: 'Fresh how A'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Current aware B',
+      category: 'reference',
+      slug: 'current-history-note',
+      description: 'Current description B',
+      why: 'Old why B',
+      how: 'Old how B'
+    })
+  )
+  assertOk(
+    saveNote(env, env.project, {
+      title: 'Current aware B',
+      category: 'reference',
+      slug: 'current-history-note',
+      description: 'Current description B',
+      why: 'History aware why B',
+      how: 'Use history in B'
+    })
+  )
+
+  const def = env.run(['search', '--project', env.project, '--query', 'history', '--json'])
+  assertOk(def)
+  const defResults = JSON.parse(def.stdout)
+  assert.deepEqual(defResults.map((r) => r.slug), ['current-history-note'])
+
+  const hist = env.run([
+    'search',
+    '--project',
+    env.project,
+    '--query',
+    'history',
+    '--include-history',
+    '--json'
+  ])
+  assertOk(hist)
+  const histResults = JSON.parse(hist.stdout)
+  assert.deepEqual(histResults.map((r) => r.slug).sort(), [
+    'current-history-note',
+    'marker-only-note'
+  ])
+  const bySlug = new Map(histResults.map((r) => [r.slug, r]))
+  assert.equal(bySlug.get('marker-only-note').matchedIn, 'history')
+  assert.match(bySlug.get('marker-only-note').snippet, /history/i)
+  assert.equal(bySlug.get('current-history-note').matchedIn, 'both')
+  assert.match(bySlug.get('current-history-note').snippet, /history/i)
 })

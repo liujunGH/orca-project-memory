@@ -21,6 +21,10 @@ import type {
   ConsolidateJobView,
   ConsolidateResult,
   ConsolidationActionPlan,
+  DeleteNotesBatchInput,
+  DeleteNotesBatchResponse,
+  GetNoteInput,
+  GetNoteResult,
   GlobalConfig,
   GlobalRunTrigger,
   GlobalSettingsInput,
@@ -32,9 +36,15 @@ import type {
   ProjectScheduleOverride,
   ProjectSettingsInput,
   ProjectSummary,
+  PurgeTrashBatchInput,
+  PurgeTrashBatchResponse,
+  RestoreTrashBatchInput,
+  RestoreTrashBatchResponse,
   RulesResponse,
   RunsOverviewInput,
-  RunsOverviewResponse
+  RunsOverviewResponse,
+  SearchNotesInput,
+  SearchNotesResponse
 } from './model'
 import { DEFAULT_EXTRACTION_RULES } from './rules'
 import {
@@ -44,7 +54,10 @@ import {
   clearApiKey,
   clearConsolidateJob,
   deleteNote,
+  deleteNotesBatch,
   ensureProject,
+  isSafeSlug,
+  isSafeTrashId,
   getApiKey,
   getCommitDiff,
   getHistory,
@@ -64,10 +77,14 @@ import {
   projectExists,
   projectIdFor,
   purgeExpiredTrash,
+  purgeTrashBatch,
   purgeTrashItem,
-  readIndex,
+  readNoteBySlug,
   removeRejected,
+  renderProjectIndex,
+  searchProjectNotes,
   resolveRoot,
+  restoreTrashBatch,
   restoreTrashNote,
   rollbackToCommit,
   saveConfig,
@@ -188,29 +205,40 @@ function cliHelperPath(root: string): string {
   return path.join(resolveRoot(root), 'bin', 'pmem.mjs')
 }
 
+function syncCliFile(binDir: string, sourceName: string, targetName: string, mode: number): boolean {
+  const here = fileURLToPath(import.meta.url)
+  const source = path.resolve(path.dirname(here), '..', 'scripts', sourceName)
+  const destination = path.join(binDir, targetName)
+  const content = fs.readFileSync(source)
+  let existing: Buffer | null = null
+  try {
+    existing = fs.readFileSync(destination)
+  } catch {}
+  if (existing && existing.equals(content)) return false
+  const temp = path.join(binDir, `.${targetName}.${process.pid}.${Date.now()}.tmp`)
+  try {
+    fs.writeFileSync(temp, content, { mode })
+    try {
+      fs.chmodSync(temp, mode)
+    } catch {}
+    fs.renameSync(temp, destination)
+  } catch (error) {
+    try {
+      fs.rmSync(temp, { force: true })
+    } catch {}
+    throw error
+  }
+  return true
+}
+
 function installCliHelper(root: string): { path: string; installed: boolean } {
   const destination = cliHelperPath(root)
-  try {
-    const here = fileURLToPath(import.meta.url)
-    const source = path.resolve(path.dirname(here), '..', 'scripts', 'pmem.mjs')
-    const content = fs.readFileSync(source)
-    fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o755 })
-    let existing: Buffer | null = null
-    try {
-      existing = fs.readFileSync(destination)
-    } catch {}
-    if (!existing || !existing.equals(content)) {
-      const temp = `${destination}.${process.pid}.${Date.now()}.tmp`
-      fs.writeFileSync(temp, content, { mode: 0o755 })
-      try {
-        fs.chmodSync(temp, 0o755)
-      } catch {}
-      fs.renameSync(temp, destination)
-    }
-    return { path: destination, installed: true }
-  } catch {
-    return { path: destination, installed: false }
-  }
+  const binDir = path.dirname(destination)
+  fs.mkdirSync(binDir, { recursive: true, mode: 0o755 })
+  // Deploy the pure core first: if this fails, an existing pmem.mjs entrypoint stays untouched.
+  const coreUpdated = syncCliFile(binDir, 'pmem-core.mjs', 'pmem-core.mjs', 0o644)
+  const entryUpdated = syncCliFile(binDir, 'pmem.mjs', 'pmem.mjs', 0o755)
+  return { path: destination, installed: coreUpdated || entryUpdated }
 }
 
 function findOnPath(command: string): string | undefined {
@@ -725,6 +753,33 @@ async function resolveProjectForRead(
   }
 }
 
+async function resolveProjectForPureRead(
+  orca: OrcaWorkerApi,
+  root: string,
+  input: { projectId: string; path?: string; name?: string }
+): Promise<string> {
+  const existing = getProjectMeta(input.projectId, root)
+  if (existing) return existing.id
+  const snapshot = await refreshOrcaSnapshot(orca)
+  const discovered = discoverOrcaProjectsFromSnapshot(snapshot)
+  const discoveredMatch = discovered.find((project) => project.id === input.projectId)
+  if (discoveredMatch) return discoveredMatch.id
+  if (typeof input.path === 'string' && input.path.trim()) {
+    try {
+      const normalized = normalizeRepoPath(input.path)
+      const id = projectIdFor(normalized)
+      const storedByPath = getProjectMeta(id, root)
+      if (storedByPath) return storedByPath.id
+      const pathMatch = discovered.find(
+        (project) => project.path === normalized || project.worktreePaths.includes(normalized)
+      )
+      if (pathMatch) return pathMatch.id
+      return id
+    } catch {}
+  }
+  return input.projectId
+}
+
 async function resolveProjectForWrite(
   orca: OrcaWorkerApi,
   root: string,
@@ -798,7 +853,7 @@ function buildProjectDetail(
     project: currentMeta,
     stored: stored && exists,
     notes,
-    index: exists ? readIndex(meta.id, root) : '',
+    index: exists ? renderProjectIndex(meta.id, root, { now }) : '',
     rejected,
     watermark: {
       lastConsolidatedAt: watermark.lastConsolidatedAt ?? currentMeta.lastConsolidatedAt ?? null,
@@ -1102,6 +1157,85 @@ function startConsolidationJob(
   })()
   activeConsolidationJobs.set(projectId, { jobId, promise })
   return job
+}
+
+const MAX_TRASH_BATCH_SIZE = 500
+
+function validateDeleteNotesBatchInput(input: unknown): { slugs: string[]; reject: boolean } {
+  if (!input || typeof input !== 'object') {
+    throw hostError('invalid_params', 'Batch delete input is required')
+  }
+  const record = input as Record<string, unknown>
+  if (typeof record.projectId !== 'string' || !record.projectId.trim()) {
+    throw hostError('invalid_params', 'Project id is required')
+  }
+  if (record.reject !== undefined && typeof record.reject !== 'boolean') {
+    throw hostError('invalid_params', 'reject must be a boolean')
+  }
+  if (!Array.isArray(record.slugs) || record.slugs.length === 0) {
+    throw hostError('invalid_params', 'slugs must be a non-empty array')
+  }
+  if (record.slugs.length > MAX_TRASH_BATCH_SIZE) {
+    throw hostError('invalid_params', 'slugs must contain at most 500 entries')
+  }
+  const seen = new Set<string>()
+  const slugs: string[] = []
+  for (const raw of record.slugs) {
+    if (typeof raw !== 'string') {
+      throw hostError('invalid_params', 'slugs must contain only strings')
+    }
+    const slug = raw.trim()
+    if (!slug || !isSafeSlug(slug)) {
+      throw hostError('invalid_params', 'Invalid slug.')
+    }
+    if (!seen.has(slug)) {
+      seen.add(slug)
+      slugs.push(slug)
+    }
+  }
+  if (slugs.length === 0) {
+    throw hostError('invalid_params', 'slugs must be a non-empty array')
+  }
+  return { slugs, reject: record.reject === true }
+}
+
+function validateTrashBatchInput(input: unknown): { all: boolean; trashIds: string[] } {
+  if (!input || typeof input !== 'object') {
+    throw hostError('invalid_params', 'Batch input is required')
+  }
+  const record = input as Record<string, unknown>
+  if (typeof record.projectId !== 'string' || !record.projectId.trim()) {
+    throw hostError('invalid_params', 'Project id is required')
+  }
+  if (record.all !== undefined && typeof record.all !== 'boolean') {
+    throw hostError('invalid_params', 'all must be a boolean')
+  }
+  if (record.all === true) return { all: true, trashIds: [] }
+  if (!Array.isArray(record.trashIds) || record.trashIds.length === 0) {
+    throw hostError('invalid_params', 'trashIds must be a non-empty array')
+  }
+  if (record.trashIds.length > MAX_TRASH_BATCH_SIZE) {
+    throw hostError('invalid_params', 'trashIds must contain at most 500 ids')
+  }
+  const seen = new Set<string>()
+  const trashIds: string[] = []
+  for (const raw of record.trashIds) {
+    if (typeof raw !== 'string') {
+      throw hostError('invalid_params', 'trashIds must contain only strings')
+    }
+    const trashId = raw.trim()
+    if (!trashId || !isSafeTrashId(trashId)) {
+      throw hostError('invalid_params', 'Invalid trash id.')
+    }
+    if (!seen.has(trashId)) {
+      seen.add(trashId)
+      trashIds.push(trashId)
+    }
+  }
+  if (trashIds.length === 0) {
+    throw hostError('invalid_params', 'trashIds must be a non-empty array')
+  }
+  return { all: false, trashIds }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -1446,6 +1580,95 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   orca.panels.handle(
+    'pm.deleteNotesBatch',
+    wrap(async (input: DeleteNotesBatchInput): Promise<DeleteNotesBatchResponse> => {
+      const { slugs, reject } = validateDeleteNotesBatchInput(input)
+      const resolved = await resolveProjectForRead(orca, root, input)
+      if (!resolved.stored) {
+        throw hostError('invalid_params', 'Project has no stored memories yet')
+      }
+      const result = deleteNotesBatch(resolved.meta.id, slugs, { root, reject })
+      const detail = buildProjectDetail(
+        orca,
+        root,
+        getProjectMeta(resolved.meta.id, root) ?? resolved.meta,
+        true
+      )
+      if (result.deletedCount > 0) {
+        orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+      }
+      return {
+        requested: result.requested,
+        deletedCount: result.deletedCount,
+        missingSlugs: result.missingSlugs,
+        commit: result.commit,
+        detail
+      }
+    })
+  )
+
+  orca.panels.handle(
+    'pm.restoreTrashBatch',
+    wrap(async (input: RestoreTrashBatchInput): Promise<RestoreTrashBatchResponse> => {
+      const selection = validateTrashBatchInput(input)
+      const resolved = await resolveProjectForRead(orca, root, input)
+      if (!resolved.stored) {
+        throw hostError('invalid_params', 'Project has no stored memories yet')
+      }
+      const targetIds = selection.all
+        ? listTrash(resolved.meta.id, root).map((entry) => entry.trashId)
+        : selection.trashIds
+      const result = restoreTrashBatch(resolved.meta.id, targetIds, { root })
+      const detail = buildProjectDetail(
+        orca,
+        root,
+        getProjectMeta(resolved.meta.id, root) ?? resolved.meta,
+        true
+      )
+      if (result.restoredCount > 0) {
+        orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+      }
+      return {
+        requested: result.requested,
+        restoredCount: result.restoredCount,
+        failedCount: result.failedCount,
+        restoredSlugs: result.restoredSlugs,
+        commit: result.commit,
+        detail
+      }
+    })
+  )
+
+  orca.panels.handle(
+    'pm.purgeTrashBatch',
+    wrap(async (input: PurgeTrashBatchInput): Promise<PurgeTrashBatchResponse> => {
+      const selection = validateTrashBatchInput(input)
+      const resolved = await resolveProjectForRead(orca, root, input)
+      if (!resolved.stored) {
+        throw hostError('invalid_params', 'Project has no stored memories yet')
+      }
+      const result = purgeTrashBatch(resolved.meta.id, selection.trashIds, {
+        root,
+        all: selection.all
+      })
+      const detail = buildProjectDetail(
+        orca,
+        root,
+        getProjectMeta(resolved.meta.id, root) ?? resolved.meta,
+        true
+      )
+      if (result.removedCount > 0) {
+        orca.panels.post('pm.changed', { projectId: resolved.meta.id })
+      }
+      return {
+        requested: result.requested,
+        removedCount: result.removedCount,
+        detail
+      }
+    })
+  )
+
+  orca.panels.handle(
     'pm.getPromptBlock',
     wrap(async (input: { projectId: string; path?: string; name?: string; language?: string }) => {
       const resolved = await resolveProjectForRead(orca, root, input)
@@ -1722,6 +1945,90 @@ export default function activate(orca: OrcaWorkerApi): void {
     'pm.installCli',
     wrap(async () => {
       return installCliHelper(root)
+    })
+  )
+
+  orca.panels.handle(
+    'pm.search',
+    wrap(async (input: SearchNotesInput): Promise<SearchNotesResponse> => {
+      if (!input || typeof input !== 'object') {
+        throw hostError('invalid_params', 'Search input is required')
+      }
+      const projectId = typeof input.projectId === 'string' ? input.projectId.trim() : ''
+      if (!projectId) throw hostError('invalid_params', 'Project id is required')
+      if (typeof input.query !== 'string' || !input.query.trim()) {
+        throw hostError('invalid_params', 'Query is required')
+      }
+      let limit = 100
+      if (input.limit !== undefined) {
+        if (
+          typeof input.limit !== 'number' ||
+          !Number.isInteger(input.limit) ||
+          input.limit < 1 ||
+          input.limit > 500
+        ) {
+          throw hostError('invalid_params', 'limit must be an integer between 1 and 500')
+        }
+        limit = input.limit
+      }
+      if (input.includeHistory !== undefined && typeof input.includeHistory !== 'boolean') {
+        throw hostError('invalid_params', 'includeHistory must be a boolean')
+      }
+      if (input.includeExpired !== undefined && typeof input.includeExpired !== 'boolean') {
+        throw hostError('invalid_params', 'includeExpired must be a boolean')
+      }
+      const category = input.category === undefined ? 'all' : input.category
+      if (
+        category !== 'all' &&
+        category !== 'reference' &&
+        category !== 'convention' &&
+        category !== 'temp'
+      ) {
+        throw hostError('invalid_params', 'category must be all, reference, convention or temp')
+      }
+      const resolvedId = await resolveProjectForPureRead(orca, root, {
+        projectId,
+        path: input.path,
+        name: input.name
+      })
+      return searchProjectNotes(resolvedId, root, {
+        query: input.query,
+        limit,
+        includeHistory: input.includeHistory === true,
+        includeExpired: input.includeExpired === true,
+        category
+      })
+    })
+  )
+
+  orca.panels.handle(
+    'pm.getNote',
+    wrap(async (input: GetNoteInput): Promise<GetNoteResult> => {
+      if (!input || typeof input !== 'object') {
+        throw hostError('invalid_params', 'Note input is required')
+      }
+      const projectId = typeof input.projectId === 'string' ? input.projectId.trim() : ''
+      if (!projectId) throw hostError('invalid_params', 'Project id is required')
+      if (typeof input.slug !== 'string' || !input.slug.trim()) {
+        throw hostError('invalid_params', 'Slug is required')
+      }
+      const slug = input.slug.trim()
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) {
+        throw hostError('invalid_params', 'invalid slug: must match /^[a-z0-9][a-z0-9-]{0,63}$/')
+      }
+      const resolvedId = await resolveProjectForPureRead(orca, root, {
+        projectId,
+        path: input.path,
+        name: input.name
+      })
+      try {
+        return readNoteBySlug(resolvedId, slug, root)
+      } catch (error) {
+        if (error instanceof MemoryError && error.code === 'NOTE_NOT_FOUND') {
+          throw hostError('action_failed', error.message)
+        }
+        throw error
+      }
     })
   )
 

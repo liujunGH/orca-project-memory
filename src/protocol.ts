@@ -9,6 +9,10 @@ import type {
   ConsolidateResult,
   ConsolidationActionPlan,
   DeleteNoteResponse,
+  DeleteNotesBatchInput,
+  DeleteNotesBatchResponse,
+  GetNoteInput,
+  GetNoteResult,
   GlobalRunTrigger,
   GlobalSettingsInput,
   InstallCliResponse,
@@ -17,8 +21,12 @@ import type {
   ProjectDetailResponse,
   ProjectSettingsInput,
   PromptBlockResponse,
+  PurgeTrashBatchInput,
+  PurgeTrashBatchResponse,
   PurgeTrashResponse,
   RejectSuggestionResponse,
+  RestoreTrashBatchInput,
+  RestoreTrashBatchResponse,
   RestoreTrashResponse,
   RollbackResponse,
   RulesResponse,
@@ -26,6 +34,8 @@ import type {
   RunsOverviewResponse,
   SaveNoteInput,
   SaveNoteResponse,
+  SearchNotesInput,
+  SearchNotesResponse,
   SweepResponse
 } from './model'
 
@@ -89,6 +99,7 @@ declare module 'orca' {
       }
       output: DeleteNoteResponse
     }
+    'pm.deleteNotesBatch': { input: DeleteNotesBatchInput; output: DeleteNotesBatchResponse }
     'pm.restoreTrash': {
       input: {
         projectId: string
@@ -107,6 +118,8 @@ declare module 'orca' {
       }
       output: PurgeTrashResponse
     }
+    'pm.restoreTrashBatch': { input: RestoreTrashBatchInput; output: RestoreTrashBatchResponse }
+    'pm.purgeTrashBatch': { input: PurgeTrashBatchInput; output: PurgeTrashBatchResponse }
     'pm.getPromptBlock': {
       input: { projectId: string; path?: string; name?: string; language?: string }
       output: PromptBlockResponse
@@ -175,6 +188,8 @@ declare module 'orca' {
       output: ProjectDetailResponse
     }
     'pm.installCli': { output: InstallCliResponse }
+    'pm.search': { input: SearchNotesInput; output: SearchNotesResponse }
+    'pm.getNote': { input: GetNoteInput; output: GetNoteResult }
   }
   interface PluginPanelEvents {
     'pm.changed': { projectId?: string }

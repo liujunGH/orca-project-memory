@@ -4,13 +4,19 @@ import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import * as main from './worker'
 import {
   appendGlobalRun,
   deleteNote,
   ensureProject,
+  getHistory,
   getNote,
+  getProjectDir,
   getProjectMeta,
+  listNotes,
+  listTrash,
   loadConfig,
   loadConsolidateJob,
   loadGlobalRuns,
@@ -2994,6 +3000,801 @@ test('realtime probe keeps pm.overview responsive while the isolated collector s
     )
     assert.ok(collectionFinishedAt < 5000)
     assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+function writeWorkerTopic(root: string, projectId: string, slug: string, content: string): void {
+  const topicsDir = path.join(getProjectDir(projectId, root), 'topics')
+  fs.mkdirSync(topicsDir, { recursive: true })
+  fs.writeFileSync(path.join(topicsDir, `${slug}.md`), content)
+}
+
+function workerTopic(
+  slug: string,
+  opts: {
+    title?: string
+    category?: string
+    description?: string
+    updated?: string
+    expiresAt?: string
+    why?: string
+    how?: string
+    history?: { updated: string; why: string; how: string }[]
+  } = {}
+): string {
+  const fm = [
+    '---',
+    `id: "note_${slug.slice(0, 12).padEnd(12, '0')}"`,
+    `title: ${JSON.stringify(opts.title ?? slug)}`,
+    `category: ${JSON.stringify(opts.category ?? 'reference')}`,
+    `description: ${JSON.stringify(opts.description ?? `Description ${slug}`)}`,
+    `updated: ${JSON.stringify(opts.updated ?? '2026-01-01T00:00:00.000Z')}`
+  ]
+  if (opts.expiresAt) fm.push(`expiresAt: ${JSON.stringify(opts.expiresAt)}`)
+  fm.push('source: "manual"', '---', '')
+  let out = `${fm.join('\n')}\n\n# ${opts.title ?? slug}\n\n[Current Memory]\nWhy:\n${opts.why ?? `Why ${slug}`}\n\nHow to apply:\n${opts.how ?? `How ${slug}`}\n`
+  if (opts.history && opts.history.length > 0) {
+    out += '\n[Memory History]\n'
+    out += opts.history.map((h) => `### ${h.updated}\nWhy:\n${h.why}\n\nHow to apply:\n${h.how}`).join('\n\n')
+    out += '\n'
+  }
+  return out
+}
+
+function snapshotTree(dir: string): Record<string, { size: number; mtimeMs: number; content: string }> {
+  const out: Record<string, { size: number; mtimeMs: number; content: string }> = {}
+  const walk = (current: string): void => {
+    let entries: fs.Dirent[] = []
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const absolute = path.join(current, entry.name)
+      if (entry.isDirectory()) {
+        walk(absolute)
+        continue
+      }
+      const stat = fs.statSync(absolute)
+      out[path.relative(dir, absolute)] = {
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        content: fs.readFileSync(absolute, 'utf8')
+      }
+    }
+  }
+  walk(dir)
+  return out
+}
+
+test('pm.search and pm.getNote are read-only, lenient and validate parameters', async () => {
+  const env = makeTempEnv()
+  const normalizedProject = normalizeRepoPath(env.projectPath)
+  const id = projectIdFor(normalizedProject)
+  ensureProject({ path: normalizedProject, name: 'Demo Repo' }, env.root)
+  writeWorkerTopic(
+    env.root,
+    id,
+    'active-current',
+    workerTopic('active-current', {
+      title: 'Active current rule',
+      description: 'Visible quasar active rule',
+      why: 'Quasar current why',
+      how: 'Quasar current how'
+    })
+  )
+  writeWorkerTopic(
+    env.root,
+    id,
+    'history-only',
+    workerTopic('history-only', {
+      title: 'History note',
+      category: 'convention',
+      description: 'rollover notes',
+      why: 'Modern guard',
+      how: 'New steps',
+      history: [{ updated: '2025-12-01T00:00:00.000Z', why: 'Legacy quasar guard', how: 'Old steps' }]
+    })
+  )
+  writeWorkerTopic(
+    env.root,
+    id,
+    'both-note',
+    workerTopic('both-note', {
+      title: 'Quasar both',
+      description: 'Current and history quasar',
+      why: 'Quasar current rule',
+      how: 'Use quasar',
+      history: [{ updated: '2025-12-02T00:00:00.000Z', why: 'Quasar legacy rule', how: 'Old quasar' }]
+    })
+  )
+  writeWorkerTopic(
+    env.root,
+    id,
+    'expired-note',
+    workerTopic('expired-note', {
+      title: 'Expired quasar temp',
+      category: 'temp',
+      description: 'quasar expired hidden',
+      expiresAt: '2020-01-01T00:00:00.000Z',
+      why: 'quasar expired why',
+      how: 'quasar expired how'
+    })
+  )
+  writeWorkerTopic(
+    env.root,
+    id,
+    'lenient-only',
+    '---\ntitle: "Lenient Only"\ndescription: "quasar lenient broken"\nupdated: "2026-01-03T00:00:00.000Z"\n---\n\n# Lenient Only\n\nPlain prose with quasar but no markers or category.\n'
+  )
+  // Strict store browsing drops the malformed note, but search/getNote keep it.
+  assert.equal(
+    listNotes(id, env.root).some((note) => note.slug === 'lenient-only'),
+    false
+  )
+
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const projectDir = getProjectDir(id, env.root)
+    const rootDir = resolveRoot(env.root)
+    const before = snapshotTree(projectDir)
+    const metaBefore = fs.readFileSync(path.join(projectDir, 'project.json'), 'utf8')
+
+    const def = await worker.request('pm.search', { projectId: id, query: 'quasar' })
+    assert.deepEqual(def.items.map((item) => item.slug).sort(), [
+      'active-current',
+      'both-note',
+      'lenient-only'
+    ])
+    assert.equal(def.total, 3)
+    assert.equal(def.expiredHidden, 1)
+    for (const item of def.items) {
+      assert.deepEqual(Object.keys(item).sort(), [
+        'category',
+        'expiresAt',
+        'score',
+        'slug',
+        'snippet',
+        'title',
+        'updated'
+      ])
+    }
+
+    const withHistory = await worker.request('pm.search', {
+      projectId: id,
+      query: 'quasar',
+      includeHistory: true
+    })
+    const bySlug = new Map(withHistory.items.map((item) => [item.slug, item]))
+    assert.equal(bySlug.get('history-only')?.matchedIn, 'history')
+    assert.match(bySlug.get('history-only')?.snippet ?? '', /Legacy quasar guard/)
+    assert.equal(bySlug.get('both-note')?.matchedIn, 'both')
+    assert.equal(bySlug.get('active-current')?.matchedIn, 'current')
+    assert.equal(bySlug.get('lenient-only')?.matchedIn, 'current')
+    assert.equal(withHistory.expiredHidden, 1)
+
+    const withExpired = await worker.request('pm.search', {
+      projectId: id,
+      query: 'quasar',
+      includeExpired: true
+    })
+    assert.ok(withExpired.items.some((item) => item.slug === 'expired-note'))
+    assert.equal(withExpired.expiredHidden, 0)
+
+    const limited = await worker.request('pm.search', { projectId: id, query: 'quasar', limit: 1 })
+    assert.equal(limited.items.length, 1)
+    assert.equal(limited.total, 3)
+    assert.equal(limited.expiredHidden, 1)
+
+    const tempDefault = await worker.request('pm.search', {
+      projectId: id,
+      query: 'quasar',
+      category: 'temp'
+    })
+    assert.deepEqual(tempDefault.items, [])
+    assert.equal(tempDefault.expiredHidden, 1)
+    const tempIncluded = await worker.request('pm.search', {
+      projectId: id,
+      query: 'quasar',
+      category: 'temp',
+      includeExpired: true
+    })
+    assert.deepEqual(tempIncluded.items.map((item) => item.slug), ['expired-note'])
+
+    const referenceOnly = await worker.request('pm.search', {
+      projectId: id,
+      query: 'quasar',
+      category: 'reference'
+    })
+    assert.deepEqual(referenceOnly.items.map((item) => item.slug).sort(), [
+      'active-current',
+      'both-note',
+      'lenient-only'
+    ])
+    assert.equal(referenceOnly.expiredHidden, 0)
+
+    const orQuery = await worker.request('pm.search', { projectId: id, query: 'visible rollover' })
+    assert.deepEqual(orQuery.items.map((item) => item.slug).sort(), ['active-current', 'history-only'])
+
+    const unknown = await worker.request('pm.search', { projectId: 'unknown-12345678', query: 'quasar' })
+    assert.deepEqual(unknown, { items: [], total: 0, expiredHidden: 0 })
+    assert.equal(fs.existsSync(path.join(rootDir, 'unknown-12345678')), false)
+
+    for (const bad of [
+      { projectId: id, query: '   ' },
+      { projectId: '', query: 'quasar' },
+      { projectId: id, query: 'quasar', limit: 0 },
+      { projectId: id, query: 'quasar', limit: 501 },
+      { projectId: id, query: 'quasar', limit: 1.5 },
+      { projectId: id, query: 'quasar', limit: '10' },
+      { projectId: id, query: 'quasar', category: 'bogus' },
+      { projectId: id, query: 'quasar', includeHistory: 'yes' },
+      { projectId: id, query: 'quasar', includeExpired: 1 },
+      { projectId: '../evil', query: 'quasar' }
+    ]) {
+      await assert.rejects(
+        () => worker.request('pm.search', bad as any),
+        (error: any) => error?.code === 'invalid_params',
+        JSON.stringify(bad)
+      )
+    }
+
+    const got = await worker.request('pm.getNote', { projectId: id, slug: 'lenient-only' })
+    assert.equal(got.slug, 'lenient-only')
+    assert.equal(got.title, 'Lenient Only')
+    assert.equal(got.category, 'reference')
+    assert.equal(got.description, 'quasar lenient broken')
+    assert.equal(got.updated, '2026-01-03T00:00:00.000Z')
+    assert.equal(got.expiresAt, null)
+    assert.equal(got.why, '')
+    assert.equal(got.how, '')
+    assert.equal(got.expired, false)
+    assert.equal(
+      got.content,
+      fs.readFileSync(path.join(projectDir, 'topics', 'lenient-only.md'), 'utf8')
+    )
+
+    const expiredNote = await worker.request('pm.getNote', { projectId: id, slug: 'expired-note' })
+    assert.equal(expiredNote.expired, true)
+    assert.equal(expiredNote.expiresAt, '2020-01-01T00:00:00.000Z')
+
+    for (const badSlug of ['../escape', 'UPPER', '', 'a/b']) {
+      await assert.rejects(
+        () => worker.request('pm.getNote', { projectId: id, slug: badSlug }),
+        (error: any) => error?.code === 'invalid_params',
+        badSlug
+      )
+    }
+    await assert.rejects(
+      () => worker.request('pm.getNote', { projectId: id, slug: 'missing-note' }),
+      (error: any) => error?.code === 'action_failed'
+    )
+    await assert.rejects(
+      () => worker.request('pm.getNote', { projectId: 'unknown-12345678', slug: 'anything' }),
+      (error: any) => error?.code === 'action_failed'
+    )
+
+    // Both RPCs are strictly read-only: no file bytes, mtimes or project.json change.
+    const after = snapshotTree(projectDir)
+    assert.deepEqual(after, before)
+    assert.equal(fs.readFileSync(path.join(projectDir, 'project.json'), 'utf8'), metaBefore)
+    const metaAfter = JSON.parse(metaBefore) as { worktreePaths: string[] }
+    assert.equal(metaAfter.worktreePaths.includes(normalizeRepoPath(env.worktreePath)), false)
+
+    // detail.index is rendered live from topics instead of the persisted MEMORY.md.
+    fs.writeFileSync(path.join(projectDir, 'MEMORY.md'), 'GARBAGE STORED INDEX')
+    writeWorkerTopic(
+      env.root,
+      id,
+      'external-edit',
+      workerTopic('external-edit', { title: 'External Edit', description: 'Added outside store' })
+    )
+    const detail = await worker.request('pm.getProject', {
+      projectId: id,
+      path: env.projectPath,
+      name: 'Demo Repo'
+    })
+    assert.ok(detail.index.includes('External Edit'))
+    assert.ok(detail.index.includes('Lenient Only'))
+    assert.equal(detail.index.includes('Expired quasar temp'), false)
+    assert.equal(detail.index.includes('GARBAGE STORED INDEX'), false)
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('installCliHelper deploys core then entry, upgrades, reports installed and fails safely', async () => {
+  const env = makeTempEnv()
+  const rootDir = resolveRoot(env.root)
+  const binDir = path.join(rootDir, 'bin')
+  fs.mkdirSync(binDir, { recursive: true })
+  // Simulate an older single-file install: only a stale pmem.mjs exists.
+  fs.writeFileSync(path.join(binDir, 'pmem.mjs'), '// legacy single-file entry\n')
+
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+    const expectedCore = fs.readFileSync(path.join(repoRoot, 'scripts', 'pmem-core.mjs'))
+    const expectedEntry = fs.readFileSync(path.join(repoRoot, 'scripts', 'pmem.mjs'))
+    const corePath = path.join(binDir, 'pmem-core.mjs')
+    const entryPath = path.join(binDir, 'pmem.mjs')
+
+    // activate() upgraded the legacy install with both files.
+    assert.equal(fs.readFileSync(corePath).equals(expectedCore), true)
+    assert.equal(fs.readFileSync(entryPath).equals(expectedEntry), true)
+    assert.notEqual(fs.statSync(entryPath).mode & 0o111, 0)
+
+    const help = spawnSync(process.execPath, [entryPath, '--help'], {
+      encoding: 'utf8',
+      env: { ...process.env, ORCA_PROJECT_MEMORY_HOME: env.root },
+      timeout: 30000,
+      windowsHide: true
+    })
+    assert.equal(help.status, 0, help.stderr)
+    assert.match(help.stdout, /Usage: pmem/)
+
+    const upToDate = await worker.request('pm.installCli')
+    assert.deepEqual(upToDate, { path: entryPath, installed: false })
+
+    // Tamper only pmem-core.mjs: it is resynced and installed reports true.
+    fs.writeFileSync(corePath, '// stale core\n')
+    const coreOnly = await worker.request('pm.installCli')
+    assert.deepEqual(coreOnly, { path: entryPath, installed: true })
+    assert.equal(fs.readFileSync(corePath).equals(expectedCore), true)
+    assert.equal(fs.readFileSync(entryPath).equals(expectedEntry), true)
+
+    // Tamper only pmem.mjs.
+    fs.writeFileSync(entryPath, '// stale entry\n')
+    const entryOnly = await worker.request('pm.installCli')
+    assert.deepEqual(entryOnly, { path: entryPath, installed: true })
+    assert.equal(fs.readFileSync(entryPath).equals(expectedEntry), true)
+
+    // Missing core is added back.
+    fs.rmSync(corePath)
+    const missingCore = await worker.request('pm.installCli')
+    assert.equal(missingCore.installed, true)
+    assert.equal(fs.readFileSync(corePath).equals(expectedCore), true)
+
+    // Simulate a core write/rename failure (a directory blocks the rename); pmem.mjs must stay
+    // untouched and no temp file may be left behind.
+    fs.rmSync(corePath)
+    fs.mkdirSync(corePath)
+    fs.writeFileSync(path.join(corePath, 'blocker'), 'x')
+    fs.writeFileSync(entryPath, '// OLD_ENTRY_MUST_SURVIVE\n')
+    await assert.rejects(
+      () => worker.request('pm.installCli'),
+      (error: any) => error?.code === 'action_failed'
+    )
+    assert.equal(fs.readFileSync(entryPath, 'utf8'), '// OLD_ENTRY_MUST_SURVIVE\n')
+    assert.equal(
+      fs.readdirSync(binDir).some((name) => name.includes('.tmp')),
+      false
+    )
+
+    // A fresh directory installs both files.
+    fs.rmSync(binDir, { recursive: true, force: true })
+    const fresh = await worker.request('pm.installCli')
+    assert.deepEqual(fresh, { path: entryPath, installed: true })
+    assert.equal(fs.readFileSync(corePath).equals(expectedCore), true)
+    assert.equal(fs.readFileSync(entryPath).equals(expectedEntry), true)
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('pm.deleteNotesBatch deletes existing notes in one batch, reports missing slugs and broadcasts once', async () => {
+  const env = makeTempEnv()
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Demo Repo', enabled: true },
+    env.root
+  )
+  const seedTime = new Date('2026-12-30T00:00:00.000Z')
+  for (const [slug, title] of [
+    ['batch-a', 'Batch A'],
+    ['batch-b', 'Batch B'],
+    ['batch-c', 'Batch C']
+  ]) {
+    saveNote(
+      stored.id,
+      {
+        slug,
+        title,
+        category: 'reference',
+        description: `${title} description`,
+        why: `${title} why`,
+        how: `${title} how`
+      },
+      { root: env.root, now: seedTime, commit: true }
+    )
+  }
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const changedCount = () =>
+      worker.posts.filter(
+        (post) =>
+          post.event === 'pm.changed' &&
+          (post.payload as { projectId?: string } | undefined)?.projectId === stored.id
+      ).length
+    const beforePosts = changedCount()
+    const beforeHistory = getHistory(stored.id, 50, env.root).length
+
+    const result = await worker.request('pm.deleteNotesBatch', {
+      projectId: stored.id,
+      slugs: ['batch-a', 'batch-b', 'batch-a', 'missing-one']
+    })
+    assert.equal(result.requested, 3)
+    assert.equal(result.deletedCount, 2)
+    assert.deepEqual(result.missingSlugs, ['missing-one'])
+    assert.match(result.commit ?? '', /^[0-9a-f]{40}$/)
+    assert.deepEqual(result.detail.notes.map((note) => note.slug), ['batch-c'])
+    assert.equal(result.detail.trash.length, 2)
+    assert.deepEqual(
+      listNotes(stored.id, env.root).map((note) => note.slug),
+      ['batch-c']
+    )
+    assert.deepEqual(
+      listTrash(stored.id, env.root).map((entry) => entry.slug).sort(),
+      ['batch-a', 'batch-b']
+    )
+    assert.equal(getHistory(stored.id, 50, env.root).length, beforeHistory + 1)
+    assert.equal(getHistory(stored.id, 50, env.root)[0].subject, 'mem: delete 2 notes')
+    assert.equal(changedCount(), beforePosts + 1)
+
+    const afterFirstHistory = getHistory(stored.id, 50, env.root).length
+    const afterFirstPosts = changedCount()
+    const allMissing = await worker.request('pm.deleteNotesBatch', {
+      projectId: stored.id,
+      slugs: ['missing-x', 'missing-y']
+    })
+    assert.equal(allMissing.requested, 2)
+    assert.equal(allMissing.deletedCount, 0)
+    assert.deepEqual(allMissing.missingSlugs, ['missing-x', 'missing-y'])
+    assert.equal(allMissing.commit, null)
+    assert.equal(getHistory(stored.id, 50, env.root).length, afterFirstHistory)
+    assert.equal(changedCount(), afterFirstPosts)
+
+    const rejected = await worker.request('pm.deleteNotesBatch', {
+      projectId: stored.id,
+      slugs: ['batch-c'],
+      reject: true
+    })
+    assert.equal(rejected.deletedCount, 1)
+    assert.equal(rejected.detail.notes.length, 0)
+    assert.equal(rejected.detail.rejected.some((entry) => entry.title === 'Batch C'), true)
+    assert.equal(
+      rejected.detail.trash.some((entry) => entry.slug === 'batch-c' && entry.reason === 'rejected'),
+      true
+    )
+    assert.equal(changedCount(), afterFirstPosts + 1)
+
+    const invalidInputs: any[] = [
+      { projectId: stored.id, slugs: [] },
+      { projectId: stored.id, slugs: Array.from({ length: 501 }, (_, i) => `slug-${i}`) },
+      { projectId: stored.id, slugs: ['../x'] },
+      { projectId: stored.id, slugs: ['UPPER'] },
+      { projectId: stored.id, slugs: [123] },
+      { projectId: stored.id, slugs: ['batch-c'], reject: 'yes' },
+      { projectId: '', slugs: ['batch-c'] },
+      { projectId: 'unknown-12345678', slugs: ['batch-c'] }
+    ]
+    for (const bad of invalidInputs) {
+      await assert.rejects(
+        () => worker.request('pm.deleteNotesBatch', bad),
+        (error: any) => error?.code === 'invalid_params',
+        JSON.stringify(bad).slice(0, 120)
+      )
+    }
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('pm.restoreTrashBatch restores valid items, clears rejected, renames conflicts and supports all', async () => {
+  const env = makeTempEnv()
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Demo Repo', enabled: true },
+    env.root
+  )
+  const seedTime = new Date('2026-12-30T00:00:00.000Z')
+  const noteSeed = (slug: string, title: string) => ({
+    slug,
+    title,
+    category: 'reference' as const,
+    description: `${title} description`,
+    why: `${title} why`,
+    how: `${title} how`
+  })
+  for (const [slug, title] of [
+    ['restore-a', 'Restore A'],
+    ['restore-b', 'Restore B'],
+    ['conflict-note', 'Conflict Old'],
+    ['expired-trash-note', 'Expired Trash']
+  ]) {
+    saveNote(stored.id, noteSeed(slug, title), { root: env.root, now: seedTime, commit: true })
+  }
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const changedCount = () =>
+      worker.posts.filter(
+        (post) =>
+          post.event === 'pm.changed' &&
+          (post.payload as { projectId?: string } | undefined)?.projectId === stored.id
+      ).length
+
+    await worker.request('pm.deleteNotesBatch', {
+      projectId: stored.id,
+      slugs: ['restore-a'],
+      reject: true
+    })
+    await worker.request('pm.deleteNotesBatch', { projectId: stored.id, slugs: ['restore-b'] })
+    await worker.request('pm.deleteNotesBatch', { projectId: stored.id, slugs: ['conflict-note'] })
+    saveNote(stored.id, noteSeed('conflict-note', 'Conflict Replacement'), {
+      root: env.root,
+      now: seedTime,
+      commit: true
+    })
+    const expiredDeleted = deleteNote(stored.id, 'expired-trash-note', {
+      root: env.root,
+      now: new Date('2020-01-01T00:00:00.000Z'),
+      commit: false
+    })
+    const bySlug = new Map(
+      listTrash(stored.id, env.root).map((entry) => [entry.slug, entry.trashId])
+    )
+    const historyBefore = getHistory(stored.id, 50, env.root).length
+    const postsBefore = changedCount()
+
+    const restored = await worker.request('pm.restoreTrashBatch', {
+      projectId: stored.id,
+      trashIds: [
+        bySlug.get('restore-a')!,
+        bySlug.get('restore-b')!,
+        bySlug.get('conflict-note')!,
+        bySlug.get('restore-a')!,
+        'missing-trash-id',
+        expiredDeleted.trash.trashId
+      ]
+    })
+    assert.equal(restored.requested, 5)
+    assert.equal(restored.restoredCount, 3)
+    assert.equal(restored.failedCount, 2)
+    assert.deepEqual(restored.restoredSlugs.slice().sort(), [
+      'conflict-note-2',
+      'restore-a',
+      'restore-b'
+    ])
+    assert.match(restored.commit ?? '', /^[0-9a-f]{40}$/)
+    assert.equal(getHistory(stored.id, 50, env.root).length, historyBefore + 1)
+    assert.equal(getHistory(stored.id, 50, env.root)[0].subject, 'restore: 3 memories')
+    const restoredSlugs = restored.detail.notes.map((note) => note.slug)
+    assert.ok(restoredSlugs.includes('restore-a'))
+    assert.ok(restoredSlugs.includes('restore-b'))
+    assert.ok(restoredSlugs.includes('conflict-note'))
+    assert.ok(restoredSlugs.includes('conflict-note-2'))
+    assert.equal(restored.detail.rejected.some((entry) => entry.title === 'Restore A'), false)
+    assert.equal(changedCount(), postsBefore + 1)
+
+    // all: true targets every recoverable active trash entry (expired leftovers are excluded).
+    saveNote(stored.id, noteSeed('all-restore-a', 'All Restore A'), {
+      root: env.root,
+      now: seedTime,
+      commit: true
+    })
+    saveNote(stored.id, noteSeed('all-restore-b', 'All Restore B'), {
+      root: env.root,
+      now: seedTime,
+      commit: true
+    })
+    await worker.request('pm.deleteNotesBatch', {
+      projectId: stored.id,
+      slugs: ['all-restore-a', 'all-restore-b']
+    })
+    assert.equal(listTrash(stored.id, env.root).length, 2)
+    const allPostsBefore = changedCount()
+    const allRestored = await worker.request('pm.restoreTrashBatch', {
+      projectId: stored.id,
+      all: true
+    })
+    assert.equal(allRestored.requested, 2)
+    assert.equal(allRestored.restoredCount, 2)
+    assert.equal(allRestored.failedCount, 0)
+    assert.deepEqual(allRestored.restoredSlugs.slice().sort(), ['all-restore-a', 'all-restore-b'])
+    assert.equal(getHistory(stored.id, 50, env.root)[0].subject, 'restore: 2 memories')
+    assert.equal(changedCount(), allPostsBefore + 1)
+
+    const historyAfterAll = getHistory(stored.id, 50, env.root).length
+    const postsAfterAll = changedCount()
+    const noneRestored = await worker.request('pm.restoreTrashBatch', {
+      projectId: stored.id,
+      trashIds: ['missing-only']
+    })
+    assert.equal(noneRestored.requested, 1)
+    assert.equal(noneRestored.restoredCount, 0)
+    assert.equal(noneRestored.failedCount, 1)
+    assert.deepEqual(noneRestored.restoredSlugs, [])
+    assert.equal(noneRestored.commit, null)
+    assert.equal(getHistory(stored.id, 50, env.root).length, historyAfterAll)
+    assert.equal(changedCount(), postsAfterAll)
+
+    // all: true wins over trashIds and tolerates an empty active trash list.
+    const emptyAll = await worker.request('pm.restoreTrashBatch', {
+      projectId: stored.id,
+      all: true,
+      trashIds: ['../ignored']
+    })
+    assert.equal(emptyAll.requested, 0)
+    assert.equal(emptyAll.restoredCount, 0)
+    assert.equal(emptyAll.failedCount, 0)
+    assert.equal(emptyAll.commit, null)
+    assert.equal(changedCount(), postsAfterAll)
+
+    const invalidInputs: any[] = [
+      { projectId: stored.id },
+      { projectId: stored.id, trashIds: [] },
+      { projectId: stored.id, all: 'yes' },
+      { projectId: stored.id, trashIds: Array.from({ length: 501 }, (_, i) => `trash-${i}`) },
+      { projectId: stored.id, trashIds: ['../x'] },
+      { projectId: stored.id, trashIds: [123] },
+      { projectId: '', trashIds: ['missing-only'] },
+      { projectId: 'unknown-12345678', trashIds: ['missing-only'] }
+    ]
+    for (const bad of invalidInputs) {
+      await assert.rejects(
+        () => worker.request('pm.restoreTrashBatch', bad),
+        (error: any) => error?.code === 'invalid_params',
+        JSON.stringify(bad).slice(0, 120)
+      )
+    }
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+  } finally {
+    await worker.deactivate()
+    env.cleanup()
+  }
+})
+
+test('pm.purgeTrashBatch purges selected ids and clear-all, cleaning expired files without extra broadcasts', async () => {
+  const env = makeTempEnv()
+  const stored = ensureProject(
+    { path: env.projectPath, name: 'Demo Repo', enabled: true },
+    env.root
+  )
+  const seedTime = new Date('2026-12-30T00:00:00.000Z')
+  const noteSeed = (slug: string, title: string) => ({
+    slug,
+    title,
+    category: 'reference' as const,
+    description: `${title} description`,
+    why: `${title} why`,
+    how: `${title} how`
+  })
+  for (const [slug, title] of [
+    ['purge-a', 'Purge A'],
+    ['purge-b', 'Purge B'],
+    ['purge-c', 'Purge C'],
+    ['live-note', 'Live Note'],
+    ['purge-expired', 'Purge Expired']
+  ]) {
+    saveNote(stored.id, noteSeed(slug, title), { root: env.root, now: seedTime, commit: false })
+  }
+  const host = mockHost({ results: projectResults(env) })
+  const worker = await mountWorker(main, { host })
+  try {
+    const changedCount = () =>
+      worker.posts.filter(
+        (post) =>
+          post.event === 'pm.changed' &&
+          (post.payload as { projectId?: string } | undefined)?.projectId === stored.id
+      ).length
+    await worker.request('pm.deleteNotesBatch', {
+      projectId: stored.id,
+      slugs: ['purge-a', 'purge-b', 'purge-c']
+    })
+    const trashDir = path.join(getProjectDir(stored.id, env.root), 'trash')
+    const bySlug = new Map(
+      listTrash(stored.id, env.root).map((entry) => [entry.slug, entry.trashId])
+    )
+    const idA = bySlug.get('purge-a')!
+    const postsBefore = changedCount()
+
+    const selected = await worker.request('pm.purgeTrashBatch', {
+      projectId: stored.id,
+      trashIds: [idA, 'missing-trash-id', idA]
+    })
+    assert.equal(selected.requested, 2)
+    assert.equal(selected.removedCount, 1)
+    assert.equal(selected.detail.trash.length, 2)
+    assert.equal(changedCount(), postsBefore + 1)
+    assert.deepEqual(
+      listTrash(stored.id, env.root).map((entry) => entry.slug).sort(),
+      ['purge-b', 'purge-c']
+    )
+    assert.equal(
+      listNotes(stored.id, env.root).some((note) => note.slug === 'live-note'),
+      true
+    )
+
+    const idempotentPosts = changedCount()
+    const missingOnly = await worker.request('pm.purgeTrashBatch', {
+      projectId: stored.id,
+      trashIds: [idA, 'missing-only']
+    })
+    assert.equal(missingOnly.requested, 2)
+    assert.equal(missingOnly.removedCount, 0)
+    assert.equal(changedCount(), idempotentPosts)
+
+    const invalidInputs: any[] = [
+      { projectId: stored.id },
+      { projectId: stored.id, trashIds: [] },
+      { projectId: stored.id, all: 'yes' },
+      { projectId: stored.id, trashIds: Array.from({ length: 501 }, (_, i) => `trash-${i}`) },
+      { projectId: stored.id, trashIds: ['../x'] },
+      { projectId: stored.id, trashIds: [123] },
+      { projectId: '', trashIds: ['missing-only'] },
+      { projectId: 'unknown-12345678', trashIds: ['missing-only'] }
+    ]
+    for (const bad of invalidInputs) {
+      await assert.rejects(
+        () => worker.request('pm.purgeTrashBatch', bad),
+        (error: any) => error?.code === 'invalid_params',
+        JSON.stringify(bad).slice(0, 120)
+      )
+    }
+
+    // Build detail purges expired trash as housekeeping, so create the expired residue right before clear-all.
+    const expiredDeleted = deleteNote(stored.id, 'purge-expired', {
+      root: env.root,
+      now: new Date('2020-01-01T00:00:00.000Z'),
+      commit: false
+    })
+    const expiredId = expiredDeleted.trash.trashId
+    assert.equal(fs.existsSync(path.join(trashDir, `${expiredId}.json`)), true)
+
+    // all: true takes precedence over trashIds and removes expired orphan entries too.
+    const allPosts = changedCount()
+    const cleared = await worker.request('pm.purgeTrashBatch', {
+      projectId: stored.id,
+      all: true,
+      trashIds: ['../ignored']
+    })
+    assert.equal(cleared.requested, 3)
+    assert.equal(cleared.removedCount, 3)
+    assert.equal(cleared.detail.trash.length, 0)
+    assert.equal(listTrash(stored.id, env.root).length, 0)
+    assert.equal(fs.existsSync(path.join(trashDir, `${expiredId}.json`)), false)
+    assert.equal(
+      fs.readdirSync(trashDir).filter((name) => name.endsWith('.json') || name.endsWith('.md')).length,
+      0
+    )
+    assert.equal(changedCount(), allPosts + 1)
+    assert.equal(
+      listNotes(stored.id, env.root).some((note) => note.slug === 'live-note'),
+      true
+    )
+
+    const emptyPosts = changedCount()
+    const empty = await worker.request('pm.purgeTrashBatch', {
+      projectId: stored.id,
+      all: true
+    })
+    assert.equal(empty.requested, 0)
+    assert.equal(empty.removedCount, 0)
+    assert.equal(changedCount(), emptyPosts)
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
   } finally {
     await worker.deactivate()
     env.cleanup()

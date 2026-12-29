@@ -181,6 +181,14 @@ const EN = {
   'note.searchLabel': 'Search memories',
   'note.searchPlaceholder': 'Search title, slug or text',
   'note.listLabel': 'Memories',
+  'search.includeHistory': 'Include history revisions',
+  'search.searching': 'Searching…',
+  'search.error': 'Search failed: {message}',
+  'search.matchedHistory': 'History',
+  'search.matchedBoth': '+History',
+  'search.expiredHidden': '{n} expired temp memories hidden · Show',
+  'search.expiredIncluded': 'Expired temp memories included · Hide',
+  'search.readOnlyNotice': 'Incomplete note: read-only view (edit the Markdown file directly to change it)',
   'note.projectLabel': 'Project',
   'note.projectPlaceholder': 'Choose a project',
   'note.projectPath': 'Project path: {path}',
@@ -357,6 +365,12 @@ const EN = {
   'notice.cliNotInstalled': 'CLI helper was not installed at {path}.',
   'notice.trashRestored': 'Restored memory: {title}',
   'notice.trashPurged': 'Permanently deleted: {title}',
+  'notice.trashRestoredBatch': 'Restored {n} memories',
+  'notice.trashRestoreFailed': '{n} could not be restored',
+  'notice.trashPurgedBatch': 'Permanently deleted {n} memories',
+  'notice.trashCleared': 'Emptied trash ({n} items)',
+  'notice.notesTrashedBatch': 'Moved {n} memories to trash',
+  'notice.notesTrashMissing': '{n} no longer existed',
 
   // Rules tab
   'rules.heading': 'Extraction rules',
@@ -639,6 +653,28 @@ const EN = {
   'trash.purging': 'Deleting…',
   'trash.contentLabel': 'Deleted content',
   'trash.listLabel': 'Recycled memories',
+  'trash.open': 'Trash',
+  'trash.back': 'Back',
+  'trash.viewDesc': 'Deleted memories stay here for 7 days and can be restored anytime.',
+  'trash.emptyTitle': 'Trash is empty',
+  'trash.restoreSelected': 'Restore selected',
+  'trash.purgeSelected': 'Delete selected',
+  'trash.purgeAll': 'Empty trash',
+  'trash.confirmPurgeSelected': 'Permanently delete the selected {n} memories? This cannot be undone.',
+  'trash.confirmPurgeSelectedButton': 'Confirm delete',
+  'trash.confirmPurgeAll': 'Empty all {n} items from trash? Everything is permanently deleted.',
+  'trash.confirmPurgeAllButton': 'Empty all',
+
+  // Selection & batch actions
+  'batch.selectAll': 'Select all',
+  'batch.selected': '{n} selected',
+  'batch.selectItem': 'Select {title}',
+  'noteBatch.toggle': 'Select',
+  'noteBatch.label': 'Batch actions',
+  'noteBatch.cancel': 'Cancel select',
+  'noteBatch.delete': 'Move to trash',
+  'noteBatch.confirmDelete': 'Move the selected {n} memories to trash (recoverable for 7 days).',
+  'noteBatch.confirmDeleteButton': 'Move to trash',
 
   // Note form validation
   'noteForm.errorTitleRequired': 'Title is required.',
@@ -789,6 +825,14 @@ const ZH = {
   'note.searchLabel': '搜索记忆',
   'note.searchPlaceholder': '按标题、标识或正文搜索',
   'note.listLabel': '记忆列表',
+  'search.includeHistory': '含历史修订',
+  'search.searching': '搜索中…',
+  'search.error': '搜索失败：{message}',
+  'search.matchedHistory': '历史',
+  'search.matchedBoth': '含历史',
+  'search.expiredHidden': '已隐藏 {n} 条已过期临时记忆 · 点击显示',
+  'search.expiredIncluded': '已显示过期临时记忆 · 点击隐藏',
+  'search.readOnlyNotice': '格式不完整的条目仅支持只读查看（如需修改请直接编辑对应 Markdown 文件）',
   'note.projectLabel': '项目',
   'note.projectPlaceholder': '选择项目',
   'note.projectPath': '项目路径：{path}',
@@ -958,6 +1002,12 @@ const ZH = {
   'notice.cliNotInstalled': 'CLI 助手未安装到 {path}。',
   'notice.trashRestored': '已恢复记忆：{title}',
   'notice.trashPurged': '已彻底删除：{title}',
+  'notice.trashRestoredBatch': '已恢复 {n} 条记忆',
+  'notice.trashRestoreFailed': '{n} 条未能恢复',
+  'notice.trashPurgedBatch': '已彻底删除 {n} 条记忆',
+  'notice.trashCleared': '已清空回收站（{n} 条）',
+  'notice.notesTrashedBatch': '已将 {n} 条移入回收站',
+  'notice.notesTrashMissing': '{n} 条已不存在',
 
   // Rules tab
   'rules.heading': '提炼规则',
@@ -1226,6 +1276,28 @@ const ZH = {
   'trash.purging': '删除中…',
   'trash.contentLabel': '已删除正文',
   'trash.listLabel': '回收站条目',
+  'trash.open': '回收站',
+  'trash.back': '返回',
+  'trash.viewDesc': '已删除的记忆会保留 7 天，可随时恢复找回。',
+  'trash.emptyTitle': '回收站为空',
+  'trash.restoreSelected': '恢复所选',
+  'trash.purgeSelected': '删除所选',
+  'trash.purgeAll': '清空回收站',
+  'trash.confirmPurgeSelected': '确认彻底删除所选 {n} 条？删除后不可恢复。',
+  'trash.confirmPurgeSelectedButton': '确认删除',
+  'trash.confirmPurgeAll': '确认清空回收站全部 {n} 条？全部永久删除、不可恢复。',
+  'trash.confirmPurgeAllButton': '确认清空全部',
+
+  // Selection & batch actions
+  'batch.selectAll': '全选',
+  'batch.selected': '已选 {n}',
+  'batch.selectItem': '选择 {title}',
+  'noteBatch.toggle': '多选',
+  'noteBatch.label': '批量操作',
+  'noteBatch.cancel': '取消多选',
+  'noteBatch.delete': '移入回收站',
+  'noteBatch.confirmDelete': '将所选 {n} 条移入回收站（7 天内可找回）。',
+  'noteBatch.confirmDeleteButton': '确认移入',
 
   // Note form validation
   'noteForm.errorTitleRequired': '请填写标题。',
@@ -2278,6 +2350,228 @@ export function filterNotes(notes, search, category) {
     const fields = [note.title, note.slug, note.description, note.why, note.how]
     return fields.some((value) => searchableText(value).includes(query))
   })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote search (pm.search) view model helpers
+// ---------------------------------------------------------------------------------------------
+
+export function isSearchActive(query) {
+  return typeof query === 'string' && query.trim().length > 0
+}
+
+export function buildSearchRequestPayload(input) {
+  const source = input && typeof input === 'object' ? input : {}
+  const ref = source.ref && typeof source.ref === 'object' ? source.ref : {}
+  const projectId = typeof ref.projectId === 'string' ? ref.projectId.trim() : ''
+  const query = typeof source.query === 'string' ? source.query.trim() : ''
+  if (!projectId || !query) return null
+  const payload = { projectId, query }
+  if (typeof ref.path === 'string' && ref.path) payload.path = ref.path
+  if (typeof ref.name === 'string' && ref.name) payload.name = ref.name
+  const limit =
+    typeof source.limit === 'number' && Number.isFinite(source.limit) && source.limit > 0
+      ? Math.floor(source.limit)
+      : 200
+  payload.limit = limit
+  payload.includeHistory = source.includeHistory === true
+  payload.includeExpired = source.includeExpired === true
+  payload.category = CATEGORY_FILTERS.includes(source.category) ? source.category : 'all'
+  return payload
+}
+
+function normalizeSearchMatchedIn(value) {
+  if (value === 'current' || value === 'both' || value === 'history') return value
+  return ''
+}
+
+function normalizeSearchCategory(value) {
+  return CATEGORIES.includes(value) ? value : ''
+}
+
+export function normalizeSearchResults(response) {
+  const source = response && typeof response === 'object' ? response : {}
+  const rawItems = Array.isArray(source.items) ? source.items : []
+  const items = []
+  for (const raw of rawItems) {
+    if (!raw || typeof raw !== 'object') continue
+    const slug = typeof raw.slug === 'string' ? raw.slug : ''
+    if (!slug) continue
+    items.push({
+      slug,
+      title: typeof raw.title === 'string' ? raw.title : '',
+      category: normalizeSearchCategory(raw.category),
+      score: typeof raw.score === 'number' && Number.isFinite(raw.score) ? raw.score : 0,
+      snippet: typeof raw.snippet === 'string' ? raw.snippet : '',
+      expiresAt: typeof raw.expiresAt === 'string' && raw.expiresAt ? raw.expiresAt : null,
+      updated: typeof raw.updated === 'string' ? raw.updated : '',
+      matchedIn: normalizeSearchMatchedIn(raw.matchedIn)
+    })
+  }
+  const total =
+    typeof source.total === 'number' && Number.isFinite(source.total) && source.total >= 0
+      ? Math.floor(source.total)
+      : items.length
+  const expiredHidden =
+    typeof source.expiredHidden === 'number' &&
+    Number.isFinite(source.expiredHidden) &&
+    source.expiredHidden > 0
+      ? Math.floor(source.expiredHidden)
+      : 0
+  return { items, total, expiredHidden }
+}
+
+export function noteFromSearchDetail(note, now = Date.now()) {
+  if (!note || typeof note !== 'object') return null
+  const slug = typeof note.slug === 'string' ? note.slug : ''
+  if (!slug) return null
+  const expiresAt = typeof note.expiresAt === 'string' && note.expiresAt ? note.expiresAt : null
+  const parsed = expiresAt ? Date.parse(expiresAt) : NaN
+  const expired =
+    typeof note.expired === 'boolean' ? note.expired : Number.isFinite(parsed) && parsed <= now
+  return {
+    slug,
+    title: typeof note.title === 'string' ? note.title : '',
+    category: normalizeSearchCategory(note.category),
+    description: typeof note.description === 'string' ? note.description : '',
+    updated: typeof note.updated === 'string' ? note.updated : '',
+    expiresAt,
+    why: typeof note.why === 'string' ? note.why : '',
+    how: typeof note.how === 'string' ? note.how : '',
+    content: typeof note.content === 'string' ? note.content : '',
+    expired
+  }
+}
+
+export function isLocalWritableNote(notes, slug) {
+  if (!Array.isArray(notes) || typeof slug !== 'string' || !slug) return false
+  return notes.some((note) => note && typeof note === 'object' && note.slug === slug)
+}
+
+export function isSearchComposingEvent(composingState, eventIsComposing) {
+  if (typeof eventIsComposing === 'boolean') return eventIsComposing
+  return composingState === true
+}
+
+export function buildSearchItemsView(items, localNotes, fetchedNotes) {
+  const localBySlug = new Map()
+  if (Array.isArray(localNotes)) {
+    for (const note of localNotes) {
+      if (note && typeof note === 'object' && typeof note.slug === 'string' && note.slug) {
+        localBySlug.set(note.slug, note)
+      }
+    }
+  }
+  const fetched = fetchedNotes && typeof fetchedNotes === 'object' ? fetchedNotes : {}
+  const out = []
+  if (!Array.isArray(items)) return out
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue
+    const slug = typeof item.slug === 'string' ? item.slug : ''
+    if (!slug) continue
+    const local = localBySlug.get(slug)
+    if (local) {
+      out.push({ item, note: local, readOnly: false })
+      continue
+    }
+    // Anything outside the local strict list (search-only or pm.getNote filled in) is read-only:
+    // write RPCs resolve slugs against the strict list and would create duplicates or fail.
+    const cached =
+      fetched[slug] && typeof fetched[slug] === 'object' ? fetched[slug] : null
+    out.push({ item, note: cached, readOnly: true })
+  }
+  return out
+}
+
+function uniqueIdList(value) {
+  const source = value instanceof Set ? [...value] : Array.isArray(value) ? value : []
+  const out = []
+  for (const raw of source) {
+    if (typeof raw !== 'string' || !raw.trim()) continue
+    if (out.includes(raw)) continue
+    out.push(raw)
+  }
+  return out
+}
+
+export function nextSelectedIds(currentIds, allIds, action, targetId) {
+  const current = uniqueIdList(currentIds)
+  const all = uniqueIdList(allIds)
+  if (action === 'clear') return []
+  if (action === 'toggle-one') {
+    const id = typeof targetId === 'string' ? targetId : ''
+    if (!id.trim()) return current
+    if (current.includes(id)) return current.filter((item) => item !== id)
+    return [...current, id]
+  }
+  if (action === 'toggle-all') {
+    if (all.length === 0) return []
+    const allSelected = all.every((id) => current.includes(id))
+    return allSelected ? [] : all.slice()
+  }
+  return current
+}
+
+export function pruneSelectedIds(currentIds, validIds) {
+  const valid = new Set(uniqueIdList(validIds))
+  return uniqueIdList(currentIds).filter((id) => valid.has(id))
+}
+
+export function getBatchSelectionState(selectedIds, visibleIds) {
+  const selected = uniqueIdList(selectedIds)
+  const visible = uniqueIdList(visibleIds)
+  const visibleSet = new Set(visible)
+  const selectedCount = selected.filter((id) => visibleSet.has(id)).length
+  const allSelected = visible.length > 0 && selectedCount === visible.length
+  const someSelected = selectedCount > 0 && !allSelected
+  return {
+    selectedCount,
+    allSelected,
+    someSelected,
+    indeterminate: someSelected
+  }
+}
+
+export function collectBatchableNoteSlugs(input) {
+  const source = input && typeof input === 'object' ? input : {}
+  const notes = Array.isArray(source.notes) ? source.notes : []
+  if (source.searchActive === true) {
+    const items = Array.isArray(source.searchItems) ? source.searchItems : []
+    const slugs = []
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      const slug = typeof item.slug === 'string' ? item.slug : ''
+      if (!slug || !isLocalWritableNote(notes, slug)) continue
+      if (!slugs.includes(slug)) slugs.push(slug)
+    }
+    return slugs
+  }
+  const filtered = filterNotes(notes, source.search, source.category)
+  const slugs = []
+  for (const note of filtered) {
+    if (!note || typeof note !== 'object') continue
+    const slug = typeof note.slug === 'string' ? note.slug : ''
+    if (!slug || slugs.includes(slug)) continue
+    slugs.push(slug)
+  }
+  return slugs
+}
+
+export function matchedInLabelKey(matchedIn) {
+  if (matchedIn === 'history') return 'search.matchedHistory'
+  if (matchedIn === 'both') return 'search.matchedBoth'
+  return null
+}
+
+export function searchNoticeText(locale, info) {
+  const source = info && typeof info === 'object' ? info : {}
+  if (source.includeExpired === true) return translate(locale, 'search.expiredIncluded')
+  const hidden =
+    typeof source.expiredHidden === 'number' && Number.isFinite(source.expiredHidden)
+      ? Math.floor(source.expiredHidden)
+      : 0
+  if (hidden > 0) return translate(locale, 'search.expiredHidden', { n: hidden })
+  return null
 }
 
 export function emptyNoteDraft() {

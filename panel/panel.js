@@ -26,9 +26,12 @@ import {
   buildProjectUsageRows,
   buildRunsQuery,
   buildScheduleOverridePatch,
+  buildSearchItemsView,
+  buildSearchRequestPayload,
   buildSettingsPayload,
   categoryLabel,
   categoryShortLabel,
+  collectBatchableNoteSlugs,
   computePlanStats,
   consolidateStatusLine,
   consolidationJobError,
@@ -53,9 +56,12 @@ import {
   formatRelativeTime,
   formatRunMetrics,
   frequencyLabel,
+  getBatchSelectionState,
   headerStatusText,
   initialPlanSelection,
   isConsolidationJobTerminal,
+  isSearchActive,
+  isSearchComposingEvent,
   isSelectablePlanAction,
   isValidTimeOfDay,
   localizeCommitSubject,
@@ -64,11 +70,15 @@ import {
   localizePlanReason,
   localizeRunSummary,
   markPlanIgnored,
+  matchedInLabelKey,
   missedPolicyLabel,
   modeLabel,
   modelsForAgent,
+  nextSelectedIds,
   normalizeMaxNotesValue,
   normalizeRealtimeSchedule,
+  normalizeSearchResults,
+  noteFromSearchDetail,
   noteLimitStatus,
   parseDiffLines,
   parseMaxNotesInput,
@@ -79,6 +89,7 @@ import {
   projectRulesCurrentText,
   projectScheduleCurrentText,
   projectSourcesText,
+  pruneSelectedIds,
   resolveLocale,
   resultStatusLabel,
   runCountsText,
@@ -90,6 +101,7 @@ import {
   runTriggerFilterLabel,
   runTriggerLabel,
   scheduleOverrideHasValues,
+  searchNoticeText,
   selectedPlanActions,
   settingsDraftFromConfig,
   shortSha,
@@ -112,6 +124,8 @@ import {
 const LS_LANGUAGE_KEY = 'project-memory.panelLanguage'
 const TOAST_MS = 2600
 const PM_CHANGED_DEBOUNCE_MS = 200
+const SEARCH_DEBOUNCE_MS = 120
+const SEARCH_RESULT_LIMIT = 200
 
 const state = {
   localeSetting: 'auto',
@@ -128,10 +142,28 @@ const state = {
   detailError: '',
   search: '',
   filter: 'all',
+  searchIncludeHistory: false,
+  searchIncludeExpired: false,
+  searchComposing: false,
+  searchResults: null, // null | { items, total, expiredHidden }
+  searchLoading: false,
+  searchError: '',
+  searchSeq: 0,
+  searchDetailLoadingSlug: null,
+  searchDetailErrors: {},
+  searchFetchedNotes: {},
   expandedNote: null,
   expandedTrashId: null,
   restoringTrashId: null,
   purgingTrashId: null,
+  trashViewOpen: false,
+  selectedTrashIds: new Set(),
+  trashBatchBusy: false,
+  trashConfirmAction: null,
+  noteBatchMode: false,
+  selectedNoteSlugs: new Set(),
+  noteBatchConfirm: false,
+  noteBatchBusy: false,
   editor: null,
   editorError: '',
   savingNote: false,
@@ -200,6 +232,7 @@ const state = {
 }
 
 let pmChangeTimer = null
+let searchDebounceTimer = null
 let settingsSaveRunning = false
 let settingsSaveAgain = false
 let hostEventsBound = false
@@ -260,6 +293,7 @@ const ICONS = {
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
+  'chevron-left': '<path d="m15 18-6-6 6-6"/>',
   'chevron-right': '<path d="m9 18 6-6-6-6"/>',
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
   trash:
@@ -857,6 +891,14 @@ function resetProjectScopedState() {
   state.expandedTrashId = null
   state.restoringTrashId = null
   state.purgingTrashId = null
+  state.trashViewOpen = false
+  state.selectedTrashIds = new Set()
+  state.trashBatchBusy = false
+  state.trashConfirmAction = null
+  state.noteBatchMode = false
+  state.selectedNoteSlugs = new Set()
+  state.noteBatchConfirm = false
+  state.noteBatchBusy = false
   state.editor = null
   state.editorError = ''
   state.confirmDeleteSlug = null
@@ -871,6 +913,7 @@ function resetProjectScopedState() {
   state.rollbackConfirmSha = null
   resetOverrideEditingState()
   state.detailError = ''
+  resetSearchState({ resetIncludeExpired: true })
 }
 
 function globalExecutionConfig() {
@@ -1072,18 +1115,48 @@ function seedGlobalRulesFromOverview(overview, { force = false } = {}) {
   if (force) state.globalRulesDirty = false
 }
 
-function absorbDetail(detail, { forceRules = false } = {}) {
+function syncOverviewProjectSummary(projectId, detail) {
+  if (!state.overview || !Array.isArray(state.overview.projects) || !detail || typeof detail !== 'object') {
+    return
+  }
+  const targetId =
+    typeof projectId === 'string' && projectId
+      ? projectId
+      : detail.project && typeof detail.project.id === 'string'
+        ? detail.project.id
+        : ''
+  if (!targetId) return
+  const notes = Array.isArray(detail.notes) ? detail.notes : []
+  const activeCount = notes.filter((note) => note && !note.expired).length
+  const trash = Array.isArray(detail.trash) ? detail.trash.slice() : []
+  const enabled =
+    detail.project && typeof detail.project.enabled === 'boolean' ? detail.project.enabled : null
+  let changed = false
+  const projects = state.overview.projects.map((project) => {
+    if (!project || project.id !== targetId) return project
+    changed = true
+    const next = { ...project, noteCount: activeCount, trash }
+    if (enabled !== null) next.enabled = enabled
+    return next
+  })
+  if (changed) state.overview = { ...state.overview, projects }
+}
+
+function absorbDetail(detail, { forceRules = false, skipSearchRefresh = false } = {}) {
   state.detail = detail && typeof detail === 'object' ? detail : null
   state.detailLoading = false
   state.detailError = ''
+  if (state.detail) syncOverviewProjectSummary(state.selectedProjectId, state.detail)
   if (!state.detail) {
     if (forceRules) {
       resetOverrideEditingState()
       state.rulesProjectId = state.selectedProjectId
     }
+    if (!skipSearchRefresh) refreshSearchIfActive()
     return
   }
   syncOverrideDraftsFromDetail(state.detail, { force: forceRules })
+  if (!skipSearchRefresh) refreshSearchIfActive()
 }
 
 async function adoptOverview(overview, seq, options = {}) {
@@ -1097,7 +1170,8 @@ async function adoptOverview(overview, seq, options = {}) {
   if (prev && ids.has(prev)) next = prev
   else if (overview.selectedProjectId && ids.has(overview.selectedProjectId)) next = overview.selectedProjectId
   else next = (projects[0] && projects[0].id) || null
-  if (next !== prev) {
+  const projectSwitched = next !== prev
+  if (projectSwitched) {
     state.selectedProjectId = next
     state.detail = null
     state.detailLoading = false
@@ -1108,16 +1182,17 @@ async function adoptOverview(overview, seq, options = {}) {
   seedSettingsFromOverview(overview, { force: forceDrafts })
   seedGlobalRulesFromOverview(overview, { force: forceDrafts })
   if (!next) {
-    absorbDetail(null, { forceRules: forceDrafts })
+    absorbDetail(null, { forceRules: forceDrafts, skipSearchRefresh: true })
     state.detailLoading = false
     return
   }
+  if (projectSwitched) refreshSearchIfActive({ immediate: true })
   const detailFromOverview =
     overview.detail && overview.detail.project && overview.detail.project.id === next
       ? overview.detail
       : null
   if (detailFromOverview) {
-    absorbDetail(detailFromOverview, { forceRules: forceDrafts })
+    absorbDetail(detailFromOverview, { forceRules: forceDrafts, skipSearchRefresh: projectSwitched })
     void hydrateConsolidationJob(next)
     return
   }
@@ -1128,7 +1203,7 @@ async function adoptOverview(overview, seq, options = {}) {
   try {
     const detail = await req('pm.getProject', projectRef(next))
     if (seq !== state.refreshSeq || state.selectedProjectId !== next) return
-    absorbDetail(detail, { forceRules: forceDrafts })
+    absorbDetail(detail, { forceRules: forceDrafts, skipSearchRefresh: projectSwitched })
     void hydrateConsolidationJob(next)
   } catch (error) {
     if (seq === state.refreshSeq && state.selectedProjectId === next) {
@@ -1547,6 +1622,7 @@ function setView(view) {
 
 function openRunsView() {
   clearMessages()
+  resetNoteBatchState()
   setView('runs')
   render()
   void loadRuns()
@@ -1554,6 +1630,7 @@ function openRunsView() {
 
 function openGlobalSettings() {
   clearMessages()
+  resetNoteBatchState()
   setView('global-settings')
   if (state.overview && state.overview.config) {
     seedGlobalRulesFromOverview(state.overview, { force: false })
@@ -1567,6 +1644,184 @@ function goBackToProject() {
   setView('project')
   render()
   void refreshOverviewSnapshot()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Memories search: browse mode (local filterNotes) vs search mode (remote pm.search)
+// ---------------------------------------------------------------------------------------------
+
+function clearSearchDebounce() {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
+}
+
+function resetSearchState({ resetIncludeExpired = false } = {}) {
+  clearSearchDebounce()
+  state.searchSeq += 1
+  state.searchResults = null
+  state.searchLoading = false
+  state.searchError = ''
+  state.searchDetailLoadingSlug = null
+  state.searchDetailErrors = {}
+  state.searchFetchedNotes = {}
+  state.searchComposing = false
+  if (resetIncludeExpired) state.searchIncludeExpired = false
+}
+
+function refreshSearchIfActive({ immediate = false } = {}) {
+  if (!isSearchActive(state.search) || !state.selectedProjectId) return
+  requestSearch({ immediate })
+}
+
+function requestSearch({ immediate = false } = {}) {
+  if (state.searchComposing) return
+  if (!isSearchActive(state.search)) {
+    resetSearchState({ resetIncludeExpired: true })
+    renderNotesContent()
+    return
+  }
+  clearSearchDebounce()
+  state.searchLoading = true
+  state.searchError = ''
+  if (immediate) {
+    void runSearchNow()
+    return
+  }
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = null
+    void runSearchNow()
+  }, SEARCH_DEBOUNCE_MS)
+  renderNotesContent()
+}
+
+async function runSearchNow() {
+  clearSearchDebounce()
+  if (state.searchComposing) return
+  const query = state.search.trim()
+  const projectId = state.selectedProjectId
+  if (!query || !projectId) {
+    if (!query) resetSearchState({ resetIncludeExpired: true })
+    else {
+      state.searchLoading = false
+      state.searchError = ''
+    }
+    renderNotesContent()
+    return
+  }
+  const seq = ++state.searchSeq
+  const payload = buildSearchRequestPayload({
+    ref: projectRef(projectId),
+    query,
+    limit: SEARCH_RESULT_LIMIT,
+    includeHistory: state.searchIncludeHistory,
+    includeExpired: state.searchIncludeExpired,
+    category: state.filter
+  })
+  state.searchLoading = true
+  state.searchError = ''
+  state.searchDetailLoadingSlug = null
+  state.searchDetailErrors = {}
+  renderNotesContent()
+  if (!payload) {
+    state.searchLoading = false
+    renderNotesContent()
+    return
+  }
+  try {
+    const response = await req('pm.search', payload, { silent: true })
+    if (seq !== state.searchSeq) return
+    if (!isSearchActive(state.search) || state.selectedProjectId !== projectId || state.search.trim() !== query) {
+      return
+    }
+    state.searchResults = normalizeSearchResults(response)
+    state.searchLoading = false
+    state.searchError = ''
+    renderNotesContent()
+  } catch (error) {
+    if (seq !== state.searchSeq) return
+    if (!isSearchActive(state.search) || state.selectedProjectId !== projectId || state.search.trim() !== query) {
+      return
+    }
+    state.searchLoading = false
+    state.searchError = error && error.message ? String(error.message) : t('common.error')
+    state.searchResults = null
+    renderNotesContent()
+  }
+}
+
+function handleSearchInput(value, event) {
+  state.search = typeof value === 'string' ? value : ''
+  // DOM 重建或 blur 会复位 composing 标志，防止 IME 状态卡死；真实 InputEvent 的
+  // isComposing === false 说明当前并不在组合中（合成 Event 无此属性时退回状态标志）。
+  const eventIsComposing =
+    event && typeof event.isComposing === 'boolean' ? event.isComposing : undefined
+  if (isSearchComposingEvent(state.searchComposing, eventIsComposing)) return
+  if (state.searchComposing) state.searchComposing = false
+  requestSearch()
+}
+
+function handleSearchCompositionStart() {
+  state.searchComposing = true
+  clearSearchDebounce()
+  state.searchSeq += 1
+  state.searchLoading = false
+}
+
+function handleSearchCompositionEnd(value) {
+  state.searchComposing = false
+  if (typeof value === 'string') state.search = value
+  requestSearch()
+}
+
+function handleSearchBlur() {
+  // Removing or blurring the search input drops native IME composition without compositionend.
+  state.searchComposing = false
+}
+
+function findLocalNoteBySlug(slug) {
+  const detail = currentDetail()
+  if (!detail || !Array.isArray(detail.notes)) return null
+  return detail.notes.find((note) => note && typeof note === 'object' && note.slug === slug) || null
+}
+
+async function loadSearchNoteDetail(slug) {
+  const projectId = state.selectedProjectId
+  if (!slug || !projectId || state.searchDetailLoadingSlug === slug) return
+  state.searchDetailLoadingSlug = slug
+  if (state.searchDetailErrors && typeof state.searchDetailErrors === 'object') {
+    delete state.searchDetailErrors[slug]
+  }
+  renderNotesContent()
+  try {
+    const raw = await req('pm.getNote', { ...projectRef(projectId), slug }, { silent: true })
+    if (state.selectedProjectId !== projectId) return
+    const note = noteFromSearchDetail(raw)
+    if (!note) throw new Error(t('common.error'))
+    state.searchFetchedNotes = { ...state.searchFetchedNotes, [slug]: note }
+    if (state.searchDetailLoadingSlug === slug) state.searchDetailLoadingSlug = null
+    renderNotesContent()
+  } catch (error) {
+    if (state.selectedProjectId !== projectId) return
+    if (state.searchDetailLoadingSlug === slug) state.searchDetailLoadingSlug = null
+    const message = error && error.message ? String(error.message) : t('common.error')
+    state.searchDetailErrors = { ...state.searchDetailErrors, [slug]: message }
+    renderNotesContent()
+  }
+}
+
+function ensureExpandedSearchDetailLoaded() {
+  if (!isSearchActive(state.search)) return
+  const slug = state.expandedNote
+  if (!slug || state.searchDetailLoadingSlug === slug) return
+  if (findLocalNoteBySlug(slug)) return
+  if (state.searchFetchedNotes && state.searchFetchedNotes[slug]) return
+  if (state.searchDetailErrors && state.searchDetailErrors[slug]) return
+  const results = state.searchResults
+  if (!results || !Array.isArray(results.items)) return
+  if (!results.items.some((item) => item && item.slug === slug)) return
+  void loadSearchNoteDetail(slug)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1604,14 +1859,22 @@ function buildNoteLimitNotice(detail) {
 function renderMemoriesTab() {
   const host = $id('tab-memories')
   if (!host) return
+  if (state.trashViewOpen) {
+    pruneTrashSelection()
+    host.replaceChildren(buildTrashView())
+    return
+  }
+  // Rebuilding the search input below drops any in-progress IME composition; reset the flag so
+  // a missing compositionend on the removed node cannot leave search input disabled.
+  state.searchComposing = false
+  pruneNoteBatchSelection()
   const toolbar = buildNotesToolbar()
   const pills = buildCategoryPills()
   const limitNotice = buildNoteLimitNotice(currentDetail())
   const editorNode =
     state.editor && state.selectedProjectId && currentDetail() ? buildNoteEditor() : null
   const content = el('div', { id: 'notes-content' }, ...buildNotesContentNodes())
-  const trashSection = buildTrashSection(currentDetail())
-  host.replaceChildren(...[toolbar, pills, limitNotice, editorNode, content, trashSection].filter(Boolean))
+  host.replaceChildren(...[toolbar, pills, limitNotice, editorNode, content].filter(Boolean))
 }
 
 function buildNotesToolbar() {
@@ -1624,16 +1887,30 @@ function buildNotesToolbar() {
     'aria-label': t('note.searchLabel'),
     autocomplete: 'off',
     spellcheck: 'false',
-    oninput: (event) => {
-      state.search = event.currentTarget.value
-      renderNotesContent()
-    }
+    oninput: (event) => handleSearchInput(event.currentTarget.value, event),
+    oncompositionstart: () => handleSearchCompositionStart(),
+    oncompositionend: (event) => handleSearchCompositionEnd(event.currentTarget.value),
+    onblur: () => handleSearchBlur()
   })
   const searchBox = el(
     'div',
     { class: 'search-box' },
     el('span', { class: 'search-icon', 'aria-hidden': 'true' }, svgIcon('search')),
     searchInput
+  )
+  const historyToggle = el(
+    'label',
+    { class: 'search-toggle' },
+    el('input', {
+      type: 'checkbox',
+      id: 'search-include-history',
+      checked: Boolean(state.searchIncludeHistory),
+      onchange: (event) => {
+        state.searchIncludeHistory = Boolean(event.currentTarget.checked)
+        if (isSearchActive(state.search)) requestSearch({ immediate: true })
+      }
+    }),
+    el('span', {}, t('search.includeHistory'))
   )
   const copyBusy = state.promptBusy
   const copyBtn = el(
@@ -1649,7 +1926,44 @@ function buildNotesToolbar() {
     copyBusy ? spinnerEl() : svgIcon('copy'),
     t('note.copyPrompt')
   )
-  return el('div', { class: 'notes-toolbar' }, searchBox, copyBtn)
+  const trashCount = trashEntries(currentDetail()).length
+  const trashBtn = el(
+    'button',
+    {
+      type: 'button',
+      id: 'open-trash-view',
+      class: 'btn-text trash-entry-btn',
+      title: t('trash.heading'),
+      disabled: !state.selectedProjectId,
+      onclick: openTrashView
+    },
+    svgIcon('trash'),
+    t('trash.open'),
+    el(
+      'span',
+      { class: 'count-pill trash-entry-count', title: t('trash.countLabel', { n: trashCount }) },
+      String(trashCount)
+    )
+  )
+  const batchToggleBtn = el(
+    'button',
+    {
+      type: 'button',
+      id: 'toggle-note-batch',
+      class: cx('btn-text', state.noteBatchMode && 'is-active'),
+      'aria-pressed': String(state.noteBatchMode),
+      onclick: toggleNoteBatchMode
+    },
+    svgIcon('check'),
+    t('noteBatch.toggle')
+  )
+  return el(
+    'div',
+    { class: 'notes-toolbar' },
+    searchBox,
+    historyToggle,
+    el('div', { class: 'notes-toolbar-actions' }, trashBtn, batchToggleBtn, copyBtn)
+  )
 }
 
 function buildCategoryPills() {
@@ -1674,7 +1988,11 @@ function buildCategoryPills() {
             if (state.filter === filter) return
             state.filter = filter
             updateCategoryPills(row)
-            renderNotesContent()
+            if (isSearchActive(state.search)) {
+              requestSearch({ immediate: true })
+            } else {
+              renderNotesContent()
+            }
           }
         },
         label
@@ -1697,7 +2015,9 @@ function updateCategoryPills(row) {
 function renderNotesContent() {
   const host = $id('notes-content')
   if (!host) return
+  pruneNoteBatchSelection()
   host.replaceChildren(...buildNotesContentNodes().filter(Boolean))
+  ensureExpandedSearchDetailLoaded()
 }
 
 function buildNotesContentNodes() {
@@ -1733,6 +2053,11 @@ function buildNotesContentNodes() {
       })
     ]
   }
+  const batchBar = state.noteBatchMode && detail ? buildNoteBatchBar() : null
+  const withBatchBar = (nodes) => (batchBar ? [batchBar, ...nodes] : nodes)
+  if (isSearchActive(state.search)) {
+    return withBatchBar(buildSearchContentNodes())
+  }
   if (state.detailLoading && !detail) {
     return [
       buildEmpty({
@@ -1753,7 +2078,7 @@ function buildNotesContentNodes() {
   }
   const notes = Array.isArray(detail.notes) ? detail.notes : []
   if (notes.length === 0) {
-    return [
+    return withBatchBar([
       buildEmpty({
         iconName: 'book',
         title: t('common.noMemoriesTitle'),
@@ -1780,11 +2105,103 @@ function buildNotesContentNodes() {
           )
         ]
       })
-    ]
+    ])
   }
   const filtered = filterNotes(notes, state.search, state.filter)
   if (filtered.length === 0) {
+    return withBatchBar([
+      buildEmpty({
+        iconName: 'search',
+        title: t('common.noMatchingTitle'),
+        desc: t('common.noMatchingDesc')
+      })
+    ])
+  }
+  const list = el(
+    'div',
+    { class: 'note-list', role: 'list', 'aria-label': t('note.listLabel') },
+    ...filtered.map((note) => buildNoteCard(note))
+  )
+  return withBatchBar([list])
+}
+
+function syntheticSearchNote(item) {
+  const expiresAt = typeof item.expiresAt === 'string' && item.expiresAt ? item.expiresAt : null
+  return {
+    slug: item.slug,
+    title: item.title || '',
+    category: item.category || '',
+    description: '',
+    updated: item.updated || '',
+    expiresAt,
+    expired: Boolean(expiresAt && isExpiredIso(expiresAt)),
+    why: '',
+    how: '',
+    content: ''
+  }
+}
+
+function buildSearchStatusNodes() {
+  const nodes = []
+  if (state.searchError) {
+    nodes.push(
+      el(
+        'div',
+        { class: 'banner banner-error search-status', role: 'alert' },
+        el('span', { class: 'banner-text' }, t('search.error', { message: state.searchError })),
+        el(
+          'button',
+          { type: 'button', id: 'search-retry', class: 'btn-text', onclick: () => requestSearch({ immediate: true }) },
+          svgIcon('refresh'),
+          t('common.retry')
+        )
+      )
+    )
+  } else if (state.searchResults) {
+    const notice = searchNoticeText(state.locale, {
+      expiredHidden: state.searchResults.expiredHidden,
+      includeExpired: state.searchIncludeExpired
+    })
+    if (notice) {
+      nodes.push(
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'search-expired-toggle',
+            class: 'search-notice',
+            'aria-pressed': String(state.searchIncludeExpired),
+            onclick: () => {
+              state.searchIncludeExpired = !state.searchIncludeExpired
+              requestSearch({ immediate: true })
+            }
+          },
+          notice
+        )
+      )
+    }
+  }
+  if (state.searchLoading) {
+    nodes.push(
+      el('div', { class: 'search-loading', role: 'status' }, spinnerEl(), el('span', {}, t('search.searching')))
+    )
+  }
+  return nodes
+}
+
+function buildSearchContentNodes() {
+  const results = state.searchResults
+  if (!results) {
+    if (state.searchError) return buildSearchStatusNodes()
+    return [buildEmpty({ iconName: 'search', title: t('search.searching'), loading: true })]
+  }
+  const statusNodes = buildSearchStatusNodes()
+  const detail = currentDetail()
+  const localNotes = detail && Array.isArray(detail.notes) ? detail.notes : []
+  const views = buildSearchItemsView(results.items, localNotes, state.searchFetchedNotes)
+  if (views.length === 0) {
     return [
+      ...statusNodes,
       buildEmpty({
         iconName: 'search',
         title: t('common.noMatchingTitle'),
@@ -1794,47 +2211,274 @@ function buildNotesContentNodes() {
   }
   const list = el(
     'div',
-    { class: 'note-list', role: 'list', 'aria-label': t('note.listLabel') },
-    ...filtered.map((note) => buildNoteCard(note))
+    { class: 'note-list search-results', role: 'list', 'aria-label': t('note.listLabel') },
+    ...views.map(({ item, note, readOnly }) => {
+      const cardOptions = {
+        searchMode: true,
+        snippet: item.snippet,
+        matchedIn: item.matchedIn,
+        readOnly: readOnly === true
+      }
+      if (note) return buildNoteCard(note, cardOptions)
+      return buildNoteCard(syntheticSearchNote(item), { ...cardOptions, searchFallback: true })
+    })
   )
-  return [list]
+  return [...statusNodes, list]
 }
 
-function buildTrashSection(detail) {
-  if (!detail || typeof detail !== 'object') return null
-  const trash = Array.isArray(detail.trash)
-    ? detail.trash.filter(
-        (entry) => entry && typeof entry === 'object' && typeof entry.trashId === 'string' && entry.trashId
-      )
-    : []
-  if (trash.length === 0) {
-    return el(
-      'section',
-      { class: 'trash-section is-empty', 'aria-label': t('trash.listLabel') },
-      el('div', { class: 'trash-head' }, el('h2', { class: 'trash-title' }, t('trash.heading'))),
-      el('p', { class: 'trash-empty-text' }, t('trash.empty'))
-    )
-  }
-  const list = el(
-    'div',
-    { class: 'trash-list', role: 'list', 'aria-label': t('trash.listLabel') },
-    ...trash.map((entry) => buildTrashItem(entry))
+function trashEntries(detail) {
+  if (!detail || typeof detail !== 'object' || !Array.isArray(detail.trash)) return []
+  return detail.trash.filter(
+    (entry) => entry && typeof entry === 'object' && typeof entry.trashId === 'string' && entry.trashId
   )
+}
+
+function pruneTrashSelection() {
+  const trash = trashEntries(currentDetail())
+  const validIds = trash.map((entry) => entry.trashId)
+  const next = pruneSelectedIds([...state.selectedTrashIds], validIds)
+  if (next.length !== state.selectedTrashIds.size) state.selectedTrashIds = new Set(next)
+  if (state.trashConfirmAction === 'purge-selected' && state.selectedTrashIds.size === 0) {
+    state.trashConfirmAction = null
+  }
+  if (state.trashConfirmAction === 'purge-all' && trash.length === 0) {
+    state.trashConfirmAction = null
+  }
+  if (state.expandedTrashId && !validIds.includes(state.expandedTrashId)) {
+    state.expandedTrashId = null
+  }
+}
+
+function openTrashView() {
+  if (!state.selectedProjectId || state.trashViewOpen) return
+  clearMessages()
+  state.trashViewOpen = true
+  state.selectedTrashIds = new Set()
+  state.trashConfirmAction = null
+  state.expandedTrashId = null
+  state.noteBatchMode = false
+  state.selectedNoteSlugs = new Set()
+  state.noteBatchConfirm = false
+  renderPreservingFocus()
+}
+
+function closeTrashView() {
+  if (!state.trashViewOpen) return
+  state.trashViewOpen = false
+  state.selectedTrashIds = new Set()
+  state.trashConfirmAction = null
+  state.expandedTrashId = null
+  renderPreservingFocus()
+}
+
+function buildTrashViewHeader(trash) {
   return el(
-    'section',
-    { class: 'trash-section', 'aria-label': t('trash.listLabel') },
+    'div',
+    { class: 'trash-view-header' },
+    el(
+      'button',
+      {
+        type: 'button',
+        id: 'trash-back-btn',
+        class: 'btn-text trash-back-btn',
+        onclick: closeTrashView
+      },
+      svgIcon('chevron-left'),
+      t('trash.back')
+    ),
     el(
       'div',
-      { class: 'trash-head' },
-      el('h2', { class: 'trash-title' }, t('trash.heading')),
+      { class: 'trash-view-title-row' },
+      el('h2', { class: 'trash-view-title' }, t('trash.heading')),
       el(
         'span',
         { class: 'count-pill', title: t('trash.countLabel', { n: trash.length }) },
         String(trash.length)
       )
     ),
-    list
+    el('p', { class: 'trash-view-desc' }, t('trash.viewDesc'))
   )
+}
+
+function buildTrashBatchToolbar(trash) {
+  const allIds = trash.map((entry) => entry.trashId)
+  const selection = getBatchSelectionState([...state.selectedTrashIds], allIds)
+  const busy = Boolean(state.trashBatchBusy || state.restoringTrashId || state.purgingTrashId)
+  const selectAll = el('input', {
+    type: 'checkbox',
+    id: 'trash-select-all',
+    checked: selection.allSelected,
+    disabled: busy,
+    'aria-label': t('batch.selectAll'),
+    onchange: () => {
+      state.selectedTrashIds = new Set(
+        nextSelectedIds([...state.selectedTrashIds], allIds, 'toggle-all')
+      )
+      state.trashConfirmAction = null
+      renderPreservingFocus()
+    }
+  })
+  selectAll.indeterminate = selection.indeterminate
+  const nodes = [
+    el(
+      'div',
+      { class: 'batch-bar', role: 'group', 'aria-label': t('noteBatch.label') },
+      el('label', { class: 'batch-select-all' }, selectAll, el('span', {}, t('batch.selectAll'))),
+      el('span', { class: 'batch-count' }, t('batch.selected', { n: selection.selectedCount })),
+      el(
+        'div',
+        { class: 'batch-actions' },
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'trash-restore-selected',
+            class: 'btn-text',
+            disabled: busy || selection.selectedCount === 0,
+            onclick: () => void restoreTrashBatchAction()
+          },
+          state.trashBatchBusy ? spinnerEl() : svgIcon('undo'),
+          t('trash.restoreSelected')
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'trash-purge-selected',
+            class: 'btn-text danger-text',
+            disabled: busy || selection.selectedCount === 0,
+            onclick: () => {
+              if (state.selectedTrashIds.size === 0) return
+              state.trashConfirmAction = 'purge-selected'
+              renderPreservingFocus()
+            }
+          },
+          svgIcon('trash'),
+          t('trash.purgeSelected')
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'trash-purge-all',
+            class: 'btn-text danger-text',
+            disabled: busy,
+            onclick: () => {
+              state.trashConfirmAction = 'purge-all'
+              renderPreservingFocus()
+            }
+          },
+          svgIcon('trash'),
+          t('trash.purgeAll')
+        )
+      )
+    )
+  ]
+  if (state.trashConfirmAction === 'purge-selected' && selection.selectedCount > 0) {
+    nodes.push(
+      el(
+        'div',
+        { class: 'confirm-row batch-confirm', role: 'group' },
+        el('span', { class: 'confirm-label' }, t('trash.confirmPurgeSelected', { n: selection.selectedCount })),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'trash-confirm-purge-selected',
+            class: 'btn-text danger-text',
+            disabled: busy,
+            onclick: () => void purgeTrashBatchAction({ all: false })
+          },
+          state.trashBatchBusy ? spinnerEl() : svgIcon('trash'),
+          t('trash.confirmPurgeSelectedButton')
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'trash-cancel-purge-selected',
+            class: 'btn-text',
+            disabled: busy,
+            onclick: () => {
+              state.trashConfirmAction = null
+              renderPreservingFocus()
+            }
+          },
+          t('common.cancel')
+        )
+      )
+    )
+  }
+  if (state.trashConfirmAction === 'purge-all') {
+    nodes.push(
+      el(
+        'div',
+        { class: 'confirm-row batch-confirm', role: 'group' },
+        el('span', { class: 'confirm-label' }, t('trash.confirmPurgeAll', { n: trash.length })),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'trash-confirm-purge-all',
+            class: 'btn-text danger-text',
+            disabled: busy,
+            onclick: () => void purgeTrashBatchAction({ all: true })
+          },
+          state.trashBatchBusy ? spinnerEl() : svgIcon('trash'),
+          t('trash.confirmPurgeAllButton')
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'trash-cancel-purge-all',
+            class: 'btn-text',
+            disabled: busy,
+            onclick: () => {
+              state.trashConfirmAction = null
+              renderPreservingFocus()
+            }
+          },
+          t('common.cancel')
+        )
+      )
+    )
+  }
+  return el('div', { class: 'trash-view-toolbar' }, ...nodes)
+}
+
+function buildTrashView() {
+  const detail = currentDetail()
+  const trash = trashEntries(detail)
+  const nodes = [buildTrashViewHeader(trash)]
+  if (state.loading && !state.overview) {
+    nodes.push(buildEmpty({ title: t('common.loadingOverview'), loading: true }))
+  } else if (!detail) {
+    if (state.detailLoading) {
+      nodes.push(buildEmpty({ title: t('common.loadingProjectDetails'), loading: true }))
+    } else {
+      nodes.push(
+        buildEmpty({
+          iconName: 'alert',
+          title: t('common.projectDetailsUnavailableTitle'),
+          desc: t('common.projectDetailsUnavailableDesc'),
+          actions: [refreshActionButton()]
+        })
+      )
+    }
+  } else if (trash.length === 0) {
+    nodes.push(buildEmpty({ iconName: 'trash', title: t('trash.emptyTitle'), desc: t('trash.empty') }))
+  } else {
+    nodes.push(buildTrashBatchToolbar(trash))
+    nodes.push(
+      el(
+        'div',
+        { class: 'trash-list', role: 'list', 'aria-label': t('trash.listLabel') },
+        ...trash.map((entry) => buildTrashItem(entry))
+      )
+    )
+  }
+  return el('section', { class: 'trash-view', 'aria-label': t('trash.listLabel') }, ...nodes)
 }
 
 function buildTrashItem(entry) {
@@ -1850,8 +2494,8 @@ function buildTrashItem(entry) {
   const category = isPlainCategory(entry.category) ? entry.category : ''
   const expanded = state.expandedTrashId === trashId
   const restoring = state.restoringTrashId === trashId
-  const purging = state.purgingTrashId === trashId
-  const busy = Boolean(state.restoringTrashId || state.purgingTrashId)
+  const busy = Boolean(state.restoringTrashId || state.purgingTrashId || state.trashBatchBusy)
+  const selected = state.selectedTrashIds.has(trashId)
   const deletedDate = typeof entry.deletedAt === 'string' ? formatDateTime(entry.deletedAt) : ''
   const meta = []
   if (category) {
@@ -1866,6 +2510,23 @@ function buildTrashItem(entry) {
   }
   meta.push(el('span', { class: 'trash-days' }, trashRemainingLabel(state.locale, entry)))
   const reason = trashReasonLabel(state.locale, entry.reason)
+  const checkbox = el('input', {
+    type: 'checkbox',
+    id: `trash-select-${trashId}`,
+    class: 'trash-select-checkbox',
+    checked: selected,
+    disabled: busy,
+    'data-trash-id': trashId,
+    'aria-label': t('batch.selectItem', { title }),
+    onclick: (event) => event.stopPropagation(),
+    onchange: () => {
+      state.selectedTrashIds = new Set(
+        nextSelectedIds([...state.selectedTrashIds], [], 'toggle-one', trashId)
+      )
+      state.trashConfirmAction = null
+      renderPreservingFocus()
+    }
+  })
   const head = el(
     'button',
     {
@@ -1908,18 +2569,6 @@ function buildTrashItem(entry) {
       },
       restoring ? spinnerEl() : svgIcon('undo'),
       restoring ? t('trash.restoring') : t('trash.restore')
-    ),
-    el(
-      'button',
-      {
-        type: 'button',
-        id: `trash-purge-${trashId}`,
-        class: 'btn-text danger-text',
-        disabled: busy,
-        onclick: () => void purgeTrashEntry(entry)
-      },
-      purging ? spinnerEl() : svgIcon('trash'),
-      purging ? t('trash.purging') : t('trash.purge')
     )
   )
   const body = expanded
@@ -1937,7 +2586,7 @@ function buildTrashItem(entry) {
       role: 'listitem',
       'data-trash-id': trashId
     },
-    head,
+    el('div', { class: 'trash-item-row' }, checkbox, head),
     actions,
     body
   )
@@ -1952,9 +2601,18 @@ function toggleTrashExpanded(trashId) {
 async function restoreTrashEntry(entry) {
   const projectId = state.selectedProjectId
   const trashId = entry && typeof entry.trashId === 'string' ? entry.trashId : ''
-  if (!projectId || !trashId || state.restoringTrashId || state.purgingTrashId) return
+  if (
+    !projectId ||
+    !trashId ||
+    state.restoringTrashId ||
+    state.purgingTrashId ||
+    state.trashBatchBusy
+  ) {
+    return
+  }
   clearMessages()
   state.restoringTrashId = trashId
+  state.trashConfirmAction = null
   renderPreservingFocus()
   try {
     const response = await withMutation(() =>
@@ -1963,13 +2621,17 @@ async function restoreTrashEntry(entry) {
     if (state.selectedProjectId !== projectId) return
     if (response && response.detail) absorbDetail(response.detail)
     if (state.expandedTrashId === trashId) state.expandedTrashId = null
+    if (state.selectedTrashIds.has(trashId)) {
+      const next = new Set(state.selectedTrashIds)
+      next.delete(trashId)
+      state.selectedTrashIds = next
+    }
     const restoredNote = response && response.note && typeof response.note === 'object' ? response.note : null
     if (restoredNote && typeof restoredNote.slug === 'string' && restoredNote.slug) {
       state.expandedNote = restoredNote.slug
     }
     const title = (restoredNote && restoredNote.title) || entry.title || t('common.untitled')
     showToast(t('notice.trashRestored', { title }))
-    await refreshOverviewSnapshot()
   } catch {
     // req already displayed the error banner.
   } finally {
@@ -1978,27 +2640,262 @@ async function restoreTrashEntry(entry) {
   }
 }
 
-async function purgeTrashEntry(entry) {
+async function restoreTrashBatchAction() {
   const projectId = state.selectedProjectId
-  const trashId = entry && typeof entry.trashId === 'string' ? entry.trashId : ''
-  if (!projectId || !trashId || state.restoringTrashId || state.purgingTrashId) return
+  const validIds = trashEntries(currentDetail()).map((entry) => entry.trashId)
+  const trashIds = pruneSelectedIds([...state.selectedTrashIds], validIds)
+  if (!projectId || trashIds.length === 0 || state.trashBatchBusy) return
+  if (state.restoringTrashId || state.purgingTrashId) return
   clearMessages()
-  state.purgingTrashId = trashId
+  state.trashBatchBusy = true
+  state.trashConfirmAction = null
   renderPreservingFocus()
   try {
     const response = await withMutation(() =>
-      req('pm.purgeTrash', { ...projectRef(projectId), trashId })
+      req('pm.restoreTrashBatch', { ...projectRef(projectId), trashIds })
     )
     if (state.selectedProjectId !== projectId) return
     if (response && response.detail) absorbDetail(response.detail)
-    if (state.expandedTrashId === trashId) state.expandedTrashId = null
-    const title = (entry && entry.title) || t('common.untitled')
-    showToast(t('notice.trashPurged', { title }))
-    await refreshOverviewSnapshot()
+    state.selectedTrashIds = new Set()
+    state.expandedTrashId = null
+    const restoredCount =
+      response && typeof response.restoredCount === 'number' ? response.restoredCount : trashIds.length
+    const failedCount =
+      response && typeof response.failedCount === 'number' ? response.failedCount : 0
+    let message = t('notice.trashRestoredBatch', { n: restoredCount })
+    if (failedCount > 0) message = `${message} · ${t('notice.trashRestoreFailed', { n: failedCount })}`
+    showToast(message)
   } catch {
-    // req already displayed the error banner.
+    // req already displayed the error banner; keep the selection so the user can retry.
   } finally {
-    state.purgingTrashId = null
+    state.trashBatchBusy = false
+    if (state.selectedProjectId === projectId) renderPreservingFocus()
+  }
+}
+
+async function purgeTrashBatchAction({ all = false } = {}) {
+  const projectId = state.selectedProjectId
+  const validIds = trashEntries(currentDetail()).map((entry) => entry.trashId)
+  const trashIds = all ? [] : pruneSelectedIds([...state.selectedTrashIds], validIds)
+  if (!projectId || state.trashBatchBusy) return
+  if (state.restoringTrashId || state.purgingTrashId) return
+  if (!all && trashIds.length === 0) return
+  clearMessages()
+  state.trashBatchBusy = true
+  state.trashConfirmAction = null
+  renderPreservingFocus()
+  try {
+    const payload = all
+      ? { ...projectRef(projectId), all: true }
+      : { ...projectRef(projectId), trashIds }
+    const response = await withMutation(() => req('pm.purgeTrashBatch', payload))
+    if (state.selectedProjectId !== projectId) return
+    if (response && response.detail) absorbDetail(response.detail)
+    state.selectedTrashIds = new Set()
+    state.expandedTrashId = null
+    const removedCount =
+      response && typeof response.removedCount === 'number'
+        ? response.removedCount
+        : all
+          ? validIds.length
+          : trashIds.length
+    showToast(
+      all
+        ? t('notice.trashCleared', { n: removedCount })
+        : t('notice.trashPurgedBatch', { n: removedCount })
+    )
+  } catch {
+    // req already displayed the error banner; keep the selection for retry.
+  } finally {
+    state.trashBatchBusy = false
+    if (state.selectedProjectId === projectId) renderPreservingFocus()
+  }
+}
+
+function visibleNoteSlugs() {
+  const detail = currentDetail()
+  const notes = detail && Array.isArray(detail.notes) ? detail.notes : []
+  return collectBatchableNoteSlugs({
+    notes,
+    searchActive: isSearchActive(state.search),
+    searchItems:
+      state.searchResults && Array.isArray(state.searchResults.items) ? state.searchResults.items : [],
+    search: state.search,
+    category: state.filter
+  })
+}
+
+function pruneNoteBatchSelection() {
+  const visible = visibleNoteSlugs()
+  const next = pruneSelectedIds([...state.selectedNoteSlugs], visible)
+  if (next.length !== state.selectedNoteSlugs.size) {
+    state.selectedNoteSlugs = new Set(next)
+    if (state.noteBatchConfirm) state.noteBatchConfirm = false
+  }
+  if (state.noteBatchConfirm && state.selectedNoteSlugs.size === 0) state.noteBatchConfirm = false
+}
+
+function resetNoteBatchState() {
+  state.noteBatchMode = false
+  state.selectedNoteSlugs = new Set()
+  state.noteBatchConfirm = false
+}
+
+function toggleNoteBatchMode() {
+  if (state.noteBatchMode) {
+    resetNoteBatchState()
+  } else {
+    state.noteBatchMode = true
+    state.selectedNoteSlugs = new Set()
+    state.noteBatchConfirm = false
+  }
+  renderPreservingFocus()
+}
+
+function buildNoteBatchBar() {
+  const visible = visibleNoteSlugs()
+  const selection = getBatchSelectionState([...state.selectedNoteSlugs], visible)
+  const busy = Boolean(state.noteBatchBusy)
+  const selectAll = el('input', {
+    type: 'checkbox',
+    id: 'note-select-all',
+    checked: selection.allSelected,
+    disabled: busy || visible.length === 0,
+    'aria-label': t('batch.selectAll'),
+    onchange: () => {
+      state.selectedNoteSlugs = new Set(
+        nextSelectedIds([...state.selectedNoteSlugs], visible, 'toggle-all')
+      )
+      state.noteBatchConfirm = false
+      renderPreservingFocus()
+    }
+  })
+  selectAll.indeterminate = selection.indeterminate
+  const nodes = [
+    el('label', { class: 'batch-select-all' }, selectAll, el('span', {}, t('batch.selectAll'))),
+    el('span', { class: 'batch-count' }, t('batch.selected', { n: selection.selectedCount }))
+  ]
+  if (state.noteBatchConfirm) {
+    nodes.push(
+      el(
+        'div',
+        { class: 'confirm-row batch-confirm', role: 'group' },
+        el('span', { class: 'confirm-label' }, t('noteBatch.confirmDelete', { n: selection.selectedCount })),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'note-batch-confirm',
+            class: 'btn-text danger-text',
+            disabled: busy || selection.selectedCount === 0,
+            onclick: () => void deleteNotesBatchAction()
+          },
+          busy ? spinnerEl() : svgIcon('trash'),
+          t('noteBatch.confirmDeleteButton')
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'note-batch-confirm-cancel',
+            class: 'btn-text',
+            disabled: busy,
+            onclick: () => {
+              state.noteBatchConfirm = false
+              renderNotesContent()
+            }
+          },
+          t('common.cancel')
+        )
+      )
+    )
+  } else {
+    nodes.push(
+      el(
+        'div',
+        { class: 'batch-actions' },
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'note-batch-delete',
+            class: 'btn-text danger-text',
+            disabled: busy || selection.selectedCount === 0,
+            onclick: () => {
+              if (state.selectedNoteSlugs.size === 0) return
+              state.noteBatchConfirm = true
+              renderNotesContent()
+            }
+          },
+          busy ? spinnerEl() : svgIcon('trash'),
+          t('noteBatch.delete')
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            id: 'note-batch-cancel',
+            class: 'btn-text',
+            disabled: busy,
+            onclick: () => {
+              resetNoteBatchState()
+              renderPreservingFocus()
+            }
+          },
+          t('noteBatch.cancel')
+        )
+      )
+    )
+  }
+  return el(
+    'div',
+    {
+      id: 'note-batch-bar',
+      class: 'batch-bar note-batch-bar',
+      role: 'region',
+      'aria-label': t('noteBatch.label')
+    },
+    ...nodes
+  )
+}
+
+async function deleteNotesBatchAction() {
+  const projectId = state.selectedProjectId
+  const visible = visibleNoteSlugs()
+  const slugs = pruneSelectedIds([...state.selectedNoteSlugs], visible)
+  if (!projectId || slugs.length === 0 || state.noteBatchBusy) return
+  clearMessages()
+  state.noteBatchBusy = true
+  state.noteBatchConfirm = false
+  renderNotesContent()
+  try {
+    const response = await withMutation(() =>
+      req('pm.deleteNotesBatch', { ...projectRef(projectId), slugs })
+    )
+    if (state.selectedProjectId !== projectId) return
+    if (response && response.detail) absorbDetail(response.detail)
+    if (state.searchResults && Array.isArray(state.searchResults.items)) {
+      const slugSet = new Set(slugs)
+      state.searchResults = {
+        ...state.searchResults,
+        items: state.searchResults.items.filter((item) => !item || !slugSet.has(item.slug))
+      }
+    }
+    if (state.expandedNote && slugs.includes(state.expandedNote)) state.expandedNote = null
+    if (state.editor && state.editor.slug && slugs.includes(state.editor.slug)) state.editor = null
+    state.selectedNoteSlugs = new Set()
+    state.noteBatchConfirm = false
+    const deletedCount =
+      response && typeof response.deletedCount === 'number' ? response.deletedCount : slugs.length
+    const missingCount =
+      response && Array.isArray(response.missingSlugs) ? response.missingSlugs.length : 0
+    let message = t('notice.notesTrashedBatch', { n: deletedCount })
+    if (missingCount > 0) message = `${message} · ${t('notice.notesTrashMissing', { n: missingCount })}`
+    showToast(message)
+  } catch {
+    // req already displayed the error banner; keep the selection so the user can retry.
+  } finally {
+    state.noteBatchBusy = false
     if (state.selectedProjectId === projectId) renderPreservingFocus()
   }
 }
@@ -2011,8 +2908,53 @@ function buildNoteExpiry(note, now) {
   return el('span', { class: cx('note-expiry', note && note.expired && 'is-expired') }, text)
 }
 
-function buildNoteCard(note) {
+function buildSearchFallbackBody(note) {
+  const slug = note && typeof note.slug === 'string' ? note.slug : ''
+  const errorMessage =
+    state.searchDetailErrors && typeof state.searchDetailErrors === 'object'
+      ? state.searchDetailErrors[slug]
+      : ''
+  if (errorMessage) {
+    return el(
+      'div',
+      { class: 'note-body' },
+      el(
+        'div',
+        { class: 'search-detail-error', role: 'alert' },
+        el('span', { class: 'banner-text' }, t('search.error', { message: errorMessage })),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn-text',
+            id: `search-detail-retry-${slug}`,
+            onclick: () => void loadSearchNoteDetail(slug)
+          },
+          svgIcon('refresh'),
+          t('common.retry')
+        )
+      )
+    )
+  }
+  return el(
+    'div',
+    { class: 'note-body' },
+    el(
+      'div',
+      { class: 'search-detail-loading', role: 'status' },
+      spinnerEl(),
+      el('span', { class: 'note-section-label' }, t('common.loading'))
+    )
+  )
+}
+
+function buildNoteCard(note, options = {}) {
   if (!note || typeof note !== 'object') return null
+  const cardOptions = options && typeof options === 'object' ? options : {}
+  const searchMode = cardOptions.searchMode === true
+  const snippet = searchMode && typeof cardOptions.snippet === 'string' ? cardOptions.snippet : ''
+  const hasSnippet = snippet.trim().length > 0
+  const matchedKey = searchMode ? matchedInLabelKey(cardOptions.matchedIn) : null
   const now = Date.now()
   const slug = typeof note.slug === 'string' ? note.slug : ''
   const title =
@@ -2037,7 +2979,17 @@ function buildNoteCard(note) {
     const expiry = buildNoteExpiry(note, now)
     if (expiry) metaChildren.push(expiry)
   }
+  if (matchedKey) {
+    metaChildren.push(
+      el('span', { class: cx('search-match-tag', `is-${cardOptions.matchedIn}`) }, t(matchedKey))
+    )
+  }
 
+  const summaryText = hasSnippet
+    ? snippet
+    : typeof note.description === 'string'
+      ? note.description
+      : ''
   const head = el(
     'button',
     {
@@ -2053,21 +3005,41 @@ function buildNoteCard(note) {
       el('span', { class: 'note-time' }, formatRelativeTime(note.updated, now, state.locale))
     ),
     metaChildren.length > 0 ? el('span', { class: 'note-meta' }, ...metaChildren) : null,
-    typeof note.description === 'string' && note.description.trim()
-      ? el('span', { class: 'note-summary' }, note.description)
+    summaryText.trim()
+      ? el('span', { class: cx('note-summary', hasSnippet && 'search-snippet') }, summaryText)
       : null
   )
+  const showBatchCheckbox =
+    state.noteBatchMode && cardOptions.readOnly !== true && Boolean(slug)
+  const batchCheckbox = showBatchCheckbox
+    ? el('input', {
+        type: 'checkbox',
+        id: `note-batch-select-${slug}`,
+        class: 'note-batch-checkbox',
+        checked: state.selectedNoteSlugs.has(slug),
+        disabled: Boolean(state.noteBatchBusy || state.deletingSlug),
+        'data-slug': slug,
+        'aria-label': t('batch.selectItem', { title }),
+        onclick: (event) => event.stopPropagation(),
+        onchange: () => {
+          state.selectedNoteSlugs = new Set(
+            nextSelectedIds([...state.selectedNoteSlugs], [], 'toggle-one', slug)
+          )
+          state.noteBatchConfirm = false
+          renderPreservingFocus()
+        }
+      })
+    : null
+  const headNode = batchCheckbox ? el('div', { class: 'note-head-row' }, batchCheckbox, head) : head
 
   let body = null
   if (expanded) {
-    const why = typeof note.why === 'string' ? note.why : ''
-    const how = typeof note.how === 'string' ? note.how : ''
-    body = el(
-      'div',
-      { class: 'note-body' },
-      el(
-        'div',
-        { class: 'note-sections' },
+    if (cardOptions.searchFallback === true) {
+      body = buildSearchFallbackBody(note)
+    } else {
+      const why = typeof note.why === 'string' ? note.why : ''
+      const how = typeof note.how === 'string' ? note.how : ''
+      const sections = [
         el(
           'div',
           { class: 'note-section' },
@@ -2080,9 +3052,26 @@ function buildNoteCard(note) {
           el('span', { class: 'note-section-label' }, t('note.how')),
           el('p', { class: 'note-section-text' }, how)
         )
-      ),
-      buildNoteActions(note)
-    )
+      ]
+      if (searchMode && typeof note.content === 'string' && note.content.trim()) {
+        sections.push(
+          el(
+            'div',
+            { class: 'note-section' },
+            el('span', { class: 'note-section-label' }, t('note.rawMarkdown')),
+            el('pre', { class: 'note-section-text note-raw-content' }, note.content)
+          )
+        )
+      }
+      body = el(
+        'div',
+        { class: 'note-body' },
+        el('div', { class: 'note-sections' }, ...sections),
+        cardOptions.readOnly === true
+          ? el('p', { class: 'note-readonly-note' }, t('search.readOnlyNotice'))
+          : buildNoteActions(note)
+      )
+    }
   }
 
   return el(
@@ -2092,7 +3081,7 @@ function buildNoteCard(note) {
       role: 'listitem',
       'data-slug': slug || null
     },
-    head,
+    headNode,
     body
   )
 }
@@ -2511,6 +3500,7 @@ async function saveNoteDraft() {
     state.expandedNote = (response && response.note && response.note.slug) || draft.slug || state.expandedNote
     state.search = ''
     state.filter = 'all'
+    resetSearchState({ resetIncludeExpired: true })
     state.confirmDeleteSlug = null
     const title =
       (response && response.note && response.note.title) || note.title || t('common.untitled')
@@ -2538,6 +3528,12 @@ async function deleteNoteAction(note, reject) {
     )
     if (state.selectedProjectId !== projectId) return
     if (response && response.detail) absorbDetail(response.detail)
+    if (state.searchResults && Array.isArray(state.searchResults.items)) {
+      state.searchResults = {
+        ...state.searchResults,
+        items: state.searchResults.items.filter((item) => !item || item.slug !== slug)
+      }
+    }
     if (state.expandedNote === slug) state.expandedNote = null
     if (state.confirmDeleteSlug === slug) state.confirmDeleteSlug = null
     if (state.editor && state.editor.slug === slug) state.editor = null
@@ -6646,10 +7642,11 @@ async function onProjectChange(projectId) {
   resetProjectScopedState()
   if (state.overview) state.overview = { ...state.overview, selectedProjectId: projectId }
   renderPreservingFocus()
+  refreshSearchIfActive({ immediate: true })
   try {
     const detail = await req('pm.getProject', projectRef(projectId))
     if (seq !== state.refreshSeq || state.selectedProjectId !== projectId) return
-    absorbDetail(detail)
+    absorbDetail(detail, { skipSearchRefresh: true })
   } catch {
     if (seq === state.refreshSeq && state.selectedProjectId === projectId) {
       state.detailLoading = false
@@ -6659,6 +7656,8 @@ async function onProjectChange(projectId) {
       if (state.detail) {
         syncOverrideDraftsFromDetail(state.detail, { force: true })
       }
+      resetSearchState({ resetIncludeExpired: true })
+      refreshSearchIfActive({ immediate: true })
     }
   } finally {
     if (seq === state.refreshSeq && state.selectedProjectId === projectId) state.detailLoading = false
@@ -6730,6 +7729,7 @@ function bindStaticListeners() {
       if (state.view !== 'project') return
       const tab = target.getAttribute('data-tab')
       if (!tab || !TABS.includes(tab) || state.tab === tab) return
+      if (tab !== 'memories') resetNoteBatchState()
       state.tab = tab
       render()
     })
