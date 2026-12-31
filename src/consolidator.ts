@@ -3388,6 +3388,10 @@ export function collectProgressPatch(
 
 async function runConsolidation(input: ConsolidateInput & { projectId: string }): Promise<ConsolidateResult> {
   const startedAt = Date.now()
+  // `ranAt` is the real wall-clock start of this execution (after any queue wait), while `now`
+  // stays the logical clock for expiry/watermark decisions so injected clocks keep tests
+  // deterministic. Serial projects therefore never share a misleading `ranAt` timestamp.
+  const ranAt = new Date(startedAt).toISOString()
   const projectId = input.projectId
   const root = resolveRoot(input.root)
   const config = input.config ?? loadConfig(root)
@@ -3459,7 +3463,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
         ? config.execution.agent.trim()
         : undefined
     recordGlobalRun({
-      ranAt: now.toISOString(),
+      ranAt,
       projectId,
       projectName: meta.name,
       trigger: runTrigger,
@@ -3518,7 +3522,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
         dryRun,
         projectId,
         projectName: meta.name,
-        ranAt: now.toISOString(),
+        ranAt,
         mode: eff.mode,
         model: modelLabel,
         collected: 0,
@@ -3552,7 +3556,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
         )
       }
       recordGlobalRun({
-        ranAt: now.toISOString(),
+        ranAt,
         projectId,
         projectName: meta.name,
         trigger: runTrigger,
@@ -3706,7 +3710,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       const completedSummary =
         summary || (auditExisting ? 'Existing-memory audit completed.' : 'Consolidation completed.')
       recordGlobalRun({
-        ranAt: now.toISOString(),
+        ranAt,
         projectId,
         projectName: meta.name,
         trigger: runTrigger,
@@ -3726,7 +3730,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
         dryRun: false,
         projectId,
         projectName: meta.name,
-        ranAt: now.toISOString(),
+        ranAt,
         mode: eff.mode,
         model: modelLabel,
         collected: items.length,
@@ -3751,7 +3755,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
     const previewSummary =
       summary || (auditExisting ? 'Existing-memory audit preview.' : 'Dry run preview.')
     recordGlobalRun({
-      ranAt: now.toISOString(),
+      ranAt,
       projectId,
       projectName: meta.name,
       trigger: runTrigger,
@@ -3772,7 +3776,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
       dryRun: true,
       projectId,
       projectName: meta.name,
-      ranAt: now.toISOString(),
+      ranAt,
       mode: eff.mode,
       model: modelLabel,
       collected: items.length,
@@ -3836,7 +3840,7 @@ async function runConsolidation(input: ConsolidateInput & { projectId: string })
     const keyToScrub = typeof apiKey === 'string' ? apiKey : ''
     const message = scrubKey(errorText(error), keyToScrub)
     recordGlobalRun({
-      ranAt: now.toISOString(),
+      ranAt,
       projectId,
       projectName: meta.name,
       trigger: runTrigger,
@@ -3947,6 +3951,7 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
   }
   consolidatingProjects.add(projectId)
   try {
+    const ranAt = new Date().toISOString()
     const root = resolveRoot(input.root)
     const meta = getProjectMeta(projectId, root)
     if (!meta) throw new MemoryError('PROJECT_NOT_FOUND', `Project not found: ${projectId}`)
@@ -4079,7 +4084,7 @@ export async function applyConsolidationPlan(input: ApplyPlanInput): Promise<Con
       dryRun: false,
       projectId,
       projectName: meta.name,
-      ranAt: now.toISOString(),
+      ranAt,
       mode,
       model,
       collected:

@@ -2900,6 +2900,7 @@ test('preview carries full suggestion fields and applyConsolidationPlan applies 
 test('consolidate records skipped zero-token global runs with preview and explicit triggers', async () => {
   await withEnv(async (env) => {
     const baseNow = new Date('2026-12-24T10:00:00.000Z')
+    const previewStartedAt = Date.now()
     const preview = await consolidate({
       projectId: env.projectId,
       root: env.root,
@@ -2909,6 +2910,7 @@ test('consolidate records skipped zero-token global runs with preview and explic
       config: makeConfig({ mode: 'agent-cli', agent: 'kimi', model: 'kimi-k2' }),
       collectImpl: collectOnce()
     })
+    const previewFinishedAt = Date.now()
     assert.equal(preview.status, 'skipped')
     assert.equal(preview.dryRun, true)
     let runs = loadGlobalRuns(env.root)
@@ -2921,7 +2923,11 @@ test('consolidate records skipped zero-token global runs with preview and explic
     assert.equal(previewRun.agent, 'kimi')
     assert.equal(previewRun.projectId, env.projectId)
     assert.equal(previewRun.projectName, env.meta.name)
-    assert.equal(previewRun.ranAt, baseNow.toISOString())
+    // ranAt is the real execution start, not the injected logical clock.
+    const previewRanAtMs = Date.parse(previewRun.ranAt)
+    assert.ok(previewRanAtMs >= previewStartedAt)
+    assert.ok(previewRanAtMs <= previewFinishedAt)
+    assert.equal(previewRanAtMs, Date.parse(preview.ranAt))
     assert.deepEqual(previewRun.tokens, { prompt: 0, completion: 0, total: 0 })
     assert.deepEqual(previewRun.counts, { added: 0, updated: 0, deleted: 0, expired: 0, skipped: 0 })
     assert.equal(previewRun.collected, 0)
@@ -3019,6 +3025,7 @@ test('consolidate records completed and preview global runs with exact HTTP toke
       completion_tokens: 25,
       total_tokens: 125
     })
+    const previewStartedAt = Date.now()
     const preview = await consolidate({
       projectId: env.projectId,
       root: env.root,
@@ -3029,6 +3036,7 @@ test('consolidate records completed and preview global runs with exact HTTP toke
       fetchImpl,
       collectImpl: collectOnce(workItem('task_global_preview'))
     })
+    const previewFinishedAt = Date.now()
     assert.equal(preview.status, 'preview')
     let runs = loadGlobalRuns(env.root)
     assert.equal(runs.length, 1)
@@ -3038,7 +3046,9 @@ test('consolidate records completed and preview global runs with exact HTTP toke
     assert.equal(previewRun.mode, 'openai-http')
     assert.equal(previewRun.model, 'test-model')
     assert.equal(previewRun.agent, undefined)
-    assert.equal(previewRun.ranAt, '2026-12-24T11:00:00.000Z')
+    const previewRanAtMs = Date.parse(previewRun.ranAt)
+    assert.ok(previewRanAtMs >= previewStartedAt)
+    assert.ok(previewRanAtMs <= previewFinishedAt)
     assert.deepEqual(previewRun.tokens, { prompt: 100, completion: 25, total: 125 })
     assert.deepEqual(previewRun.counts, { added: 1, updated: 0, deleted: 0, expired: 0, skipped: 0 })
     assert.equal(previewRun.collected, 1)
@@ -3048,6 +3058,7 @@ test('consolidate records completed and preview global runs with exact HTTP toke
     assert.equal(Number.isInteger(previewRun.durationMs), true)
     assert.ok(previewRun.durationMs >= 0)
 
+    const completedStartedAt = Date.now()
     const completed = await consolidate({
       projectId: env.projectId,
       root: env.root,
@@ -3056,6 +3067,7 @@ test('consolidate records completed and preview global runs with exact HTTP toke
       fetchImpl,
       collectImpl: collectOnce(workItem('task_global_done'))
     })
+    const completedFinishedAt = Date.now()
     assert.equal(completed.status, 'completed')
     runs = loadGlobalRuns(env.root)
     assert.equal(runs.length, 2)
@@ -3065,7 +3077,10 @@ test('consolidate records completed and preview global runs with exact HTTP toke
     assert.equal(doneRun.mode, 'openai-http')
     assert.equal(doneRun.model, 'test-model')
     assert.equal(doneRun.agent, undefined)
-    assert.equal(doneRun.ranAt, '2026-12-24T11:10:00.000Z')
+    const doneRanAtMs = Date.parse(doneRun.ranAt)
+    assert.ok(doneRanAtMs >= completedStartedAt)
+    assert.ok(doneRanAtMs <= completedFinishedAt)
+    assert.ok(doneRanAtMs >= previewRanAtMs)
     assert.deepEqual(doneRun.tokens, { prompt: 100, completion: 25, total: 125 })
     assert.deepEqual(doneRun.counts, { added: 1, updated: 0, deleted: 0, expired: 0, skipped: 0 })
     assert.equal(doneRun.collected, 1)

@@ -103,8 +103,18 @@ import {
   discoverAgentsAndModels,
   discoverLocalGateways,
   isConsolidating,
-  resolveExecution
+  resolveExecution,
+  type CollectorContext
 } from './consolidator'
+import {
+  CONSOLIDATION_PRIORITY_MANUAL,
+  consolidationPriorityForTrigger,
+  createConsolidationQueue,
+  type ConsolidationPriority,
+  type ConsolidationQueue,
+  type ConsolidationQueueStats,
+  type ConsolidationRunContext
+} from './consolidation-queue'
 import {
   DEFAULT_REALTIME_SCHEDULE,
   effectiveSchedule,
@@ -137,6 +147,7 @@ const HOST_ERROR_CODES = new Set([
 ])
 
 let schedulerHandle: SchedulerHandle | null = null
+let consolidationQueue: ConsolidationQueue = createConsolidationQueue()
 
 function hostError(code: string, message: string): Error & { code: string } {
   const error = new Error(message) as Error & { code: string }
@@ -862,7 +873,7 @@ function buildProjectDetail(
       runs: watermark.runs
     },
     history,
-    consolidating: isConsolidating(meta.id),
+    consolidating: isConsolidating(meta.id) || consolidationQueue.hasWork(meta.id),
     effectiveRules,
     cliPath: cliHelperPath(root),
     effective: buildEffectiveSummary(config, currentMeta),
@@ -967,6 +978,46 @@ function rulesResponse(meta: ProjectMeta | null, root: string): RulesResponse {
   }
 }
 
+interface EnqueueConsolidationOptions {
+  projectId: string
+  trigger: GlobalRunTrigger
+  dryRun?: boolean
+  auditExisting?: boolean
+  collectorContext?: CollectorContext
+  precollected?: CollectResult
+  priority?: ConsolidationPriority
+  coalesce?: boolean
+  keepJob?: boolean
+  onDispatch?: (context: ConsolidationRunContext) => void
+}
+
+function enqueueProjectConsolidation(
+  root: string,
+  options: EnqueueConsolidationOptions
+): Promise<ConsolidateResult> {
+  return consolidationQueue.enqueue<ConsolidateResult>({
+    projectId: options.projectId,
+    trigger: options.trigger,
+    dryRun: options.dryRun === true,
+    auditExisting: options.auditExisting,
+    priority: options.priority,
+    coalesce: options.coalesce,
+    keepJob: options.keepJob,
+    onDispatch: options.onDispatch,
+    run: (context) =>
+      consolidate({
+        root,
+        projectId: options.projectId,
+        dryRun: context.dryRun,
+        trigger: context.dryRun ? 'preview' : context.trigger,
+        ...(context.auditExisting === undefined ? {} : { auditExisting: context.auditExisting }),
+        ...(options.collectorContext ? { collectorContext: options.collectorContext } : {}),
+        ...(options.precollected ? { precollected: options.precollected } : {}),
+        ...(context.keepJob ? { keepJob: true } : {})
+      })
+  })
+}
+
 async function runRealtimeProbe(
   orca: OrcaWorkerApi,
   root: string,
@@ -978,7 +1029,7 @@ async function runRealtimeProbe(
   const snapshot = await refreshOrcaSnapshot(orca)
   for (const project of projects) {
     if (!project || project.enabled !== true) continue
-    if (isConsolidating(project.id)) continue
+    if (isConsolidating(project.id) || consolidationQueue.hasWork(project.id)) continue
     const schedule = effectiveSchedule(config.schedule, project.scheduleOverride)
     const realtime = normalizeRealtimeSchedule(schedule.realtime, DEFAULT_REALTIME_SCHEDULE)
     if (!realtime.enabled) continue
@@ -1037,18 +1088,29 @@ async function runRealtimeProbe(
       now
     })
     if (!decision.due) continue
-    if (isConsolidating(project.id)) continue
+    if (isConsolidating(project.id) || consolidationQueue.hasWork(project.id)) continue
 
+    // Queue the debounce run without awaiting it so a long queue never stalls the probe or the
+    // scheduler tick. The task reads the real execution time when it actually starts instead of
+    // reusing this probe's `now`.
     try {
-      const result = await consolidate({
-        root,
+      const task = enqueueProjectConsolidation(root, {
         projectId: project.id,
         trigger: 'debounce',
-        now,
         collectorContext: context,
-        precollected: collected ?? undefined
+        precollected: collected ?? undefined,
+        coalesce: true
       })
-      if (result.status === 'completed') orca.panels.post('pm.changed', { projectId: project.id })
+      void task.then(
+        (result) => {
+          if (result.status === 'completed') orca.panels.post('pm.changed', { projectId: project.id })
+        },
+        (error) => {
+          orca.log(
+            `[realtime] consolidation failed for ${project.id}: ${error instanceof Error ? error.message : String(error)}`
+          )
+        }
+      )
     } catch (error) {
       orca.log(
         `[realtime] consolidation failed for ${project.id}: ${error instanceof Error ? error.message : String(error)}`
@@ -1116,14 +1178,28 @@ function startConsolidationJob(
   saveConsolidateJob(job, root)
   const promise = (async () => {
     try {
-      const result = await consolidate({
-        root,
+      const result = await enqueueProjectConsolidation(root, {
         projectId,
+        trigger,
         dryRun,
-        trigger: dryRun ? 'preview' : trigger,
-        ...(typeof input?.auditExisting === 'boolean' ? { auditExisting: input.auditExisting } : {}),
+        auditExisting: typeof input?.auditExisting === 'boolean' ? input.auditExisting : undefined,
         collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot),
-        keepJob: true
+        priority: consolidationPriorityForTrigger(dryRun ? 'preview' : trigger, { dryRun }),
+        coalesce: true,
+        keepJob: true,
+        onDispatch: (context) => {
+          // The queued request may have been upgraded by a later scheduled/catch-up request.
+          job.request = {
+            dryRun: context.dryRun,
+            trigger: context.dryRun ? 'preview' : context.trigger,
+            ...(context.auditExisting === undefined ? {} : { auditExisting: context.auditExisting })
+          }
+          try {
+            saveConsolidateJob(job, root)
+          } catch {
+            // Keep the previous persisted job view if the dispatch update cannot be saved.
+          }
+        }
       })
       const finished: ConsolidateJobView = {
         ...job,
@@ -1240,6 +1316,9 @@ function validateTrashBatchInput(input: unknown): { all: boolean; trashIds: stri
 
 export default function activate(orca: OrcaWorkerApi): void {
   const root = resolveRoot()
+  consolidationQueue.deactivate()
+  consolidationQueue = createConsolidationQueue()
+  activeConsolidationJobs.clear()
   try {
     installCliHelper(root)
   } catch (error) {
@@ -1698,13 +1777,13 @@ export default function activate(orca: OrcaWorkerApi): void {
             ? rawTrigger
             : 'manual'
         const dryRun = input.dryRun === true
-        const result = await consolidate({
-          root,
+        const result = await enqueueProjectConsolidation(root, {
           projectId: resolved.meta.id,
+          trigger,
           dryRun,
-          trigger: dryRun ? 'preview' : trigger,
-          ...(typeof input.auditExisting === 'boolean' ? { auditExisting: input.auditExisting } : {}),
-          collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot)
+          auditExisting: typeof input.auditExisting === 'boolean' ? input.auditExisting : undefined,
+          collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot),
+          coalesce: true
         })
         if (!input.dryRun) orca.panels.post('pm.changed', { projectId: resolved.meta.id })
         return result
@@ -1798,11 +1877,19 @@ export default function activate(orca: OrcaWorkerApi): void {
           throw hostError('invalid_params', 'No applicable plan actions selected.')
         }
         const resolved = await resolveProjectForWrite(orca, root, input, { enabled: false })
-        const result = await applyConsolidationPlan({
-          root,
+        const result = await consolidationQueue.enqueue<ConsolidateResult>({
           projectId: resolved.meta.id,
-          plan: input.plan,
-          context: input.context
+          trigger: 'manual',
+          priority: CONSOLIDATION_PRIORITY_MANUAL,
+          // Applying a selected plan is a one-off write; never merge it into another pending run.
+          coalesce: false,
+          run: () =>
+            applyConsolidationPlan({
+              root,
+              projectId: resolved.meta.id,
+              plan: input.plan,
+              context: input.context
+            })
         })
         const detail = buildProjectDetail(
           orca,
@@ -2048,13 +2135,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         return 'Project Memory: no project selected. Open a project workspace or pick one in the panel.'
       }
       const resolved = await resolveProjectForWrite(orca, root, { projectId: targetId }, { enabled: false })
-      const result = await consolidate({
-        root,
+      const result = await enqueueProjectConsolidation(root, {
         projectId: resolved.meta.id,
-        dryRun: input.dryRun === true,
         trigger: input.dryRun === true ? 'preview' : 'manual',
-        ...(typeof input.auditExisting === 'boolean' ? { auditExisting: input.auditExisting } : {}),
-        collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot)
+        dryRun: input.dryRun === true,
+        auditExisting: typeof input.auditExisting === 'boolean' ? input.auditExisting : undefined,
+        collectorContext: collectorContextFor(resolved.meta, lastOrcaSnapshot),
+        coalesce: true
       })
       if (!input.dryRun) orca.panels.post('pm.changed', { projectId: resolved.meta.id })
       if (result.status === 'skipped') {
@@ -2081,15 +2168,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     run: async (projectId: string, _slotAt: Date, trigger: 'scheduled' | 'catch-up') => {
       const snapshot = await refreshOrcaSnapshot(orca)
       const meta = getProjectMeta(projectId, root)
-      const result = await consolidate({
-        root,
-        projectId,
-        trigger,
-        ...(meta ? { collectorContext: collectorContextFor(meta, snapshot) } : {})
-      })
-      if (result.status === 'completed' || result.status === 'preview') {
-        orca.panels.post('pm.changed', { projectId })
+      // Enqueue and return immediately: the global queue keeps scheduled audits strictly
+      // serialized across projects without holding the scheduler tick or realtime probe.
+      let task: Promise<ConsolidateResult>
+      try {
+        task = enqueueProjectConsolidation(root, {
+          projectId,
+          trigger,
+          collectorContext: meta ? collectorContextFor(meta, snapshot) : undefined,
+          coalesce: true
+        })
+      } catch (error) {
+        orca.log(
+          `[scheduler] consolidation failed for ${projectId}: ${error instanceof Error ? error.message : String(error)}`
+        )
+        return
       }
+      void task.then(
+        (result) => {
+          if (result.status === 'completed' || result.status === 'preview') {
+            orca.panels.post('pm.changed', { projectId })
+          }
+        },
+        (error) => {
+          orca.log(
+            `[scheduler] consolidation failed for ${projectId}: ${error instanceof Error ? error.message : String(error)}`
+          )
+        }
+      )
     },
     realtimeProbe: (projects, config, now) => runRealtimeProbe(orca, root, projects, config, now),
     log: (message: string) => orca.log(`[scheduler] ${message}`)
@@ -2105,4 +2211,9 @@ export function deactivate(): void {
     schedulerHandle.stop()
     schedulerHandle = null
   }
+  consolidationQueue.deactivate()
+}
+
+export function getConsolidationQueueStats(): ConsolidationQueueStats {
+  return consolidationQueue.getStats()
 }

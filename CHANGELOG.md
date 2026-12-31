@@ -4,6 +4,24 @@ All notable changes to Project Memory are documented in this file. The format fo
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.10] - 2026-12-31
+
+### Added
+
+- **跨项目全局单飞 FIFO 串行队列** — 新增 `src/consolidation-queue.ts`（`ConsolidationQueue` / `createConsolidationQueue`），将 `scheduler`（`scheduled` / `catch-up`）、实时 `debounce` 探针、`pm.consolidate`、`pm.startConsolidate`（异步 job）、命令 `project-memory.consolidateNow` 与 `pm.applyPlan`（`applyConsolidationPlan`）全部整合/审计入口统一收口到全插件唯一队列：任意时刻跨项目最多只有 1 个整合/审计任务在执行（`maxActive === 1`）；优先级为 `manual / preview (0)` > `scheduled / catch-up (1)` > `debounce (2)`，同优先级 FIFO，并带等待老化避免低优先级长期饿死（老化不会越过 `manual`）。
+- **同项目排队去重与升级** — 同项目已有 pending 任务时，新 `debounce` 直接合并/跳过并复用同一 Promise；新 `scheduled` / `catch-up` 将 pending 项升级为 `auditExisting: true` 并复用同一 Promise（后续 `manual` 合入也不会吞掉已排队的审计标记）；`applyPlan` 以 `manual` 优先级且不参与合并独立入队（仍严格串行）。队列保证槽位在任务结束（成功或异常）后释放，单个任务抛错绝不阻塞后续任务。
+- **排队状态与停用处理** — `activeConsolidationJobs` / `pm.getConsolidateJob` 将排队中的异步任务视为活跃（轮询保持 `running`，不再误判 interrupted/failed）；`deactivate()` 清理尚未开始的排队项并以 `ConsolidationQueueClearedError` 释放等待方，但不强杀已开始执行的任务；`buildProjectDetail.consolidating` 同样覆盖排队任务。
+- **实时探针非阻塞** — `runRealtimeProbe` 触发 `debounce` 后不再等待队列执行完成，长队列不会卡住探针或 scheduler tick；排队任务实际开跑时使用新的当前时间，不再复用探针采集时的旧 `now`。
+
+### Fixed
+
+- **`ranAt` 时间戳失真** — `consolidate`（含 skipped / completed / preview / error 全局运行记录与返回值）与 `applyConsolidationPlan` 的 `ranAt` 改为该次任务实际开始执行时的真实墙上时钟时间（`Date.now()` 捕获），不再复用调用方传入的逻辑时钟 `now`；不同项目经全局队列连续串行后各自记录真实执行起点，不再出现相同的 `ranAt` 造成看似并发的假象（`now` 继续用于过期判断、水位线等业务逻辑）。
+
+### Tests
+
+- 新增 `src/consolidation-queue.test.ts`（6 组用例）：两项目混合入口并发时 `maxActive === 1` 与优先级/FIFO 串行、等待老化、同项目 debounce 合并与 scheduled 升级复用同一 Promise（含 manual 不吞 scheduled 审计）、首任务抛错后队列继续、deactivate 取消 pending 放行 running，以及 worker 层两项目自动+手动混合入口串行、排队异步 job 状态保持 `running`、串行项目 `ranAt` 为真实执行起点且互不重叠。
+- 更新 `src/consolidator.test.ts` 中 3 处原固定 `now` 的 `ranAt` 断言为真实执行时间区间校验；`orca plugin test .` 全量 **426/426 passed**（12 个测试文件，0 fail / 0 skip）。
+
 ## [1.2.9] - 2026-12-30
 
 ### Changed
